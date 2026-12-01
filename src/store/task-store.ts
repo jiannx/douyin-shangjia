@@ -1,0 +1,763 @@
+import fs from 'node:fs';
+import { initializeSchema } from './initialize-schema.js';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
+import type {
+  CandidateItemRecord,
+  CreateJobInput,
+  InsertCandidateItemInput,
+  ItemFilterDecision,
+  JobRecord,
+  JobStatus,
+  PipelineStep,
+  PublishBatchRecord,
+  PublishBatchStatus,
+  StageRunResult,
+  StageRunRequest,
+  WorkerNotification,
+  SupplierShopInput,
+  SupplierShopRecord,
+} from '../types.js';
+
+const require = createRequire(import.meta.url);
+const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+
+interface JobRow {
+  job_id: string;
+  feishu_chat_id: string;
+  feishu_message_id: string | null;
+  sender_open_id: string;
+  raw_prompt: string;
+  pipeline_json: string;
+  current_step: number;
+  status: JobStatus;
+  resume_url: string | null;
+  error_msg: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export class TaskStore {
+  private readonly db: DatabaseSyncType;
+  private workerLock?: DatabaseSyncType;
+
+  static openWorker(dbPath: string, mode: 'mock' | 'live'): TaskStore {
+    // A separate SQLite lock file allows ordinary reads and releases ownership on process exit.
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    const lock = new DatabaseSync(dbPath + '.worker-lock');
+    let store: TaskStore | undefined;
+    try {
+      lock.exec('BEGIN EXCLUSIVE');
+      store = new TaskStore(dbPath);
+      store.db.exec('CREATE TABLE IF NOT EXISTS worker_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)');
+      const previous = store.db.prepare("SELECT value FROM worker_settings WHERE name='execution_mode'").get();
+      if (previous && previous.value !== mode && store.db.prepare(
+        "SELECT 1 FROM jobs WHERE status NOT IN ('done','cancelled','failed') LIMIT 1"
+      ).get()) throw new Error(`数据库中仍有 ${previous.value} 模式的未结束任务，请使用对应模式或另一 DB_PATH`);
+      store.db.prepare("INSERT OR REPLACE INTO worker_settings VALUES('execution_mode',?)").run(mode);
+      store.workerLock = lock;
+      return store;
+    } catch (error) {
+      store?.close();
+      lock.close();
+      throw error;
+    }
+  }
+
+  constructor(dbPath: string, schemaPath = path.resolve(process.cwd(), 'schema.sql')) {
+    if (dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+    this.db.exec('PRAGMA foreign_keys = ON;');
+
+    const schemaSql = fs.readFileSync(schemaPath, 'utf-8');
+    initializeSchema(this.db, schemaSql);
+  }
+
+  close(): void {
+    this.db.close();
+    this.workerLock?.close();
+  }
+
+  private withTransaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  recordFeishuEventIfNew(eventId: string, chatId: string, senderOpenId: string): boolean {
+    const stmt = this.db.prepare(`
+      INSERT OR IGNORE INTO feishu_events (event_id, chat_id, sender_open_id)
+      VALUES (?, ?, ?)
+    `);
+    const result = stmt.run(eventId, chatId, senderOpenId);
+    return Number(result.changes) === 1;
+  }
+
+  receiveEvent(id: string, chat: string, sender: string, payload: unknown): void {
+    this.db.prepare('INSERT OR IGNORE INTO feishu_inbox(event_id,chat_id,sender_open_id,payload_json) VALUES (?,?,?,?)')
+      .run(id, chat, sender, JSON.stringify(payload));
+  }
+
+  nextIncomingEvent(): { id: string; payload: unknown } | null {
+    return this.withTransaction(() => {
+      const row = this.db.prepare('SELECT * FROM feishu_inbox WHERE completed=0 AND retry_after<=unixepoch() ORDER BY rowid LIMIT 1').get();
+      if (!row) return null;
+      this.db.prepare('UPDATE feishu_inbox SET retry_after=unixepoch()+120 WHERE event_id=?').run(row.event_id);
+      return { id: String(row.event_id), payload: JSON.parse(String(row.payload_json)) };
+    });
+  }
+
+  incomingEvent(id: string) {
+    return this.db.prepare('SELECT chat_id,sender_open_id,response_json,completed FROM feishu_inbox WHERE event_id=?').get(id);
+  }
+
+  decideEvent(id: string, makeResponse: () => Record<string, unknown>): Record<string, unknown> {
+    return this.withTransaction(() => {
+      const event = this.incomingEvent(id);
+      if (!event) throw new Error('Unknown event');
+      if (event.response_json) return JSON.parse(String(event.response_json));
+      const response = makeResponse();
+      this.db.prepare('UPDATE feishu_inbox SET response_json=? WHERE event_id=?').run(JSON.stringify(response), id);
+      return response;
+    });
+  }
+
+  finishEvent(id: string, messageId: string): boolean {
+    return this.withTransaction(() => {
+      const event = this.incomingEvent(id);
+      if (!event?.response_json) return false;
+      const { job } = JSON.parse(String(event.response_json));
+      if (job) {
+        const current = this.getJob(job.job_id);
+        if (!current || (current.feishu_message_id && current.feishu_message_id !== messageId)) return false;
+        this.setJobMessageId(job.job_id, messageId);
+      }
+      this.db.prepare('UPDATE feishu_inbox SET completed=1 WHERE event_id=?').run(id);
+      return true;
+    });
+  }
+
+  createJob(input: CreateJobInput): JobRecord {
+    const stmt = this.db.prepare(`
+      INSERT INTO jobs (job_id, feishu_chat_id, feishu_message_id, sender_open_id, raw_prompt, pipeline_json)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    stmt.run(
+      input.job_id,
+      input.feishu_chat_id,
+      input.feishu_message_id ?? null,
+      input.sender_open_id,
+      input.raw_prompt,
+      JSON.stringify(input.pipeline),
+    );
+    const created = this.getJob(input.job_id);
+    if (!created) {
+      throw new Error(`Failed to load newly created job: ${input.job_id}`);
+    }
+    return created;
+  }
+
+  getJob(jobId: string): JobRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM jobs WHERE job_id = ?`)
+      .get(jobId) as JobRow | undefined;
+    return row ? this.mapJobRow(row) : null;
+  }
+
+  describeJob(jobId: string) {
+    const job = this.getJob(jobId);
+    if (!job) return null;
+    const items = this.listJobItems(jobId);
+    const batches = this.listJobPublishBatches(jobId);
+    const shopIds = new Set(items.flatMap(item => item.supplier_shop_id ? [item.supplier_shop_id] : []));
+    return {
+      job, items, batches,
+      shops: [...shopIds].map(id => this.getSupplierShop(id)),
+      steps: this.db.prepare('SELECT * FROM job_step_logs WHERE job_id=? ORDER BY id').all(jobId),
+      draft_attempts: this.db.prepare('SELECT * FROM draft_attempts WHERE job_id=? ORDER BY shop_id').all(jobId),
+      verified_publications: batches.map(batch => ({ batch_id: batch.batch_id, draft_ids: this.verifiedIds(batch.batch_id) })),
+    };
+  }
+
+  setJobMessageId(jobId: string, messageId: string): void {
+    this.db
+      .prepare(`UPDATE jobs SET feishu_message_id = ?, updated_at = datetime('now') WHERE job_id = ?`)
+      .run(messageId, jobId);
+  }
+
+  updateJobStatus(
+    jobId: string,
+    status: JobStatus,
+    extra?: { current_step?: number; resume_url?: string | null; error_msg?: string | null },
+  ): void {
+    const current = this.getJob(jobId);
+    if (!current) {
+      throw new Error(`Job not found: ${jobId}`);
+    }
+    this.db
+      .prepare(`
+        UPDATE jobs
+        SET status = ?,
+            current_step = ?,
+            resume_url = ?,
+            error_msg = ?,
+            updated_at = datetime('now')
+        WHERE job_id = ?
+      `)
+      .run(
+        status,
+        extra?.current_step ?? current.current_step,
+        extra?.resume_url !== undefined ? extra.resume_url : current.resume_url,
+        extra?.error_msg !== undefined ? extra.error_msg : current.error_msg,
+        jobId,
+      );
+  }
+
+  enqueueOrStartJob(jobId: string): 'running' | 'queued' {
+    return this.withTransaction(() => this.enqueueOrStart(jobId));
+  }
+
+  private enqueueOrStart(jobId: string): 'running' | 'queued' {
+    const busy = this.db
+      .prepare(`
+        SELECT job_id FROM jobs WHERE status IN ('running', 'paused_captcha', 'queued') AND job_id != ? LIMIT 1
+      `)
+      .get(jobId);
+
+    const nextStatus = busy ? 'queued' : 'running';
+    this.updateJobStatus(jobId, nextStatus, { resume_url: null, error_msg: null });
+    return nextStatus;
+  }
+
+  resolveDraftApproval(jobId: string, batchIds: string[], operator: string, publish: boolean): boolean {
+    return this.withTransaction(() => this.resolveApproval(jobId, batchIds, operator, publish));
+  }
+
+  private resolveApproval(jobId: string, batchIds: string[], operator: string, publish: boolean): boolean {
+    const job = this.getJob(jobId);
+    if (job?.status !== 'awaiting_publish_confirm' || job.sender_open_id !== operator) return false;
+    const batches = this.listJobPublishBatches(jobId).filter((batch) => batch.status === 'drafted');
+    if (batches.length !== batchIds.length || !batches.every((batch) => batchIds.includes(batch.batch_id))) return false;
+    if (publish && batches.some((batch) => !this.getBatchDraft(batch))) return false;
+    const changeBatch = this.db.prepare(`
+      UPDATE publish_batches SET status = ?, confirmed_by = ?,
+         confirmed_at = CASE WHEN ? IS NULL THEN NULL ELSE datetime('now') END,
+         updated_at = datetime('now') WHERE batch_id = ? AND status = 'drafted'
+    `);
+    for (const batch of batches) {
+      changeBatch.run(publish ? 'confirmed' : 'cancelled', publish ? operator : null,
+        publish ? operator : null, batch.batch_id);
+    }
+    if (publish && batches.length > 0) this.enqueueOrStart(jobId);
+    else this.updateJobStatus(jobId, 'done', { resume_url: null });
+    return true;
+  }
+
+  applyCardAction(job: JobRecord, action: string, args: {
+    batch_ids?: unknown; step_index?: unknown; pause_id?: unknown; review_id?: unknown;
+  }, mock: boolean): boolean {
+    return this.withTransaction(() => {
+      let line: string;
+      switch (action) {
+        case 'confirm_job':
+          if (job.status !== 'pending_confirm') return false;
+          line = this.enqueueOrStart(job.job_id) === 'queued' ? '设备忙碌，任务已排队。' : '任务已开始。';
+          break;
+        case 'cancel_job':
+          if (!['pending_confirm', 'queued'].includes(job.status) || this.listJobPublishBatches(job.job_id).some(b => b.confirmed_at)) return false;
+          this.updateJobStatus(job.job_id, 'cancelled');
+          line = '任务已取消。';
+          break;
+        case 'resume_captcha':
+          if (job.status !== 'paused_captcha' || args.step_index !== job.current_step || typeof args.pause_id !== 'number' ||
+              this.currentPauseId(job.job_id, job.current_step) !== args.pause_id) return false;
+          this.appendStepLog({ job_id: job.job_id, step_index: job.current_step, module_name: job.pipeline[job.current_step]?.module ?? 'M5b_Publish', status: 'resumed' });
+          this.updateJobStatus(job.job_id, 'running');
+          line = '继续执行验证码暂停的阶段。';
+          break;
+        case 'reconcile_publish':
+          if (job.status !== 'awaiting_reconciliation' || job.current_step !== job.pipeline.length ||
+              typeof args.review_id !== 'number' || this.latestLogId(job.job_id) !== args.review_id) return false;
+          this.enqueueOrStart(job.job_id);
+          line = '重新核对 ERP 上架结果。';
+          break;
+        case 'confirm_publish':
+        case 'keep_draft_only': {
+          const ids = args.batch_ids;
+          const publish = action === 'confirm_publish';
+          if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string') || (publish && !mock && !ids.length) ||
+              !this.resolveApproval(job.job_id, ids, job.sender_open_id, publish)) return false;
+          line = publish ? (ids.length ? '上架已审批，等待执行。' : '模拟上架确认完成。') : '商品保留在草稿箱。';
+          break;
+        }
+        default: return false;
+      }
+      const updated = this.getJob(job.job_id)!;
+      this.notify({ job_id: job.job_id, status: 'card_action', job_status: updated.status, step_index: updated.current_step, line });
+      return true;
+    });
+  }
+
+  latestLogId(jobId: string): number | undefined {
+    const row = this.db.prepare('SELECT id FROM job_step_logs WHERE job_id=? ORDER BY id DESC LIMIT 1').get(jobId);
+    return row ? Number(row.id) : undefined;
+  }
+
+  dequeueNextJob(): JobRecord | null {
+    const row = this.withTransaction((): JobRow | undefined => {
+      const busy = this.db
+        .prepare(`SELECT job_id FROM jobs WHERE status IN ('running', 'paused_captcha') LIMIT 1`)
+        .get();
+      if (busy) {
+        return undefined;
+      }
+      const next = this.db
+        .prepare(`
+          SELECT * FROM jobs
+          WHERE status = 'queued'
+          ORDER BY created_at ASC, rowid ASC
+          LIMIT 1
+        `)
+        .get() as JobRow | undefined;
+
+      if (!next) {
+        return undefined;
+      }
+      this.db
+        .prepare(`UPDATE jobs SET status = 'running', updated_at = datetime('now') WHERE job_id = ?`)
+        .run(next.job_id);
+      return { ...next, status: 'running' };
+    });
+
+    return row ? this.mapJobRow(row) : null;
+  }
+
+  getRunningJob(): JobRecord | null {
+    const row = this.db.prepare(`SELECT * FROM jobs WHERE status = 'running' ORDER BY rowid LIMIT 1`)
+      .get() as JobRow | undefined;
+    return row ? this.mapJobRow(row) : null;
+  }
+
+  // ===========================================================================
+  // CandidateItem CRUD（M1–M4 流转核心）
+  // ===========================================================================
+
+  replaceDiscoveredItems(jobId: string, items: InsertCandidateItemInput[]): void {
+    this.withTransaction(() => {
+      this.db.prepare('DELETE FROM candidate_items WHERE job_id=?').run(jobId);
+      for (const item of items) this.insertCandidateItem(item);
+    });
+  }
+
+  insertCandidateItem(input: InsertCandidateItemInput): void {
+    this.db
+      .prepare(`
+        INSERT OR REPLACE INTO candidate_items (
+          item_id, job_id, douyin_item_id, douyin_title, douyin_price, douyin_sales, image_path
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        input.item_id,
+        input.job_id,
+        input.douyin_item_id ?? null,
+        input.douyin_title,
+        input.douyin_price,
+        input.douyin_sales,
+        input.image_path,
+      );
+  }
+
+  listJobItems(jobId: string): CandidateItemRecord[] {
+    return this.db
+      .prepare(`SELECT * FROM candidate_items WHERE job_id = ? ORDER BY rowid ASC`)
+      .all(jobId) as unknown as CandidateItemRecord[];
+  }
+
+  updateItemPddPrice(itemId: string, rawPrices: unknown, floorPrice: number | null): void {
+    this.db
+      .prepare(`
+        UPDATE candidate_items
+        SET pdd_raw_prices_json = ?,
+            pdd_floor_price = ?,
+            updated_at = datetime('now')
+        WHERE item_id = ?
+      `)
+      .run(JSON.stringify(rawPrices), floorPrice, itemId);
+  }
+
+  updateItemSourcing(itemId: string, supplierShopId: string | null, source1688Price: number | null): void {
+    this.db
+      .prepare(`
+        UPDATE candidate_items
+        SET supplier_shop_id = ?,
+            source_1688_price = ?,
+            updated_at = datetime('now')
+        WHERE item_id = ?
+      `)
+      .run(supplierShopId, source1688Price, itemId);
+  }
+
+  updateItemEnrichDecision(
+    itemId: string,
+    decision: ItemFilterDecision,
+    estimatedMargin: number | null,
+    errorMsg?: string | null,
+  ): void {
+    this.db
+      .prepare(`
+        UPDATE candidate_items
+        SET filter_decision = ?,
+            estimated_margin = ?,
+            error_msg = COALESCE(?, error_msg),
+            updated_at = datetime('now')
+        WHERE item_id = ?
+      `)
+      .run(decision, estimatedMargin, errorMsg ?? null, itemId);
+  }
+
+  // ===========================================================================
+  // SupplierShop & PublishBatch（M3 / M4 / M5a / M5b）
+  // ===========================================================================
+
+  isShopAlreadyPublishedOrDrafted(shopId: string): boolean {
+    const row = this.db
+      .prepare(`
+        SELECT publish_status FROM supplier_shops
+        WHERE shop_id = ? AND (publish_status IN ('drafted', 'published') OR EXISTS (
+          SELECT 1 FROM draft_attempts a WHERE a.shop_id=supplier_shops.shop_id
+            AND (a.receipt IS NULL OR json_array_length(a.receipt,'$.draft_ids') > 0)
+        ))
+        LIMIT 1
+      `)
+      .get(shopId);
+    return Boolean(row);
+  }
+
+  getSupplierShop(shopId: string): SupplierShopRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM supplier_shops WHERE shop_id = ?`)
+      .get(shopId) as SupplierShopRecord | undefined;
+    return row ?? null;
+  }
+
+  upsertSupplierShop(shop: SupplierShopInput): void {
+    this.db
+      .prepare(`
+        INSERT INTO supplier_shops (
+          shop_id, shop_name, shop_url, supports_dropshipping, repeat_buyer_rate, rating_score, last_job_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(shop_id) DO UPDATE SET
+          shop_name = COALESCE(excluded.shop_name, supplier_shops.shop_name),
+          supports_dropshipping = excluded.supports_dropshipping,
+          repeat_buyer_rate = COALESCE(excluded.repeat_buyer_rate, supplier_shops.repeat_buyer_rate),
+          rating_score = COALESCE(excluded.rating_score, supplier_shops.rating_score),
+          last_job_id = COALESCE(excluded.last_job_id, supplier_shops.last_job_id),
+          updated_at = datetime('now')
+      `)
+      .run(
+        shop.shop_id,
+        shop.shop_name ?? null,
+        shop.shop_url,
+        shop.supports_dropshipping === false ? 0 : 1,
+        shop.repeat_buyer_rate ?? null,
+        shop.rating_score ?? null,
+        shop.last_job_id ?? null,
+      );
+  }
+
+  listQualifiedShopsForJob(jobId: string): Array<SupplierShopRecord & { estimated_margin: number | null; douyin_price: number }> {
+    return this.db
+      .prepare(`
+        SELECT s.*, c.estimated_margin, c.douyin_price
+        FROM candidate_items c
+        JOIN supplier_shops s ON s.shop_id = c.supplier_shop_id
+        WHERE c.job_id = ? AND c.filter_decision = 'qualified'
+        GROUP BY s.shop_id
+        ORDER BY c.estimated_margin DESC
+      `)
+      .all(jobId) as unknown as Array<
+      SupplierShopRecord & { estimated_margin: number | null; douyin_price: number }
+    >;
+  }
+
+  draftAttempt(jobId: string, shopId: string) {
+    return this.db.prepare('SELECT source_ids, receipt FROM draft_attempts WHERE job_id=? AND shop_id=?').get(jobId, shopId);
+  }
+
+  beginDraft(jobId: string, shopId: string, sourceIds: string[]): void {
+    this.db.prepare('INSERT INTO draft_attempts(job_id,shop_id,source_ids) VALUES(?,?,?)').run(jobId, shopId, JSON.stringify(sourceIds));
+  }
+
+  reconcileDraftReceipt(jobId: string, shopId: string, sourceIds: string[], draftIds: string[]): boolean {
+    return this.withTransaction(() => {
+      const job = this.getJob(jobId);
+      const attempt = this.draftAttempt(jobId, shopId);
+      if (!job || job.status !== 'awaiting_reconciliation' || job.pipeline[job.current_step]?.module !== 'M5a_Draft' ||
+          !attempt || attempt.receipt || !sourceIds.length || draftIds.length > sourceIds.length) return false;
+      const expected = JSON.parse(String(attempt.source_ids)) as string[];
+      const cap = Number(job.pipeline[job.current_step].params.top_n ?? 30);
+      if (sourceIds.length > cap || (expected.length && (expected.length !== sourceIds.length || expected.some(id => !sourceIds.includes(id))))) return false;
+      this.finishDraft(jobId, shopId, { draft_ids: draftIds, draft_success_count: draftIds.length,
+        draft_failed_count: sourceIds.length - draftIds.length, warnings: ['已人工核对 ERP 导入回执'] });
+      this.enqueueOrStart(jobId);
+      return true;
+    });
+  }
+
+  finishDraft(jobId: string, shopId: string, receipt: unknown): void {
+    this.db.prepare('UPDATE draft_attempts SET receipt=? WHERE job_id=? AND shop_id=?').run(JSON.stringify(receipt), jobId, shopId);
+  }
+
+  recordVerified(batchId: string, ids: string[]): void {
+    this.withTransaction(() => {
+      const insert = this.db.prepare('INSERT OR IGNORE INTO verified_publications VALUES(?,?)');
+      for (const id of ids) insert.run(batchId, id);
+    });
+  }
+
+  verifiedIds(batchId: string): string[] {
+    return this.db.prepare('SELECT draft_id FROM verified_publications WHERE batch_id=?').all(batchId).map(row => String(row.draft_id));
+  }
+
+  createPublishBatch(input: {
+    batch_id: string;
+    job_id: string;
+    supplier_shop_id: string;
+    target_top_n?: number;
+    draft_success_count: number;
+    draft_failed_count: number;
+    report_json: Record<string, unknown>;
+  }): void {
+    this.withTransaction(() => {
+      this.db
+        .prepare(`
+          INSERT INTO publish_batches (
+            batch_id, job_id, supplier_shop_id, target_top_n,
+            draft_success_count, draft_failed_count, report_json, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'drafted')
+        `)
+        .run(
+          input.batch_id,
+          input.job_id,
+          input.supplier_shop_id,
+          input.target_top_n ?? 30,
+          input.draft_success_count,
+          input.draft_failed_count,
+          JSON.stringify(input.report_json),
+        );
+
+      this.db
+        .prepare(`
+          UPDATE supplier_shops
+          SET publish_status = 'drafted', last_job_id = ?, updated_at = datetime('now')
+          WHERE shop_id = ?
+        `)
+        .run(input.job_id, input.supplier_shop_id);
+    });
+  }
+
+  listJobPublishBatches(jobId: string): PublishBatchRecord[] {
+    return this.db
+      .prepare(`SELECT * FROM publish_batches WHERE job_id = ? ORDER BY rowid ASC`)
+      .all(jobId) as unknown as PublishBatchRecord[];
+  }
+
+  getPublishBatch(batchId: string): PublishBatchRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM publish_batches WHERE batch_id = ?`)
+      .get(batchId) as PublishBatchRecord | undefined;
+    return row ?? null;
+  }
+
+  getBatchDraft(batch: PublishBatchRecord): { erp: 'miaoshou' | 'doudian'; draftIds: string[] } | null {
+    try {
+      const { draft_ids: draftIds, erp } = JSON.parse(batch.report_json ?? '{}');
+      if ((erp !== 'miaoshou' && erp !== 'doudian') || !Array.isArray(draftIds) || !draftIds.length ||
+          draftIds.length !== batch.draft_success_count || !draftIds.every((id) => typeof id === 'string' && id.trim()) ||
+          new Set(draftIds).size !== draftIds.length) return null;
+      return { erp, draftIds };
+    } catch {
+      return null;
+    }
+  }
+
+  updatePublishBatchStatus(
+    batchId: string,
+    status: PublishBatchStatus,
+    extra?: { confirmed_by?: string; error_msg?: string | null },
+  ): void {
+    this.withTransaction(() => {
+      const confirmedAt = status === 'confirmed' ? new Date().toISOString() : null;
+      const publishedAt = status === 'published' ? new Date().toISOString() : null;
+
+      this.db
+        .prepare(`
+          UPDATE publish_batches
+          SET status = ?,
+              confirmed_by = COALESCE(?, confirmed_by),
+              confirmed_at = COALESCE(confirmed_at, ?),
+              published_at = COALESCE(?, published_at),
+              error_msg = COALESCE(?, error_msg),
+              updated_at = datetime('now')
+          WHERE batch_id = ?
+        `)
+        .run(
+          status,
+          extra?.confirmed_by ?? null,
+          confirmedAt,
+          publishedAt,
+          extra?.error_msg ?? null,
+          batchId,
+        );
+
+      if (status === 'published') {
+        const batch = this.db
+          .prepare(`SELECT supplier_shop_id FROM publish_batches WHERE batch_id = ?`)
+          .get(batchId) as { supplier_shop_id: string } | undefined;
+        if (batch) {
+          this.db
+            .prepare(`
+              UPDATE supplier_shops
+              SET publish_status = 'published', last_published_at = datetime('now'), updated_at = datetime('now')
+              WHERE shop_id = ?
+            `)
+            .run(batch.supplier_shop_id);
+        }
+      }
+    });
+  }
+
+  appendStepLog(input: {
+    job_id: string;
+    step_index: number;
+    module_name: string;
+    status: 'started' | 'paused_captcha' | 'resumed' | 'done' | 'failed';
+    summary?: Record<string, unknown>;
+    screenshot_path?: string;
+  }): number {
+    const result = this.db
+      .prepare(`
+        INSERT INTO job_step_logs (job_id, step_index, module_name, status, summary_json, screenshot_path)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        input.job_id,
+        input.step_index,
+        input.module_name,
+        input.status,
+        input.summary ? JSON.stringify(input.summary) : null,
+        input.screenshot_path ?? null,
+      );
+    return Number(result.lastInsertRowid);
+  }
+
+  currentPauseId(jobId: string, stepIndex: number): number | undefined {
+    const row = this.db.prepare(`
+      SELECT id, status FROM job_step_logs WHERE job_id = ? AND step_index = ? ORDER BY id DESC LIMIT 1
+    `).get(jobId, stepIndex) as { id: number; status: string } | undefined;
+    return row?.status === 'paused_captcha' ? row.id : undefined;
+  }
+
+  currentStage(job: JobRecord): StageRunRequest | null {
+    if (job.status !== 'running') return null;
+    const step = job.pipeline[job.current_step];
+    if (step && step.module !== 'M5b_Publish') return { ...step, job_id: job.job_id, step_index: job.current_step };
+    if (job.current_step === job.pipeline.length && this.listJobPublishBatches(job.job_id).some(b => b.confirmed_at)) {
+      return { job_id: job.job_id, step_index: job.current_step, module: 'M5b_Publish', params: {} };
+    }
+    return null;
+  }
+
+  requireStage(req: Pick<StageRunRequest, 'job_id' | 'step_index' | 'module'>): StageRunRequest {
+    const job = this.getJob(req.job_id);
+    const stage = job && this.currentStage(job);
+    if (!stage || req.step_index !== stage.step_index || req.module !== stage.module) throw new Error('任务阶段已失效');
+    return stage;
+  }
+
+  startStage(req: StageRunRequest): { stage: StageRunRequest; attempt: number } {
+    return this.withTransaction(() => {
+      const stage = this.requireStage(req);
+      const attempt = this.appendStepLog({ job_id: req.job_id, step_index: req.step_index, module_name: req.module, status: 'started' });
+      return { stage, attempt };
+    });
+  }
+
+  completeStage(result: StageRunResult, notify: boolean, attempt: number): void {
+    this.withTransaction(() => {
+      const job = this.getJob(result.job_id);
+      if (!job) throw new Error(`Job not found: ${result.job_id}`);
+      this.requireStage(result);
+      if (this.latestLogId(job.job_id) !== attempt) throw new Error('阶段执行记录已失效');
+      if (result.status === 'done' && result.module === 'M5b_Publish' &&
+          this.listJobPublishBatches(job.job_id).some(b => b.status !== 'published')) {
+        throw new Error('存在未核验的发布批次');
+      }
+      const logId = this.appendStepLog({
+        job_id: result.job_id, step_index: result.step_index, module_name: result.module,
+        status: result.status === 'awaiting_publish_confirm' ? 'done' : result.status === 'awaiting_reconciliation' ? 'failed' : result.status,
+        summary: result.summary, screenshot_path: result.screenshot_path,
+      });
+      const nextStep = result.step_index + 1;
+      if (result.status === 'paused_captcha') {
+        result.pause_id = logId;
+        this.updateJobStatus(result.job_id, 'paused_captcha', { resume_url: null });
+      } else if (result.status === 'awaiting_publish_confirm') {
+        this.updateJobStatus(result.job_id, 'awaiting_publish_confirm', { current_step: job.pipeline.length, resume_url: null });
+      } else if (result.status === 'awaiting_reconciliation') {
+        this.updateJobStatus(job.job_id, result.status, { error_msg: result.error_msg });
+      } else if (result.status === 'failed') {
+        this.updateJobStatus(result.job_id, 'failed', { error_msg: result.error_msg ?? 'Unknown stage error', resume_url: null });
+      } else if (result.module === 'M5b_Publish') {
+        this.updateJobStatus(result.job_id, 'done', { resume_url: null });
+      } else {
+        this.updateJobStatus(result.job_id, nextStep >= job.pipeline.length ? 'done' : 'running', { current_step: nextStep, resume_url: null });
+      }
+      if (notify) {
+        this.notify(result);
+      }
+    });
+  }
+
+  private notify(notification: WorkerNotification): void {
+    this.db.prepare('INSERT INTO worker_notifications(payload_json) VALUES(?)').run(JSON.stringify(notification));
+  }
+
+  nextStageResult(afterId = 0): { id: number; result: WorkerNotification } | null {
+    const row = this.db.prepare('SELECT * FROM worker_notifications WHERE id > ? ORDER BY id LIMIT 1')
+      .get(afterId) as { id: number; payload_json: string } | undefined;
+    return row ? { id: row.id, result: JSON.parse(row.payload_json) as WorkerNotification } : null;
+  }
+
+  acknowledgeStageResult(id: number): void {
+    this.db.prepare('DELETE FROM worker_notifications WHERE id = ?').run(id);
+  }
+
+  private mapJobRow(row: JobRow): JobRecord {
+    return {
+      job_id: row.job_id,
+      feishu_chat_id: row.feishu_chat_id,
+      feishu_message_id: row.feishu_message_id,
+      sender_open_id: row.sender_open_id,
+      raw_prompt: row.raw_prompt,
+      pipeline: JSON.parse(row.pipeline_json) as PipelineStep[],
+      current_step: row.current_step,
+      status: row.status,
+      resume_url: row.resume_url,
+      error_msg: row.error_msg,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    };
+  }
+}

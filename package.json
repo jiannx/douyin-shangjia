@@ -1,0 +1,35 @@
+{
+  "name": "douyin-shangjia",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "start": "tsx src/server.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "t1:prototype": "tsx scripts/t1-prototype.ts",
+    "n8n:up": "docker compose up -d",
+    "n8n:import": "bash scripts/import-n8n-workflows.sh",
+    "feishu:bridge": "tsx src/feishu/ws-bridge.ts",
+    "test:stage": "tsx scripts/acceptance.ts stage",
+    "test:acceptance": "tsx scripts/acceptance.ts"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.77.0",
+    "@midscene/android": "^1.18.3",
+    "@midscene/web": "1.18.3",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "playwright": "^1.65.1",
+    "sharp": "0.35.6"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^24.0.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

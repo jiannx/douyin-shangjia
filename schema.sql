@@ -1,0 +1,143 @@
+-- SQLite Schema for douyin-shangjia
+-- 运行时必须开启 WAL 模式与忙等待超时：
+-- PRAGMA journal_mode = WAL;
+-- PRAGMA busy_timeout = 5000;
+-- PRAGMA foreign_keys = ON;
+
+-- 1. 飞书事件幂等去重表（防止 3 秒超时重试导致重复建单）
+CREATE TABLE IF NOT EXISTS feishu_events (
+  event_id TEXT PRIMARY KEY,
+  chat_id TEXT NOT NULL,
+  sender_open_id TEXT NOT NULL,
+  received_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 2. 任务主表（Job）与真机串行排队状态
+CREATE TABLE IF NOT EXISTS jobs (
+  job_id TEXT PRIMARY KEY,
+  feishu_chat_id TEXT NOT NULL,
+  feishu_message_id TEXT,                -- 确认/进度卡片 message_id，用于 PATCH 原地刷新
+  sender_open_id TEXT NOT NULL,
+  raw_prompt TEXT NOT NULL,
+  pipeline_json TEXT NOT NULL,           -- 声明式 Stage 数组 JSON
+  current_step INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pending_confirm'
+    CHECK (status IN ('pending_confirm', 'queued', 'running', 'paused_captcha', 'awaiting_publish_confirm', 'awaiting_reconciliation', 'done', 'failed', 'cancelled')),
+  resume_url TEXT,                       -- 当前挂起的 n8n Wait 节点回调地址
+  error_msg TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs (status, created_at);
+
+-- 3. 1688 源头店铺表（SupplierShop，支持全局历史去重）
+CREATE TABLE IF NOT EXISTS supplier_shops (
+  shop_id TEXT PRIMARY KEY,              -- 从 1688 店铺链接提取的唯一标识
+  shop_name TEXT,
+  shop_url TEXT NOT NULL UNIQUE,
+  supports_dropshipping INTEGER NOT NULL DEFAULT 1, -- 是否支持一件代发 (1=是, 0=否)
+  repeat_buyer_rate REAL,                -- 回头率（0.0 - 1.0）
+  rating_score REAL,                     -- 综合评分
+  publish_status TEXT NOT NULL DEFAULT 'discovered'
+    CHECK (publish_status IN ('discovered', 'drafted', 'published', 'skipped', 'failed')),
+  last_job_id TEXT REFERENCES jobs(job_id),
+  last_published_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_supplier_shops_status ON supplier_shops (publish_status);
+
+-- 4. 抖音候选商品与比价明细表（CandidateItem）
+CREATE TABLE IF NOT EXISTS candidate_items (
+  item_id TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+  douyin_item_id TEXT,
+  douyin_title TEXT NOT NULL,
+  douyin_price REAL NOT NULL,
+  douyin_sales INTEGER NOT NULL,         -- 详情页核验后的已售销量
+  image_path TEXT NOT NULL,              -- 本地保存的首张高清主图路径
+  pdd_raw_prices_json TEXT,              -- 拼多多以图搜款原始价格列表 JSON（便于审计与单测复现）
+  pdd_floor_price REAL,                  -- 剔除异常低价后的有效底价（FloorPrice）
+  supplier_shop_id TEXT REFERENCES supplier_shops(shop_id),
+  source_1688_price REAL,
+  estimated_margin REAL,                 -- 预估毛利率
+  filter_decision TEXT NOT NULL DEFAULT 'pending'
+    CHECK (filter_decision IN ('pending', 'qualified', 'rejected_margin', 'rejected_duplicate_shop', 'failed')),
+  error_msg TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_candidate_items_job ON candidate_items (job_id, filter_decision);
+
+-- 5. 阶段执行日志表（便于排错、耗时统计与断点审计）
+CREATE TABLE IF NOT EXISTS job_step_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+  step_index INTEGER NOT NULL,
+  module_name TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('started', 'paused_captcha', 'resumed', 'done', 'failed')),
+  summary_json TEXT,
+  screenshot_path TEXT,                  -- 验证码或异常时的现场截图路径
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_job_step_logs_job ON job_step_logs (job_id, step_index);
+
+-- 6. 铺货批次表（PublishBatch，支撑 M5a 进草稿出报告 -> M5b 确认后异步正式上架）
+CREATE TABLE IF NOT EXISTS publish_batches (
+  batch_id TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+  supplier_shop_id TEXT NOT NULL REFERENCES supplier_shops(shop_id),
+  target_top_n INTEGER NOT NULL DEFAULT 30,
+  draft_success_count INTEGER NOT NULL DEFAULT 0,
+  draft_failed_count INTEGER NOT NULL DEFAULT 0,
+  report_json TEXT,                      -- 草稿汇总报告 JSON（价格带、平均毛利、异常项）
+  status TEXT NOT NULL DEFAULT 'drafted'
+    CHECK (status IN ('drafted', 'confirmed', 'publishing', 'published', 'cancelled', 'failed')),
+  confirmed_by TEXT,                     -- 飞书点击“确认上架”的操作人 open_id
+  confirmed_at TEXT,
+  published_at TEXT,
+  error_msg TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_publish_batches_job ON publish_batches (job_id, status);
+
+CREATE TABLE IF NOT EXISTS stage_result_outbox (
+  id INTEGER PRIMARY KEY REFERENCES job_step_logs(id) ON DELETE CASCADE,
+  payload_json TEXT NOT NULL
+);
+
+-- A durable receipt prevents another import while an ERP mutation has an unknown outcome.
+CREATE TABLE IF NOT EXISTS draft_attempts (
+  job_id TEXT NOT NULL REFERENCES jobs(job_id),
+  shop_id TEXT NOT NULL REFERENCES supplier_shops(shop_id),
+  source_ids TEXT NOT NULL,
+  receipt TEXT,
+  PRIMARY KEY (job_id, shop_id)
+);
+
+CREATE TABLE IF NOT EXISTS verified_publications (
+  batch_id TEXT NOT NULL REFERENCES publish_batches(batch_id),
+  draft_id TEXT NOT NULL,
+  PRIMARY KEY (batch_id, draft_id)
+);
+
+CREATE TABLE IF NOT EXISTS feishu_inbox (
+  event_id TEXT PRIMARY KEY,
+  chat_id TEXT NOT NULL,
+  sender_open_id TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  response_json TEXT,
+  completed INTEGER NOT NULL DEFAULT 0,
+  retry_after INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS worker_notifications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  payload_json TEXT NOT NULL
+);

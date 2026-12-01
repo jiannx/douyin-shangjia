@@ -1,0 +1,173 @@
+export type StageName =
+  | 'M1_Discover'
+  | 'M2_PriceCheck'
+  | 'M3_Sourcing'
+  | 'M4_Enrich'
+  | 'M5a_Draft'
+  | 'M5b_Publish';
+
+export const pipelineModules = ['M1_Discover', 'M2_PriceCheck', 'M3_Sourcing', 'M4_Enrich', 'M5a_Draft'] as const;
+
+export type JobStatus =
+  | 'pending_confirm'
+  | 'queued'
+  | 'running'
+  | 'paused_captcha'
+  | 'awaiting_reconciliation'
+  | 'awaiting_publish_confirm'
+  | 'done'
+  | 'failed'
+  | 'cancelled';
+
+export type PublishBatchStatus =
+  | 'drafted'
+  | 'confirmed'
+  | 'publishing'
+  | 'published'
+  | 'cancelled'
+  | 'failed';
+
+export type ItemFilterDecision =
+  | 'pending'
+  | 'qualified'
+  | 'rejected_margin'
+  | 'rejected_duplicate_shop'
+  | 'failed';
+
+export interface PipelineStep {
+  module: StageName;
+  params: Record<string, unknown>;
+}
+
+export interface JobRecord {
+  job_id: string;
+  feishu_chat_id: string;
+  feishu_message_id: string | null;
+  sender_open_id: string;
+  raw_prompt: string;
+  pipeline: PipelineStep[];
+  current_step: number;
+  status: JobStatus;
+  resume_url: string | null;
+  error_msg: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateJobInput {
+  job_id: string;
+  feishu_chat_id: string;
+  feishu_message_id?: string | null;
+  sender_open_id: string;
+  raw_prompt: string;
+  pipeline: PipelineStep[];
+}
+
+export interface CandidateItemRecord {
+  item_id: string;
+  job_id: string;
+  douyin_item_id: string | null;
+  douyin_title: string;
+  douyin_price: number;
+  douyin_sales: number;
+  image_path: string;
+  pdd_raw_prices_json: string | null;
+  pdd_floor_price: number | null;
+  supplier_shop_id: string | null;
+  source_1688_price: number | null;
+  estimated_margin: number | null;
+  filter_decision: ItemFilterDecision;
+  error_msg: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface InsertCandidateItemInput {
+  item_id: string;
+  job_id: string;
+  douyin_item_id?: string | null;
+  douyin_title: string;
+  douyin_price: number;
+  douyin_sales: number;
+  image_path: string;
+}
+
+export interface SupplierShopInput {
+  shop_id: string;
+  shop_name?: string | null;
+  shop_url: string;
+  supports_dropshipping?: boolean;
+  repeat_buyer_rate?: number | null;
+  rating_score?: number | null;
+  last_job_id?: string | null;
+}
+
+export interface SupplierShopRecord {
+  shop_id: string;
+  shop_name: string | null;
+  shop_url: string;
+  supports_dropshipping: number;
+  repeat_buyer_rate: number | null;
+  rating_score: number | null;
+  publish_status: 'discovered' | 'drafted' | 'published' | 'skipped' | 'failed';
+  last_job_id: string | null;
+  last_published_at: string | null;
+}
+
+export interface PublishBatchRecord {
+  batch_id: string;
+  job_id: string;
+  supplier_shop_id: string;
+  target_top_n: number;
+  draft_success_count: number;
+  draft_failed_count: number;
+  report_json: string | null;
+  status: PublishBatchStatus;
+  confirmed_by: string | null;
+  confirmed_at: string | null;
+  published_at: string | null;
+  error_msg: string | null;
+}
+
+export interface DraftReport {
+  job_id: string;
+  batch_ids: string[];
+  shop_count: number;
+  shop_names: string[];
+  draft_success_count: number;
+  draft_failed_count: number;
+  price_range: string;
+  avg_margin_pct: number;
+  warnings: string[];
+}
+
+export interface StageRunRequest {
+  job_id: string;
+  step_index: number;
+  module: StageName;
+  params: Record<string, unknown>;
+  resume_url?: string;
+}
+
+export interface StageRunResult {
+  job_id: string;
+  step_index: number;
+  module: StageName;
+  status: 'done' | 'awaiting_reconciliation' | 'paused_captcha' | 'awaiting_publish_confirm' | 'failed';
+  summary: Record<string, unknown>;
+  screenshot_path?: string;
+  feishu_image_key?: string;
+  pause_id?: number;
+  draft_report?: DraftReport;
+  error_msg?: string;
+}
+
+export interface ActionNotice {
+  job_id: string;
+  status: 'card_action';
+  job_status: JobStatus;
+  step_index: number;
+  line: string;
+}
+
+export type WorkerNotification = StageRunResult | ActionNotice;

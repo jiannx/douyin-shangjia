@@ -1,0 +1,4 @@
+allowBuilds:
+  esbuild: true
+  '@ffmpeg-installer/darwin-arm64': true
+  protobufjs: true

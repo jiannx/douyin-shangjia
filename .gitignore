@@ -1,0 +1,12 @@
+node_modules/
+dist/
+data/
+.env
+.env.acceptance
+.env.acceptance.*
+!.env.acceptance.example
+*.db
+*.db-wal
+*.db-shm
+midscene_run/
+.DS_Store
