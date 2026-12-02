@@ -11,8 +11,7 @@ describe('M4 毛利过滤与全局历史店铺去重引擎', () => {
     store = new TaskStore(':memory:');
     store.createJob({
       job_id: 'job_history',
-      feishu_chat_id: 'oc_1',
-      sender_open_id: 'ou_1',
+      source: 'integration', owner_id: 'ou_1',
       raw_prompt: '历史任务',
       pipeline: [{ module: 'M5a_Draft', params: { top_n: 30 } }],
     });

@@ -17,6 +17,12 @@ importers:
       '@midscene/web':
         specifier: 1.18.3
         version: 1.18.3(@types/node@24.19.4)(bare-buffer@3.7.3)(debug@4.4.3(supports-color@7.2.0))(playwright@1.65.1)(supports-color@7.2.0)
+      '@xmldom/xmldom':
+        specifier: 0.9.12
+        version: 0.9.12
+      bootstrap:
+        specifier: ~5.3.9
+        version: 5.3.9(@popperjs/core@2.11.8)
       dotenv:
         specifier: ^16.4.7
         version: 16.6.1
@@ -603,6 +609,9 @@ packages:
       puppeteer:
         optional: true
 
+  '@popperjs/core@2.11.8':
+    resolution: {integrity: sha512-P1st0aksCrn9sGZhp8GMYwBnQsbvAWsZAX44oXNNvLHGqAOcoVxmjZiohstwQ7SqKnbR47akdNi+uleWD8+g6A==}
+
   '@protobufjs/aspromise@1.1.2':
     resolution: {integrity: sha512-j+gKExEuLmKwvz3OgROXtrJ2UG2x8Ch2YZUxahh+s1F2HZ+wAceUNLkvy6zKCPVRkU++ZWQrdxsUeQXmcg4uoQ==}
 
@@ -1046,6 +1055,11 @@ packages:
   body-parser@1.20.9:
     resolution: {integrity: sha512-FISIQxV5u91Y9gvuFq3q/tA/qTqLJn3AhRcEvyozyhJTh5OBFFtv827AdHU7Rbyct4r+Ba1/99oFa1Y3yuFsdw==}
     engines: {node: '>= 0.8', npm: 1.2.8000 || >= 1.4.16}
+
+  bootstrap@5.3.9:
+    resolution: {integrity: sha512-20cU0rcfw8WdxtVbmfU+xT2EjvVTw9Ror/h1Qvd7DXCujRg8OO9mdBCsmTHdJFf3BuadmBNJtgIuUXsBqSkk/w==}
+    peerDependencies:
+      '@popperjs/core': ^2.11.8
 
   bplist-creator@0.3.0:
     resolution: {integrity: sha512-tpB/FR5DoHotN/szYoOGCnP0/ActTO7QI21T+Z7bA3FsiQXSnm1CrklAxgFXd8wdvWnEVvo5qedvfhGwblf7RA==}
@@ -2870,6 +2884,8 @@ snapshots:
       - supports-color
       - utf-8-validate
 
+  '@popperjs/core@2.11.8': {}
+
   '@protobufjs/aspromise@1.1.2': {}
 
   '@protobufjs/base64@1.1.2': {}
@@ -3314,6 +3330,10 @@ snapshots:
       unpipe: 1.0.0
     transitivePeerDependencies:
       - supports-color
+
+  bootstrap@5.3.9(@popperjs/core@2.11.8):
+    dependencies:
+      '@popperjs/core': 2.11.8
 
   bplist-creator@0.3.0:
     dependencies:

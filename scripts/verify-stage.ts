@@ -2,8 +2,8 @@ import { mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { calculateFloorPrice } from '../src/domain/floor-price.js';
-import { normalizeParams } from '../src/domain/pipeline.js';
-import { parse1688ShopId } from '../src/domain/sourcing-1688.js';
+import { normalizeNewStep } from '../src/domain/pipeline.js';
+import { is1688OfferId, parse1688ShopId } from '../src/domain/sourcing-1688.js';
 import { DeviceRunner } from '../src/runner/device-runner.js';
 import { createPipelineStageExecutor } from '../src/runner/real-stage-executor.js';
 import { TaskStore } from '../src/store/task-store.js';
@@ -23,10 +23,11 @@ function uniqueIds(value: unknown): value is string[] {
 
 async function seed(store: TaskStore, stage: StageName, fixture: StageFixture, inputImage: string | undefined) {
   const module = stage === 'M5b_Publish' ? 'M5a_Draft' : stage;
-  const params = normalizeParams(module, { ...(module === 'M1_Discover' ? { limit: 1 } : {}),
+  const step = normalizeNewStep(module, { ...(module === 'M1_Discover' ? { limit: 1 } : {}),
     ...(module === 'M5a_Draft' ? { top_n: 1 } : {}), ...fixture.params });
-  store.createJob({ job_id: jobId, feishu_chat_id: 'acceptance', sender_open_id: owner, raw_prompt: '独立阶段验收',
-    pipeline: [{ module, params }] });
+  const { params } = step;
+  store.createJob({ job_id: jobId, owner_id: owner, raw_prompt: '独立阶段验收',
+    pipeline: [step] });
   if (stage === 'M1_Discover') {
     store.enqueueOrStartJob(jobId);
     return;
@@ -43,7 +44,8 @@ async function seed(store: TaskStore, stage: StageName, fixture: StageFixture, i
       if (item.pdd_floor !== undefined) store.updateItemPddPrice(itemId, [], item.pdd_floor);
       if (!shop || parse1688ShopId(shop.url) !== shop.id) throw new Error('提供与 1688 地址对应的 fixture.shop.id');
       store.upsertSupplierShop({ shop_id: shop.id, shop_url: shop.url, last_job_id: jobId });
-      store.updateItemSourcing(itemId, shop.id, item.source_cost ?? null);
+      if (params.copy_mode === 'matched_offers' && !is1688OfferId(item.offer_id)) throw new Error('商品链接验收需要 fixture.item.offer_id');
+      store.updateItemSourcing(itemId, shop.id, item.source_cost ?? null, item.offer_id);
       if (stage === 'M5a_Draft') {
         const margin = item.margin;
         if (typeof margin !== 'number' || !Number.isFinite(margin) || margin < 0 || margin > 1) throw new Error('草稿验收需要已核定的 item.margin');
@@ -95,7 +97,7 @@ async function main() {
   if (live && ['M1_Discover', 'M2_PriceCheck'].includes(stage)) resource = required(process.env, 'ANDROID_DEVICE_ID');
   if (live && (stage === 'M5a_Draft' || stage === 'M5b_Publish')) {
     const erp = stage === 'M5a_Draft'
-      ? normalizeParams(stage, fixture.params ?? {}).erp : fixture.batch?.erp;
+      ? normalizeNewStep(stage, fixture.params ?? {}).params.erp : fixture.batch?.erp;
     if (erp !== 'miaoshou' && erp !== 'doudian') throw new Error('草稿验收需要有效的 ERP 配置');
     resource = required(process.env, erp.toUpperCase() + '_TEST_SHOP_ID');
   }
@@ -117,12 +119,14 @@ async function main() {
     const job = store.getJob(jobId);
     if (!job) throw new Error('验收运行未完成初始化，请开启新运行');
     if (values['draft-receipt']) {
-      const { shop_id, source_ids, draft_ids } = JSON.parse(await readFile(values['draft-receipt'], 'utf8'));
-      if (typeof shop_id !== 'string' || !uniqueIds(source_ids) || !uniqueIds(draft_ids) ||
-          !store.reconcileDraftReceipt(jobId, shop_id, source_ids, draft_ids)) throw new Error('回执与当前导入记录不符');
+      const { shop_id, source_ids, draft_ids, target_shop_id, items } = JSON.parse(await readFile(values['draft-receipt'], 'utf8'));
+      const valid = typeof shop_id === 'string' && (target_shop_id !== undefined || items !== undefined
+        ? typeof target_shop_id === 'string' && store.reconcileMatchedDraftReceipt(jobId, shop_id, target_shop_id, items)
+        : uniqueIds(source_ids) && uniqueIds(draft_ids) && store.reconcileDraftReceipt(jobId, shop_id, source_ids, draft_ids));
+      if (!valid) throw new Error('回执与当前导入记录不符');
     } else if (previous && job.status !== 'running') {
       const cardAction = job.status === 'paused_captcha' ? 'resume_captcha' : 'reconcile_publish';
-      if (!store.applyCardAction(job, cardAction, { step_index: job.current_step,
+      if (!store.applyJobAction(job, cardAction, { step_index: job.current_step,
         pause_id: store.currentPauseId(jobId, job.current_step), review_id: store.latestLogId(jobId) }, false)) {
         throw new Error('该状态不能直接续跑。草稿导入待核对时可提供 --draft-receipt');
       }

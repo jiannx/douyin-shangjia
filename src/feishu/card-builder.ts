@@ -1,4 +1,6 @@
 import type { DraftReport, JobRecord, StageName } from '../types.js';
+import { DEFAULT_DISCOVERY_MINUTES, describeDouyinDiscovery } from '../domain/discovery-progress.js';
+import type { ManualPauseReason } from '../runner/stage-adapters.js';
 
 export interface FeishuCardPayload {
   config: {
@@ -102,11 +104,17 @@ export function buildCaptchaPauseCard(
   imageKey: string | undefined,
   stepIndex: number,
   pauseId: number,
+  reason?: ManualPauseReason,
 ): FeishuCardPayload {
+  const needsUnlock = reason === 'android_unlock_required';
+  const actionLabel = needsUnlock ? '解锁 Android 设备' : reason === 'login_required' ? '登录' : '安全验证';
+  const instructions = needsUnlock ? '请唤醒并解锁 Android 设备，随后点击继续执行。'
+    : stage === 'M3_Sourcing' ? '请在 Worker 所在电脑的项目专用 Chrome 中完成 1688 登录或验证，随后点击继续执行。'
+    : '请先在设备端完成，随后点击继续执行。';
   return {
     config: BASE_CONFIG,
     header: {
-      title: { tag: 'plain_text', content: `需要人工处理验证码 · ${stage}` },
+      title: { tag: 'plain_text', content: `需要人工${actionLabel} · ${stage}` },
       template: 'orange',
     },
     elements: [
@@ -114,7 +122,7 @@ export function buildCaptchaPauseCard(
         tag: 'div',
         text: {
           tag: 'lark_md',
-          content: `任务 \`${job.job_id}\` 在 **${stage}** 触发验证，请先在设备端手动完成，随后点击下方按钮继续执行。`,
+          content: `任务 \`${job.job_id}\` 在 **${stage}** 等待${actionLabel}。${instructions}`,
         },
       },
       ...(imageKey ? [{
@@ -127,10 +135,16 @@ export function buildCaptchaPauseCard(
         actions: [
           {
             tag: 'button',
-            text: { tag: 'plain_text', content: '已处理，继续执行' },
+            text: { tag: 'plain_text', content: needsUnlock ? '已解锁，继续执行' : '已处理，继续执行' },
             type: 'primary',
             value: { action: 'resume_captcha', job_id: job.job_id, step_index: stepIndex, pause_id: pauseId },
           },
+          ...(stage === 'M1_Discover' ? [{
+            tag: 'button',
+            text: { tag: 'plain_text', content: '取消本次选品' },
+            type: 'danger',
+            value: { action: 'cancel_job', job_id: job.job_id, step_index: stepIndex, pause_id: pauseId },
+          }] : []),
         ],
       },
     ],
@@ -141,6 +155,10 @@ export function buildCaptchaPauseCard(
  * 4. M5a 草稿箱汇总报告卡片（人工确认后异步触发 M5b 正式上架）
  */
 export function buildDraftReportCard(job: JobRecord, report: DraftReport, publishEnabled = true): FeishuCardPayload {
+  const hasDrafts = report.draft_success_count > 0;
+  const outcome = report.copy_failed_count === undefined
+    ? `**进草稿箱结果**：成功 ${report.draft_success_count} 款 / 失败 ${report.draft_failed_count} 款`
+    : `**商品复制结果**：已核实草稿 ${report.draft_success_count} 款 / 已下架 ${report.copy_off_shelf_count ?? 0} 款 / 复制失败 ${report.copy_failed_count} 款`;
   const warningText =
     report.warnings.length > 0
       ? `\n\n**需人工留意**：\n${report.warnings.map((w) => `- ${w}`).join('\n')}`
@@ -149,9 +167,8 @@ export function buildDraftReportCard(job: JobRecord, report: DraftReport, publis
   return {
     config: BASE_CONFIG,
     header: {
-      title: { tag: 'plain_text', content: publishEnabled
-        ? `草稿箱已就绪 · 待确认上架 (${job.job_id})`
-        : `草稿箱已就绪 · 验收止于草稿 (${job.job_id})` },
+      title: { tag: 'plain_text', content: !hasDrafts ? `复制结果 · 无已核实草稿 (${job.job_id})`
+        : publishEnabled ? `草稿箱已就绪 · 待确认上架 (${job.job_id})` : `草稿箱已就绪 · 验收止于草稿 (${job.job_id})` },
       template: 'orange',
     },
     elements: [
@@ -161,13 +178,13 @@ export function buildDraftReportCard(job: JobRecord, report: DraftReport, publis
           tag: 'lark_md',
           content: [
             `**命中源头店铺**：${report.shop_count} 家（${report.shop_names.join('、')}）`,
-            `**进草稿箱结果**：成功 ${report.draft_success_count} 款 / 失败 ${report.draft_failed_count} 款`,
+            outcome,
             `**选店样本（每店一款，共 ${report.shop_count} 款）的抖音售价带**：${report.price_range}　|　**选店样本平均预估毛利率**：${report.avg_margin_pct}%`,
           ].join('\n') + warningText,
         },
       },
-      {
-        tag: 'action',
+      ...(hasDrafts ? [{
+        tag: 'action' as const,
         actions: [
           ...(publishEnabled ? [{
             tag: 'button',
@@ -190,7 +207,7 @@ export function buildDraftReportCard(job: JobRecord, report: DraftReport, publis
             },
           },
         ],
-      },
+      }] : []),
     ],
   };
 }
@@ -201,6 +218,21 @@ export function buildReconciliationCard(job: JobRecord, module: StageName, revie
     card.elements.push({
       tag: 'action', actions: [{ tag: 'button', text: { tag: 'plain_text', content: '核对结果并继续获批批次' },
         value: { action: 'reconcile_publish', job_id: job.job_id, review_id: reviewId } }],
+    });
+  }
+  return card;
+}
+
+export function buildStageFailureCard(job: JobRecord, module: StageName, reviewId?: number, summary?: Record<string, unknown>): FeishuCardPayload {
+  const card = buildProgressCard(job, [`${module} 执行失败`, job.error_msg ?? '原因未知']);
+  const discovery = module === 'M1_Discover' ? describeDouyinDiscovery(summary) : undefined;
+  if (discovery) card.elements.push({ tag: 'div', text: { tag: 'plain_text', content: discovery } });
+  if (reviewId !== undefined) {
+    const timedOut = module === 'M1_Discover' && summary?.stop_reason === 'time_limit_reached';
+    card.elements.push({
+      tag: 'action', actions: [{ tag: 'button',
+        text: { tag: 'plain_text', content: timedOut ? `延长 ${DEFAULT_DISCOVERY_MINUTES} 分钟并继续选品` : '已处理，继续执行' },
+        type: 'primary', value: { action: timedOut ? 'extend_discovery' : 'retry_failed', job_id: job.job_id, review_id: reviewId } }],
     });
   }
   return card;

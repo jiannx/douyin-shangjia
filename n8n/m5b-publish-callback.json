@@ -101,7 +101,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "={{ ($env.WORKER_BASE_URL || 'http://host.docker.internal:3100') + '/internal/feishu/action' }}",
+        "url": "={{ ($env.FEISHU_GATEWAY_BASE_URL || 'http://host.docker.internal:3101') + '/internal/feishu/action' }}",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [

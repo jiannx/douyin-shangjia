@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DeviceRunner } from '../src/runner/device-runner.js';
 import { TaskStore } from '../src/store/task-store.js';
 
@@ -9,8 +9,7 @@ describe('DeviceRunner', () => {
     store = new TaskStore(':memory:');
     store.createJob({
       job_id: 'job_1',
-      feishu_chat_id: 'oc_1',
-      sender_open_id: 'ou_1',
+      source: 'integration', owner_id: 'ou_1',
       raw_prompt: '男装',
       pipeline: [
         { module: 'M1_Discover', params: { keyword: '男装' } },
@@ -20,12 +19,12 @@ describe('DeviceRunner', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     store.close();
   });
 
-  it('serializes concurrent stage submissions and posts async resumeUrl callbacks', async () => {
+  it('serializes concurrent stage submissions', async () => {
     const order: string[] = [];
-    const callbacks: Array<{ url: string; payload: unknown }> = [];
 
     const runner = new DeviceRunner(
       store,
@@ -41,9 +40,6 @@ describe('DeviceRunner', () => {
           summary: { ok: true },
         };
       },
-      async (url, payload) => {
-        callbacks.push({ url, payload });
-      },
     );
 
     store.enqueueOrStartJob('job_1');
@@ -52,14 +48,12 @@ describe('DeviceRunner', () => {
       step_index: 0,
       module: 'M1_Discover',
       params: {},
-      resume_url: 'http://localhost:5678/webhook-waiting/1',
     });
     const p2 = runner.submitStage({
       job_id: 'job_1',
       step_index: 1,
       module: 'M5a_Draft',
       params: { top_n: 30 },
-      resume_url: 'http://localhost:5678/webhook-waiting/2',
     });
 
     await Promise.all([p1, p2]);
@@ -70,7 +64,52 @@ describe('DeviceRunner', () => {
       'start:M5a_Draft',
       'end:M5a_Draft',
     ]);
-    expect(callbacks).toHaveLength(2);
     expect(store.getJob('job_1')?.status).toBe('awaiting_publish_confirm');
+  });
+
+  it('marks timeout while a command settles and keeps the device locked until it returns', async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const executor = vi.fn(async (req) => {
+      if (!executor.mock.calls[1]) await gate;
+      return { ...req, status: 'done' as const, summary: {} };
+    });
+    const runner = new DeviceRunner(store, executor);
+    store.enqueueOrStartJob('job_1');
+    const first = runner.submitStage(store.currentStage(store.getJob('job_1')!)!);
+    await vi.advanceTimersByTimeAsync(0);
+    const progress = store.getDiscoveryProgress('job_1')!;
+    expect(progress.deadline_ms - progress.started_at_ms).toBe(600_000);
+    await vi.advanceTimersByTimeAsync(600_000);
+    const failed = store.getJob('job_1')!;
+    expect(failed).toMatchObject({ status: 'failed', current_step: 0, error_msg: '抖音选品超时' });
+    const review_id = store.currentFailureId(failed);
+    expect(store.applyJobAction(failed, 'retry_failed', { review_id }, false)).toBe(false);
+    expect(store.applyJobAction(failed, 'extend_discovery', { review_id, extra_minutes: 1 }, false)).toBe(true);
+    const second = runner.submitStage(store.currentStage(store.getJob('job_1')!)!);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(executor).toHaveBeenCalledTimes(1);
+    expect(store.getDiscoveryProgress('job_1')).toMatchObject({
+      started_at_ms: progress.started_at_ms, deadline_ms: Date.now() + 60_000,
+    });
+    release();
+    expect(await first).toMatchObject({ status: 'failed', summary: { stop_reason: 'time_limit_reached' } });
+    expect(await second).toMatchObject({ status: 'done' });
+    expect(store.getJob('job_1')).toMatchObject({ status: 'running', current_step: 1 });
+  });
+
+  it('expires at the original deadline while waiting for verification', async () => {
+    vi.useFakeTimers();
+    const runner = new DeviceRunner(store, async req => ({
+      ...req, status: 'paused_captcha', summary: { reason: 'security_verification' },
+    }));
+    store.enqueueOrStartJob('job_1');
+    await runner.submitStage(store.currentStage(store.getJob('job_1')!)!);
+    expect(store.getJob('job_1')?.status).toBe('paused_captcha');
+    await vi.advanceTimersByTimeAsync(600_000);
+    store.expireWaitingDiscovery(true);
+    expect(store.getJob('job_1')).toMatchObject({ status: 'failed', current_step: 0, error_msg: '抖音选品超时' });
+    expect(store.nextStageResult()?.result).toMatchObject({ status: 'failed', summary: { stop_reason: 'time_limit_reached' } });
   });
 });

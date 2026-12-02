@@ -1,12 +1,18 @@
+import type { DiscoveryEvent } from '../domain/discovery-progress.js';
 import type { PddPriceCandidate } from '../domain/floor-price.js';
 import type { Alibaba1688ShopCandidate } from '../domain/sourcing-1688.js';
 import type { StageName } from '../types.js';
+import type { OfferCopyReceipt } from '../domain/offer-copy.js';
+
+export const ANDROID_SCREEN_ASLEEP_MESSAGE = 'Android 屏幕处于休眠，请唤醒并解锁设备后重试';
+export type ManualPauseReason = 'login_required' | 'security_verification' | 'android_unlock_required';
 
 export class CaptchaDetectedError extends Error {
   constructor(
     public readonly stage: StageName,
-    public readonly screenshotPath: string,
+    public readonly screenshotPath: string | undefined,
     message = `Captcha or risk popup detected during ${stage}`,
+    public readonly reason?: ManualPauseReason,
   ) {
     super(message);
     this.name = 'CaptchaDetectedError';
@@ -19,6 +25,32 @@ export interface DiscoveredDouyinItem {
   price: number;
   sales: number;
   image_path: string;
+  detail_screenshot_path?: string;
+}
+
+export function normalizeCardTitle(title: string): string {
+  return title.trim().replace(/\s+/g, ' ').toLowerCase().slice(0, 16);
+}
+
+export interface DouyinDiscoveryResult {
+  items: DiscoveredDouyinItem[];
+  stopReason: 'target_reached' | 'no_results' | 'no_qualified_items' | 'search_exhausted' | 'search_limit' |
+    'budget_exhausted' | 'time_limit_reached' | 'search_interrupted' | 'rate_limited' | 'model_payment_required';
+  searchRetries: number;
+  logoRejectedCount: number;
+  detail?: string;
+}
+
+export interface DouyinDiscoveryInput {
+  jobId: string;
+  keyword: string;
+  salesMin: number;
+  salesMax: number;
+  limit: number;
+  existingTitles?: readonly string[];
+  deadlineMs?: number;
+  onItem?: (item: DiscoveredDouyinItem) => void;
+  onProgress?: (event: DiscoveryEvent) => void;
 }
 
 export interface DraftShopResult {
@@ -26,16 +58,12 @@ export interface DraftShopResult {
   draft_failed_count: number;
   warnings: string[];
   draft_ids: string[];
+  target_shop_id?: string;
+  items?: OfferCopyReceipt[];
 }
 
 export interface MobileAutomationAdapter {
-  discoverDouyinItems(input: {
-    jobId: string;
-    keyword: string;
-    salesMin: number;
-    salesMax: number;
-    limit: number;
-  }): Promise<DiscoveredDouyinItem[]>;
+  discoverDouyinItems(input: DouyinDiscoveryInput): Promise<DouyinDiscoveryResult | DiscoveredDouyinItem[]>;
 
   searchPddByImage(input: {
     jobId: string;
@@ -52,6 +80,7 @@ export interface PublishInput {
   shopId: string;
   draftIds: string[];
   erp: 'miaoshou' | 'doudian';
+  targetShopId?: string;
 }
 
 export interface WebAutomationAdapter {
@@ -69,6 +98,14 @@ export interface WebAutomationAdapter {
     beforeSave: (sourceIds: string[]) => void;
     erp: 'miaoshou' | 'doudian';
   }): Promise<DraftShopResult>;
+
+  matchedOfferTarget?(): string;
+  draftMatchedOffers?(input: {
+    jobId: string;
+    sourceIds: string[];
+    targetShopId: string;
+    beforeSave: () => void;
+  }): Promise<OfferCopyReceipt[]>;
 
   publishDraftBatch(input: PublishInput & { beforeSubmit(): void }): Promise<{ published_ids: string[] }>;
   verifyPublished(input: PublishInput): Promise<string[]>;

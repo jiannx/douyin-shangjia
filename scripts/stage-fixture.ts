@@ -8,7 +8,7 @@ export const stages = {
 
 export interface StageFixture {
   params?: Record<string, unknown>;
-  item?: { title: string; price: number; sales: number; image?: string; pdd_floor?: number; source_cost?: number; margin?: number };
+  item?: { title: string; price: number; sales: number; image?: string; pdd_floor?: number; source_cost?: number; margin?: number; offer_id?: string };
   shop?: { id: string; url: string };
   batch?: { erp: 'miaoshou' | 'doudian'; draft_ids: string[] };
   pdd?: Awaited<ReturnType<MobileAutomationAdapter['searchPddByImage']>>;
@@ -37,6 +37,11 @@ export function fixtureAdapters(fixture: StageFixture): { mobile: MobileAutomati
         const ids = Array.from({ length: topN }, (_, i) => 'fixture-product-' + (i + 1));
         beforeSave(ids);
         return { draft_ids: ids, draft_success_count: ids.length, draft_failed_count: 0, warnings: [] };
+      },
+      matchedOfferTarget() { return 'fixture-target-shop'; },
+      async draftMatchedOffers({ sourceIds, beforeSave }) {
+        beforeSave();
+        return sourceIds.map(source_id => ({ source_id, status: 'draft', product_id: `fixture-${source_id}` }));
       },
       async publishDraftBatch({ draftIds, beforeSubmit }) {
         beforeSubmit();

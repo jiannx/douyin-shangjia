@@ -1,6 +1,7 @@
 import type { DraftReport, StageRunRequest, StageRunResult } from '../types.js';
 import type { TaskStore } from '../store/task-store.js';
-import { CaptchaDetectedError, type DraftShopResult, type WebAutomationAdapter } from './stage-adapters.js';
+import type { DraftShopResult, WebAutomationAdapter } from './stage-adapters.js';
+import { matchedDraftResult, type OfferCopyReceipt } from '../domain/offer-copy.js';
 
 export async function runM5aDraft(
   req: StageRunRequest,
@@ -9,6 +10,7 @@ export async function runM5aDraft(
 ): Promise<StageRunResult> {
   const topN = Number(req.params.top_n ?? 30);
   const erp = req.params.erp === 'doudian' ? 'doudian' : 'miaoshou';
+  const useMatchedOffers = req.params.copy_mode === 'matched_offers';
   const qualifiedShops = store.listQualifiedShopsForJob(req.job_id);
 
   if (qualifiedShops.length === 0) {
@@ -28,6 +30,7 @@ export async function runM5aDraft(
   const margins: number[] = [];
   let totalSuccess = 0;
   let totalFailed = 0;
+  const copyItems: OfferCopyReceipt[] = [];
 
   const existingBatches = store.listJobPublishBatches(req.job_id);
   for (const shop of qualifiedShops) {
@@ -35,6 +38,7 @@ export async function runM5aDraft(
     const existing = existingBatches.find((batch) => batch.supplier_shop_id === shop.shop_id);
     const attempt = store.draftAttempt(req.job_id, shop.shop_id);
     if (!existing && !attempt && store.isShopAlreadyPublishedOrDrafted(shop.shop_id)) {
+      store.rejectQualifiedItemsForProcessedShop(req.job_id, shop.shop_id);
       warnings.push(`店铺 ${shop.shop_id} 已由其他任务处理，跳过采集`);
       continue;
     }
@@ -53,12 +57,37 @@ export async function runM5aDraft(
       draftRes = JSON.parse(String(attempt.receipt));
     } else {
       try {
-        draftRes = await web.draftTopProducts({ jobId: req.job_id, shopId: shop.shop_id, shopUrl: shop.shop_url, topN, erp,
-          beforeSave: ids => store.beginDraft(req.job_id, shop.shop_id, ids) });
+        if (useMatchedOffers) {
+          if (!web.matchedOfferTarget || !web.draftMatchedOffers) throw new Error('当前 ERP 未启用按商品链接复制');
+          const targetShopId = web.matchedOfferTarget();
+          const offers = [...new Set(store.listQualifiedOfferIds(req.job_id, shop.shop_id))];
+          const available = offers.filter(id => !store.isOfferCopyBlocked(targetShopId, id));
+          const sourceIds = available.slice(0, topN);
+          if (available.length < offers.length) warnings.push(`店铺 ${shop.shop_id} 有商品已复制或提交待核对`);
+          if (!sourceIds.length) {
+            if (!offers.length) warnings.push(`店铺 ${shop.shop_id} 缺少可复制的 1688 商品 ID`);
+            continue;
+          }
+          const items = await web.draftMatchedOffers({ jobId: req.job_id, sourceIds, targetShopId,
+            beforeSave: () => store.beginMatchedDraft(req.job_id, shop.shop_id, targetShopId, sourceIds) });
+          const receipt = matchedDraftResult(targetShopId, sourceIds, items);
+          if (!receipt || !store.draftAttempt(req.job_id, shop.shop_id)) {
+            throw new Error('ERP 未返回可核对的商品级回执或提交记录');
+          }
+          draftRes = receipt;
+        } else {
+          draftRes = await web.draftTopProducts({ jobId: req.job_id, shopId: shop.shop_id, shopUrl: shop.shop_url, topN, erp,
+            beforeSave: ids => store.beginDraft(req.job_id, shop.shop_id, ids) });
+        }
       } catch (error) {
         const pending = store.draftAttempt(req.job_id, shop.shop_id);
         if (pending) {
           return pendingReview(`店铺 ${shop.shop_id} 导入结果待核对。原始商品：${pending.source_ids}。${String(error)}`);
+        }
+        if (store.isShopAlreadyPublishedOrDrafted(shop.shop_id)) {
+          store.rejectQualifiedItemsForProcessedShop(req.job_id, shop.shop_id);
+          warnings.push(`店铺 ${shop.shop_id} 已由其他任务处理，跳过采集`);
+          continue;
         }
         throw error;
       }
@@ -78,7 +107,8 @@ export async function runM5aDraft(
         target_top_n: topN,
         draft_success_count: draftRes.draft_success_count,
         draft_failed_count: draftRes.draft_failed_count,
-        report_json: { shop_name: shop.shop_name, warnings: draftRes.warnings, erp, draft_ids: draftIds },
+        report_json: { shop_name: shop.shop_name, warnings: draftRes.warnings, erp, draft_ids: draftIds,
+          target_shop_id: draftRes.target_shop_id, items: draftRes.items },
       });
     }
 
@@ -87,6 +117,7 @@ export async function runM5aDraft(
     totalSuccess += draftRes.draft_success_count;
     totalFailed += draftRes.draft_failed_count;
     warnings.push(...(draftRes.warnings ?? []));
+    copyItems.push(...(draftRes.items ?? []));
     prices.push(shop.douyin_price);
     if (shop.estimated_margin !== null) {
       margins.push(shop.estimated_margin);
@@ -99,6 +130,10 @@ export async function runM5aDraft(
     margins.length > 0
       ? Math.round((margins.reduce((a, b) => a + b, 0) / margins.length) * 100)
       : 0;
+  const copyCounts = useMatchedOffers ? {
+    copy_off_shelf_count: copyItems.filter(item => item.status === 'off_shelf').length,
+    copy_failed_count: copyItems.filter(item => item.status === 'failed').length,
+  } : {};
 
   const draftReport: DraftReport = {
     job_id: req.job_id,
@@ -110,6 +145,7 @@ export async function runM5aDraft(
     price_range: prices.length ? `¥${minPrice} - ¥${maxPrice}` : '无样本',
     avg_margin_pct: avgMarginPct,
     warnings,
+    ...copyCounts,
   };
 
   return {
@@ -123,6 +159,8 @@ export async function runM5aDraft(
       draft_success_count: totalSuccess,
       draft_failed_count: totalFailed,
       warnings,
+      ...copyCounts,
+      ...(useMatchedOffers && { copy_items: copyItems }),
     },
     draft_report: draftReport,
   };
@@ -136,7 +174,7 @@ export async function runM5bPublish(
   const job = store.getJob(req.job_id);
   const batches = store.listJobPublishBatches(req.job_id);
   if (!job || job.status !== 'running' || job.current_step !== job.pipeline.length || !batches.length ||
-      batches.some(b => b.confirmed_by !== job.sender_open_id || !b.confirmed_at)) {
+      batches.some(b => b.confirmed_by !== job.owner_id || !b.confirmed_at)) {
     throw new Error('任务没有有效的正式上架审批');
   }
 
@@ -160,7 +198,7 @@ export async function runM5bPublish(
       store.recordVerified(batch.batch_id, ids);
     } catch (error) {
       if (submitting && store.getPublishBatch(batch.batch_id)?.status === 'confirmed') {
-        if (!(error instanceof CaptchaDetectedError)) store.updatePublishBatchStatus(batch.batch_id, 'failed', { error_msg: String(error) });
+        // No submission was attempted. Keep approval and allow a retry of this batch.
         throw error;
       }
       detail = String(error);
@@ -176,5 +214,5 @@ export async function runM5bPublish(
     publishedProducts += verified.size;
   }
   return { job_id: req.job_id, step_index: req.step_index, module: req.module, status: 'done',
-    summary: { confirmed_by: job.sender_open_id, published_batches: batches.length, published_products: publishedProducts } };
+    summary: { confirmed_by: job.owner_id, published_batches: batches.length, published_products: publishedProducts } };
 }

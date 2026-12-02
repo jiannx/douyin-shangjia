@@ -3,7 +3,6 @@ import type { StageRunRequest, StageRunResult } from '../types.js';
 import type { TaskStore } from '../store/task-store.js';
 
 export type StageExecutor = (req: StageRunRequest) => Promise<StageRunResult>;
-export type CallbackPoster = (url: string, payload: unknown) => Promise<void>;
 
 export const mockStageExecutor: StageExecutor = async (req) => {
   await new Promise((resolve) => setTimeout(resolve, 50));
@@ -38,45 +37,43 @@ export const mockStageExecutor: StageExecutor = async (req) => {
   };
 };
 
-export const postStageResult: CallbackPoster = async (url, payload) => {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Worker-Token': process.env.INTERNAL_API_TOKEN ?? '' },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(30_000),
-      });
-      if (!res.ok) throw new Error(`Stage callback failed (${res.status})`);
-      return;
-    } catch (error) {
-      if (attempt === 3) throw error;
-      await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
-    }
-  }
-};
-
-/**
- * 深模块：封装单台真机串行锁、阶段执行与异步 resumeUrl 回调
- */
 export class DeviceRunner {
   private chain: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly store: TaskStore,
     private readonly executor: StageExecutor = mockStageExecutor,
-    private readonly postCallback: CallbackPoster = postStageResult,
   ) {}
 
-  /**
-   * 异步提交一个阶段任务：严格串行排队执行，跑完后回调 n8n resumeUrl
-   */
   submitStage(req: StageRunRequest, notify = false): Promise<StageRunResult> {
+    const submittedAt = performance.now();
     const run = async (): Promise<StageRunResult> => {
+      const startedAt = performance.now();
       const { stage, attempt } = this.store.startStage(req);
+      const complete = (result: StageRunResult) => {
+        result.summary = { ...result.summary, device_queue_ms: Math.round(startedAt - submittedAt),
+          stage_ms: Math.round(performance.now() - startedAt) };
+        this.store.completeStage(result, notify, attempt);
+        return result;
+      };
+      let deadline: number | undefined;
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      let timedOut: StageRunResult | undefined;
       let result: StageRunResult;
       try {
         const params = stage.module === 'M5b_Publish' ? {} : normalizeParams(stage.module, stage.params);
+        if (stage.module === 'M1_Discover') {
+          deadline = this.store.beginDiscoveryProgress(stage.job_id, Number(params.time_limit_minutes));
+          if (Date.now() >= deadline) return complete(this.store.discoveryTimeout(stage));
+          // Keep the device locked until the pending operation settles, even if the job has timed out.
+          timeout = setTimeout(() => {
+            try {
+              timedOut = complete(this.store.discoveryTimeout(stage));
+            } catch (error) {
+              console.error('[DeviceRunner] 保存抖音选品超时状态失败', error);
+            }
+          }, deadline - Date.now());
+        }
         result = await this.executor({ ...stage, params });
         if (result.job_id !== stage.job_id || result.step_index !== stage.step_index || result.module !== stage.module) {
           throw new Error('执行结果与领取的阶段不一致');
@@ -91,10 +88,11 @@ export class DeviceRunner {
           summary: {},
           error_msg: errorMsg,
         };
+      } finally {
+        clearTimeout(timeout);
       }
-
-      this.store.completeStage(result, notify, attempt);
-      return result;
+      if (timedOut) return timedOut;
+      return complete(deadline !== undefined && Date.now() >= deadline ? this.store.discoveryTimeout(stage) : result);
     };
 
     const next = this.chain.then(run, run);
@@ -102,9 +100,6 @@ export class DeviceRunner {
       () => undefined,
       () => undefined,
     );
-    return next.then(async (result) => {
-      if (req.resume_url) await this.postCallback(req.resume_url, result);
-      return result;
-    });
+    return next;
   }
 }

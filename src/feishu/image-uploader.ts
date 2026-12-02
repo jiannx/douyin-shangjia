@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export type FeishuImageUploader = (localImagePath: string) => Promise<string | null>;
+export type FeishuImageUploader = (image: string | Blob) => Promise<string | null>;
 
 const DEFAULT_TOKEN_TTL_SECONDS = 7200;
 const TOKEN_REFRESH_BUFFER_MS = 300_000;
@@ -26,6 +26,7 @@ export function createFeishuImageUploader(
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
+        signal: AbortSignal.timeout(4_000),
       },
     );
     if (!tokenRes.ok) {
@@ -44,38 +45,38 @@ export function createFeishuImageUploader(
     return cached.token;
   }
 
-  async function postImage(buffer: Buffer, fileName: string, token: string): Promise<Response> {
+  async function postImage(image: Blob, fileName: string, token: string): Promise<Response> {
     const form = new FormData();
     form.append('image_type', 'message');
-    form.append('image', new Blob([new Uint8Array(buffer)], { type: 'image/png' }), fileName);
+    form.append('image', image, fileName);
     return fetch('https://open.feishu.cn/open-apis/im/v1/images', {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
       },
       body: form,
+      signal: AbortSignal.timeout(8_000),
     });
   }
 
-  return async (localImagePath: string): Promise<string | null> => {
+  return async (input: string | Blob): Promise<string | null> => {
     if (!appId || !appSecret || appId.includes('xxxx')) {
       return null;
     }
-    if (!fs.existsSync(localImagePath)) {
-      return null;
-    }
+    const fromFile = typeof input === 'string';
+    if (fromFile && !fs.existsSync(input)) return null;
 
     let token = await getTenantToken();
     if (!token) return null;
 
-    const buffer = fs.readFileSync(localImagePath);
-    const fileName = path.basename(localImagePath);
-    let uploadRes = await postImage(buffer, fileName, token);
+    const image = fromFile ? new Blob([new Uint8Array(fs.readFileSync(input))], { type: 'image/png' }) : input;
+    const fileName = fromFile ? path.basename(input) : 'pause.png';
+    let uploadRes = await postImage(image, fileName, token);
     if (uploadRes.status === 401) {
       cached = null;
       token = await getTenantToken(true);
       if (!token) return null;
-      uploadRes = await postImage(buffer, fileName, token);
+      uploadRes = await postImage(image, fileName, token);
     }
     if (!uploadRes.ok) {
       throw new Error(`Feishu image upload failed (${uploadRes.status})`);

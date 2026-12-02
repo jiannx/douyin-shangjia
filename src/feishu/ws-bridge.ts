@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import * as lark from '@larksuiteoapi/node-sdk';
+import { requireInternalToken } from '../internal-token.js';
 
 const FEISHU_APP_ID = process.env.FEISHU_APP_ID;
 const FEISHU_APP_SECRET = process.env.FEISHU_APP_SECRET;
@@ -19,18 +20,18 @@ export function startFeishuWsBridge(): lark.WSClient {
   if (!FEISHU_APP_ID || !FEISHU_APP_SECRET || FEISHU_APP_ID.includes('xxxx')) {
     throw new Error('请先在 .env 中配置真实的 FEISHU_APP_ID 和 FEISHU_APP_SECRET');
   }
-  if (!INTERNAL_API_TOKEN) throw new Error('请配置 INTERNAL_API_TOKEN');
+  requireInternalToken(INTERNAL_API_TOKEN);
 
   const eventDispatcher = new lark.EventDispatcher({}).register({
-    // 1. 接收飞书单聊/群聊消息事件 -> 转发至本地 n8n Workflow A
+    // 新消息先送飞书网关落盘。
     'im.message.receive_v1': async (data) => {
       const eventId =
         (data as { event_id?: string }).event_id ??
         data.message?.message_id;
 
       if (!eventId) throw new Error('飞书事件缺少稳定标识');
-      const worker = process.env.WORKER_BASE_URL ?? `http://localhost:${process.env.WORKER_PORT ?? 3100}`;
-      await forward(worker + '/internal/events/receive', {
+      const gateway = process.env.FEISHU_GATEWAY_BASE_URL ?? `http://127.0.0.1:${process.env.FEISHU_GATEWAY_PORT ?? 3101}`;
+      await forward(gateway.replace(/\/$/, '') + '/internal/events/receive', {
         header: { event_id: eventId, event_type: 'im.message.receive_v1' },
         event: data,
       });
@@ -62,8 +63,4 @@ export function startFeishuWsBridge(): lark.WSClient {
     `[feishu-ws-bridge] 飞书 WebSocket 长连接已启动，转发目标: ${N8N_WEBHOOK_BASE_URL}`,
   );
   return wsClient;
-}
-
-if (import.meta.url === `file://${process.argv[1]}`) {
-  startFeishuWsBridge();
 }

@@ -2,6 +2,7 @@ export interface PddPriceCandidate {
   title: string;
   price: number;
   salesText?: string;
+  goodsId?: string;
 }
 
 export interface FloorPriceOptions {

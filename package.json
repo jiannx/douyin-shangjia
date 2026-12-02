@@ -12,7 +12,7 @@
     "t1:prototype": "tsx scripts/t1-prototype.ts",
     "n8n:up": "docker compose up -d",
     "n8n:import": "bash scripts/import-n8n-workflows.sh",
-    "feishu:bridge": "tsx src/feishu/ws-bridge.ts",
+    "feishu:bridge": "tsx src/feishu/server.ts",
     "test:stage": "tsx scripts/acceptance.ts stage",
     "test:acceptance": "tsx scripts/acceptance.ts"
   },
@@ -20,6 +20,8 @@
     "@larksuiteoapi/node-sdk": "^1.77.0",
     "@midscene/android": "^1.18.3",
     "@midscene/web": "1.18.3",
+    "@xmldom/xmldom": "0.9.12",
+    "bootstrap": "~5.3.9",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "playwright": "^1.65.1",

@@ -12,23 +12,16 @@ describe('TaskStore (SQLite WAL)', () => {
     store.close();
   });
 
-  it('deduplicates Feishu events by event_id', () => {
-    expect(store.recordFeishuEventIfNew('evt_1', 'oc_1', 'ou_1')).toBe(true);
-    expect(store.recordFeishuEventIfNew('evt_1', 'oc_1', 'ou_1')).toBe(false);
-  });
-
   it('enforces single-device serial queueing and FIFO dequeue', () => {
     store.createJob({
       job_id: 'job_1',
-      feishu_chat_id: 'oc_1',
-      sender_open_id: 'ou_1',
+      source: 'integration', owner_id: 'ou_1',
       raw_prompt: '男装 10-1000',
       pipeline: [{ module: 'M1_Discover', params: { keyword: '男装' } }],
     });
     store.createJob({
       job_id: 'job_2',
-      feishu_chat_id: 'oc_1',
-      sender_open_id: 'ou_1',
+      source: 'integration', owner_id: 'ou_1',
       raw_prompt: '女装 10-1000',
       pipeline: [{ module: 'M1_Discover', params: { keyword: '女装' } }],
     });
@@ -46,8 +39,7 @@ describe('TaskStore (SQLite WAL)', () => {
   it('tracks global supplier shop deduplication across jobs and two-phase publish batches', () => {
     store.createJob({
       job_id: 'job_1',
-      feishu_chat_id: 'oc_1',
-      sender_open_id: 'ou_1',
+      source: 'integration', owner_id: 'ou_1',
       raw_prompt: '男装',
       pipeline: [{ module: 'M5a_Draft', params: { top_n: 30 } }],
     });
@@ -80,7 +72,7 @@ describe('TaskStore (SQLite WAL)', () => {
   });
 
   it('records the new stage state and queues the callback until acknowledged', () => {
-    store.createJob({ job_id: 'job_1', feishu_chat_id: 'oc_1', sender_open_id: 'ou_1', raw_prompt: '男装',
+    store.createJob({ job_id: 'job_1', source: 'integration', owner_id: 'ou_1', raw_prompt: '男装',
       pipeline: [{ module: 'M1_Discover', params: {} }] });
     store.enqueueOrStartJob('job_1');
     const result = { job_id: 'job_1', step_index: 0, module: 'M1_Discover', status: 'done', summary: {} } as const;

@@ -1,0 +1,287 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express, { type Request, type Response } from 'express';
+import { DEFAULT_DISCOVERY_MINUTES, MAX_DISCOVERY_MINUTES } from '../domain/discovery-progress.js';
+import { normalizePipeline } from '../domain/pipeline.js';
+import type { TaskStore } from '../store/task-store.js';
+import { resolveCaptureImage } from '../store/capture-image.js';
+import { readItemEvidence, type ItemEvidence } from '../store/item-evidence.js';
+import type { JobRecord } from '../types.js';
+import { detailPage, listPage, page, statuses } from './views.js';
+
+const require = createRequire(import.meta.url);
+const base = '/dashboard';
+const operatorCookie = 'shangjia_operator';
+const pageSize = 25;
+const faviconSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#126255"/><path d="M8 11h16v3H8zm0 7h10v3H8z" fill="#fff"/></svg>';
+
+interface DashboardOptions {
+  pump: () => void;
+  mock: boolean;
+  publishEnabled: boolean;
+  captureDir?: string;
+  openSourcingBrowser?: (jobId: string) => Promise<void>;
+}
+
+const ownsJob = (job: JobRecord, operator: string) => job.source === 'dashboard' && job.owner_id === operator;
+const operatorId = (token: string) => 'dashboard:' + createHash('sha256').update(token).digest('hex');
+const localAddress = /^(?:127\.0\.0\.1|::1|::ffff:127\.0\.0\.1)$/;
+const localHost = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
+const field = (value: unknown) => typeof value === 'string' ? value.trim() : '';
+const ids = (value: unknown) => field(value).split(/\s+/).filter(Boolean);
+const jobUrl = (job: JobRecord) => base + '/jobs/' + encodeURIComponent(job.job_id);
+
+function parseFieldNumber(raw: string, label: string, min: number, max: number, integer = false, unit = ''): number {
+  const rangeError = () => {
+    if (max === Number.MAX_SAFE_INTEGER) {
+      return `${label}必须是${integer ? `不小于 ${min}${unit} 的整数` : `不小于 ${min}${unit} 的数字`}。`;
+    }
+    return `${label}必须是 ${min}${unit} 至 ${max}${unit} ${integer ? '之间的整数' : '之间的数字'}。`;
+  };
+  if (!raw) throw new Error(rangeError());
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < min || num > max || (integer && !Number.isSafeInteger(num))) {
+    throw new Error(rangeError());
+  }
+  return num;
+}
+
+function newPipeline(body: Record<string, unknown>, publishEnabled: boolean) {
+  const keyword = field(body.keyword);
+  if (!keyword || keyword.length > 100) throw new Error('请输入 1 至 100 个字符的商品关键词。');
+  const limit = parseFieldNumber(field(body.limit), '首轮候选目标', 1, 100, true);
+  const salesMin = parseFieldNumber(field(body.sales_min), '最低销量', 0, Number.MAX_SAFE_INTEGER, true);
+  const salesMax = parseFieldNumber(field(body.sales_max), '最高销量', 0, Number.MAX_SAFE_INTEGER, true);
+  if (salesMax < salesMin) throw new Error('最高销量不能低于最低销量。');
+  // Forms loaded before the step selector was introduced still submit the original workflow.
+  const legacy = body.step_selection !== 'yes';
+  const sourcing = legacy || body.sourcing === 'yes';
+  const enrich = legacy || body.enrich === 'yes';
+  const draft = legacy || body.draft === 'yes';
+  const publish = body.publish === 'yes';
+  if (publish && !publishEnabled) throw new Error('当前环境无法正式上架。');
+  if (publish && !draft) throw new Error('正式上架需要先选择「复制到抖店草稿箱」。');
+  if (draft && !enrich) throw new Error('复制到抖店草稿箱需要先选择「核算毛利」。');
+  if (enrich && !sourcing) throw new Error('核算毛利需要先选择「1688 图搜」。');
+  const steps = [{ module: 'M1_Discover', params: {
+    keyword, limit, sales_min: salesMin, sales_max: salesMax,
+    time_limit_minutes: body.time_limit_minutes === undefined ? DEFAULT_DISCOVERY_MINUTES
+      : parseFieldNumber(field(body.time_limit_minutes), '抖音选品总时限', 1, MAX_DISCOVERY_MINUTES, true, '分钟'),
+  } }];
+  return normalizePipeline([
+    ...steps,
+    ...(body.price_check === 'yes' ? [{ module: 'M2_PriceCheck', params: {} }] : []),
+    ...(sourcing ? [{ module: 'M3_Sourcing', params: {} }] : []),
+    ...(enrich ? [{ module: 'M4_Enrich', params: {
+      min_margin: parseFieldNumber(field(body.margin), '最低预估毛利率', 0, 100, false, '%') / 100,
+    } }] : []),
+    ...(draft ? [{ module: 'M5a_Draft', params: {
+      erp: 'doudian', copy_mode: 'matched_offers', top_n: Math.min(limit, 30),
+      ...(!legacy && { publish_after_review: publish }),
+    } }] : []),
+  ]);
+}
+
+export function createDashboard(store: TaskStore, options: DashboardOptions) {
+  const router = express.Router();
+  const captureDir = path.resolve(options.captureDir ?? process.env.CAPTURE_DIR ?? 'data/captures');
+  const canOpen1688 = (job: JobRecord, operator: string) => !options.mock && !!options.openSourcingBrowser && ownsJob(job, operator) &&
+    job.pipeline.some(step => step.module === 'M3_Sourcing');
+
+  router.use((req, res, next) => {
+    res.set({
+      'Cache-Control': 'no-store',
+      'Content-Security-Policy': "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+      'Referrer-Policy': 'same-origin',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    const host = req.get('Host') ?? '';
+    if (!localAddress.test(req.socket.remoteAddress ?? '') || !localHost.test(host)) return res.sendStatus(403);
+    const cookie = (req.get('Cookie') ?? '').split(';').map(value => value.trim())
+      .find(value => value.startsWith(operatorCookie + '='))?.slice(operatorCookie.length + 1);
+    const validCookie = cookie && /^[a-f0-9]{64}$/.test(cookie);
+    if (req.method === 'POST') {
+      const site = req.get('Sec-Fetch-Site');
+      const origin = req.get('Origin');
+      if ((site && !['same-origin', 'none'].includes(site)) ||
+          (origin && origin !== `${req.protocol}://${host}`) || !validCookie) {
+        return res.status(403).send(page('请求已拒绝', '<p>请从看板页面重新提交。</p>'));
+      }
+    }
+    const token = validCookie ? cookie : randomBytes(32).toString('hex');
+    res.locals.operator = operatorId(token);
+    if (!validCookie && req.method === 'GET' && (req.path === '/' || /^\/jobs\/[^/]+\/?$/.test(req.path))) {
+      res.cookie(operatorCookie, token, { httpOnly: true, sameSite: 'lax', secure: req.secure, path: base, maxAge: 365 * 24 * 60 * 60 * 1000 });
+    }
+    next();
+  });
+
+  router.get('/assets/bootstrap.css', (_req, res) =>
+    res.sendFile(require.resolve('bootstrap/dist/css/bootstrap.min.css')));
+  router.get('/assets/dashboard.css', (_req, res) =>
+    res.sendFile(fileURLToPath(new URL('./dashboard.css', import.meta.url))));
+  router.get('/assets/dashboard.js', (_req, res) =>
+    res.sendFile(fileURLToPath(new URL('./dashboard.js', import.meta.url))));
+  router.get('/assets/favicon.svg', (_req, res) => {
+    res.type('image/svg+xml').send(faviconSvg);
+  });
+  router.use(express.urlencoded({ extended: false, limit: '32kb' }));
+
+  function renderList(req: Request, error?: string) {
+    const status = statuses.find(([value]) => req.query.status === value)?.[0];
+    const offset = Math.max(0, Math.min(10_000_000, Math.trunc(Number(req.query.offset)) || 0));
+    const rows = store.listJobs(status, pageSize + 1, offset);
+    return listPage({
+      jobs: rows.slice(0, pageSize), status, offset, pageSize, more: rows.length > pageSize,
+      mock: options.mock, publishEnabled: options.publishEnabled,
+      requestId: randomUUID(), error, values: error ? req.body : undefined,
+    });
+  }
+
+  router.get('/', (req, res) => res.send(renderList(req)));
+  router.post('/jobs', (req, res) => {
+    const body = req.body ?? {};
+    const requestId = field(body.request_id);
+    if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(requestId)) return res.sendStatus(400);
+    const jobId = 'board_' + requestId;
+    const existing = store.getJob(jobId);
+    const operator: string = res.locals.operator;
+    if (existing) return ownsJob(existing, operator) ? res.redirect(303, jobUrl(existing)) : res.sendStatus(409);
+    let pipeline;
+    try {
+      pipeline = newPipeline(body, options.publishEnabled);
+    } catch (error) {
+      return res.status(400).send(renderList(req, (error as Error).message));
+    }
+    const job = store.createAndStartJob({
+      job_id: jobId, owner_id: operator,
+      raw_prompt: String(pipeline[0].params.keyword), pipeline,
+    });
+    options.pump();
+    return res.redirect(303, jobUrl(job));
+  });
+
+  async function renderDetail(id: string, operator: string, extra?: {
+    error?: string; reconcileErrorShopId?: string; reconcileValues?: Record<string, unknown>; sourcingBrowserOpened?: boolean;
+  }) {
+    const data = store.describeJob(id);
+    if (!data) return null;
+    const evidence = new Map<string, ItemEvidence[]>(await Promise.all(data.items.map(async item => {
+      const entries = await Promise.all([
+        readItemEvidence(captureDir, id, item.item_id, 'pdd'),
+        readItemEvidence(captureDir, id, item.item_id, '1688'),
+      ]);
+      return [item.item_id, entries.filter(entry => entry !== null)] as const;
+    })));
+    return detailPage(data, {
+      canAct: ownsJob(data.job, operator), mock: options.mock, publishEnabled: options.publishEnabled,
+      error: extra?.error, reconcileErrorShopId: extra?.reconcileErrorShopId, reconcileValues: extra?.reconcileValues,
+      canOpen1688: canOpen1688(data.job, operator), sourcingBrowserOpened: extra?.sourcingBrowserOpened,
+      evidence,
+    });
+  }
+  router.get('/jobs/:id', (req, res, next) => {
+    void renderDetail(req.params.id, res.locals.operator, { sourcingBrowserOpened: req.query.opened === '1688' }).then(html =>
+      html ? res.send(html) : res.status(404).send(page('找不到任务', '<a href="/dashboard">返回任务列表</a>'))).catch(next);
+  });
+
+  router.post('/jobs/:id/open-1688', async (req, res, next) => {
+    const job = store.getJob(req.params.id);
+    if (!job) return res.sendStatus(404);
+    if (!canOpen1688(job, res.locals.operator)) return res.sendStatus(403);
+    try {
+      await options.openSourcingBrowser!(job.job_id);
+      return res.redirect(303, `${jobUrl(job)}?opened=1688`);
+    } catch {
+      void renderDetail(job.job_id, res.locals.operator, { error: '无法在 Worker 的 Chrome 中打开 1688。请确认项目专用 Chrome 已启动且 1688 可访问。' })
+        .then(html => res.status(503).send(html)).catch(next);
+    }
+  });
+
+  async function sendImage(res: Response, file: string, jobId?: string) {
+    const filename = await resolveCaptureImage(captureDir, file, jobId);
+    if (filename) return res.sendFile(filename, error => { if (error && !res.headersSent) res.sendStatus(404); });
+    return res.sendStatus(404);
+  }
+
+  router.get('/jobs/:id/image/:kind/:imageId', (req, res, next) => {
+    const data = store.describeJob(req.params.id);
+    if (!data) return res.sendStatus(404);
+    const { kind, imageId } = req.params;
+    const item = data.items.find(item => item.item_id === imageId);
+    const file = kind === 'item' ? item?.image_path
+      : kind === 'douyin-detail' ? item?.douyin_detail_screenshot_path
+        : kind === 'step' ? data.steps.find(step => step.id === Number(imageId))?.screenshot_path
+          : null;
+    if (typeof file !== 'string') return res.sendStatus(404);
+    void sendImage(res, file, kind === 'douyin-detail' ? data.job.job_id : undefined).catch(next);
+  });
+
+  router.get('/jobs/:id/evidence/:kind/:itemId/:file', (req, res, next) => {
+    const { id, itemId, kind, file } = req.params;
+    if ((kind !== 'pdd' && kind !== '1688') || !store.listJobItems(id).some(item => item.item_id === itemId)) {
+      return res.sendStatus(404);
+    }
+    void readItemEvidence(captureDir, id, itemId, kind).then(record =>
+      record?.images.some(image => image.file === file)
+        ? sendImage(res, path.join(captureDir, id, file), id)
+        : res.sendStatus(404)).catch(next);
+  });
+
+  router.post('/jobs/:id/action', (req, res, next) => {
+    const job = store.getJob(req.params.id);
+    if (!job) return res.sendStatus(404);
+    if (!ownsJob(job, res.locals.operator)) return res.sendStatus(403);
+    const body = req.body;
+    const action = field(body.action);
+    const fail = (message: string) => {
+      void renderDetail(job.job_id, res.locals.operator, { error: message }).then(html => res.status(409).send(html)).catch(next);
+    };
+    if (action === 'confirm_publish') {
+      if (!options.publishEnabled) return fail('此环境停在草稿阶段。');
+      if (!options.mock && body.ack !== 'yes') return fail('请核对草稿并勾选正式上架确认。');
+    }
+    if (!store.applyJobAction(job, action, {
+      ...(body.step_index !== undefined && { step_index: Number(field(body.step_index)) }),
+      ...(body.pause_id !== undefined && { pause_id: Number(field(body.pause_id)) }),
+      ...(body.review_id !== undefined && { review_id: Number(field(body.review_id)) }),
+      ...(body.extra_minutes !== undefined && { extra_minutes: Number(field(body.extra_minutes)) }),
+      ...(body.batch_ids !== undefined && { batch_ids: ids(body.batch_ids) }),
+    }, options.mock)) return fail('任务状态已变化，或当前操作不可用。请核对最新状态。');
+    options.pump();
+    return res.redirect(303, jobUrl(job));
+  });
+
+  router.post('/jobs/:id/reconcile-draft', (req, res, next) => {
+    const job = store.getJob(req.params.id);
+    if (!job) return res.sendStatus(404);
+    if (!ownsJob(job, res.locals.operator)) return res.sendStatus(403);
+    const body = req.body;
+    const shopId = field(body.shop_id);
+    const attempt = store.draftAttempt(job.job_id, shopId);
+    let accepted = false;
+    if (attempt?.target_shop_id) {
+      const sources: string[] = JSON.parse(String(attempt.source_ids));
+      const items = sources.map((source_id, i) => ({
+        source_id, status: field(body['status_' + i]),
+        product_id: field(body['product_' + i]) || undefined, detail: field(body['detail_' + i]) || undefined,
+      }));
+      accepted = store.reconcileMatchedDraftReceipt(job.job_id, shopId, String(attempt.target_shop_id), items);
+    } else if (attempt) {
+      accepted = store.reconcileDraftReceipt(job.job_id, shopId, ids(body.source_ids), ids(body.draft_ids));
+    }
+    if (!accepted) {
+      void renderDetail(job.job_id, res.locals.operator, {
+        error: '回执字段与记录不符，或这次导入已经核对。',
+        reconcileErrorShopId: shopId,
+        reconcileValues: body,
+      }).then(html => res.status(409).send(html)).catch(next);
+      return;
+    }
+    options.pump();
+    return res.redirect(303, jobUrl(job));
+  });
+  return router;
+}

@@ -9,9 +9,8 @@ import type { JobRecord } from '../src/types.js';
 
 const sampleJob: JobRecord = {
   job_id: 'job_20261201_01',
-  feishu_chat_id: 'oc_1',
-  feishu_message_id: 'om_1',
-  sender_open_id: 'ou_1',
+  source: 'integration',
+  owner_id: 'ou_1',
   raw_prompt: '去抖音搜男装，销量 10 到 1000',
   pipeline: [
     { module: 'M1_Discover', params: { keyword: '男装', sales_min: 10, sales_max: 1000 } },
@@ -19,7 +18,6 @@ const sampleJob: JobRecord = {
   ],
   current_step: 0,
   status: 'pending_confirm',
-  resume_url: null,
   error_msg: null,
   created_at: '2026-12-01 11:00:00',
   updated_at: '2026-12-01 11:00:00',

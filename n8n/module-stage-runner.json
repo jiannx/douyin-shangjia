@@ -71,7 +71,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "={{ ($env.WORKER_BASE_URL || 'http://host.docker.internal:3100') + '/internal/stages/result' }}",
+        "url": "={{ ($env.FEISHU_GATEWAY_BASE_URL || 'http://host.docker.internal:3101') + '/internal/stages/result' }}",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
@@ -85,7 +85,7 @@
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify($('Webhook stage-result').first().json.body) }}",
         "options": {
-          "timeout": 8000
+          "timeout": 28000
         }
       },
       "id": "stage-result",

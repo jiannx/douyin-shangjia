@@ -41,14 +41,12 @@ export interface PipelineStep {
 
 export interface JobRecord {
   job_id: string;
-  feishu_chat_id: string;
-  feishu_message_id: string | null;
-  sender_open_id: string;
+  source: 'dashboard' | 'integration';
+  owner_id: string;
   raw_prompt: string;
   pipeline: PipelineStep[];
   current_step: number;
   status: JobStatus;
-  resume_url: string | null;
   error_msg: string | null;
   created_at: string;
   updated_at: string;
@@ -56,9 +54,8 @@ export interface JobRecord {
 
 export interface CreateJobInput {
   job_id: string;
-  feishu_chat_id: string;
-  feishu_message_id?: string | null;
-  sender_open_id: string;
+  source?: JobRecord['source'];
+  owner_id: string;
   raw_prompt: string;
   pipeline: PipelineStep[];
 }
@@ -71,9 +68,11 @@ export interface CandidateItemRecord {
   douyin_price: number;
   douyin_sales: number;
   image_path: string;
+  douyin_detail_screenshot_path: string | null;
   pdd_raw_prices_json: string | null;
   pdd_floor_price: number | null;
   supplier_shop_id: string | null;
+  source_1688_offer_id: string | null;
   source_1688_price: number | null;
   estimated_margin: number | null;
   filter_decision: ItemFilterDecision;
@@ -90,6 +89,7 @@ export interface InsertCandidateItemInput {
   douyin_price: number;
   douyin_sales: number;
   image_path: string;
+  douyin_detail_screenshot_path?: string;
 }
 
 export interface SupplierShopInput {
@@ -139,6 +139,8 @@ export interface DraftReport {
   price_range: string;
   avg_margin_pct: number;
   warnings: string[];
+  copy_off_shelf_count?: number;
+  copy_failed_count?: number;
 }
 
 export interface StageRunRequest {
@@ -146,7 +148,6 @@ export interface StageRunRequest {
   step_index: number;
   module: StageName;
   params: Record<string, unknown>;
-  resume_url?: string;
 }
 
 export interface StageRunResult {
@@ -156,7 +157,6 @@ export interface StageRunResult {
   status: 'done' | 'awaiting_reconciliation' | 'paused_captcha' | 'awaiting_publish_confirm' | 'failed';
   summary: Record<string, unknown>;
   screenshot_path?: string;
-  feishu_image_key?: string;
   pause_id?: number;
   draft_report?: DraftReport;
   error_msg?: string;
@@ -164,10 +164,27 @@ export interface StageRunResult {
 
 export interface ActionNotice {
   job_id: string;
-  status: 'card_action';
+  status: 'job_action';
   job_status: JobStatus;
   step_index: number;
   line: string;
 }
 
 export type WorkerNotification = StageRunResult | ActionNotice;
+
+export interface JobActionArgs {
+  batch_ids?: unknown;
+  step_index?: unknown;
+  pause_id?: unknown;
+  review_id?: unknown;
+  extra_minutes?: unknown;
+}
+
+export interface IntegrationJobStatus {
+  job: JobRecord;
+  publish_enabled: boolean;
+  pause_id?: number;
+  failure_id?: number;
+  latest_log_id?: number;
+  discovery_summary?: Record<string, unknown>;
+}

@@ -11,7 +11,7 @@ const hostVariables = ['PATH', 'HOME', 'USER', 'LOGNAME', 'TMPDIR', 'SHELL', 'LA
 
 function port(settings: NodeJS.ProcessEnv, key: string, fallback: number): number {
   const value = Number(settings[key] ?? fallback);
-  if (!Number.isInteger(value) || value < 1024 || value > 65535 || [3100, 5678, 9222].includes(value)) {
+  if (!Number.isInteger(value) || value < 1024 || value > 65535 || [3100, 3101, 5678, 9222].includes(value)) {
     throw new Error(key + ' 必须是独立于日常环境的端口');
   }
   return value;
@@ -23,11 +23,13 @@ export async function acceptanceEnv(file: string) {
   if (envFile === productionFile) throw new Error('请选择独立的验收配置文件');
   const settings = parseEnv(await readFile(envFile, 'utf8'));
   const workerPort = port(settings, 'ACCEPTANCE_WORKER_PORT', 13100);
+  const gatewayPort = port(settings, 'ACCEPTANCE_FEISHU_GATEWAY_PORT', 13101);
   const n8nPort = port(settings, 'ACCEPTANCE_N8N_PORT', 15678);
   const chromePort = port(settings, 'ACCEPTANCE_CHROME_PORT', 19222);
-  if (new Set([workerPort, n8nPort, chromePort]).size !== 3) throw new Error('Worker、n8n 和 Chrome 端口必须各自独立');
+  if (new Set([workerPort, gatewayPort, n8nPort, chromePort]).size !== 4) throw new Error('Worker、飞书网关、n8n 和 Chrome 端口必须各自独立');
 
   const workerUrl = 'http://127.0.0.1:' + workerPort;
+  const gatewayUrl = 'http://127.0.0.1:' + gatewayPort;
   const n8nUrl = 'http://127.0.0.1:' + n8nPort;
   const chromeUrl = 'http://127.0.0.1:' + chromePort;
   const profile = settings.ACCEPTANCE_PROFILE || 'stack';
@@ -41,6 +43,10 @@ export async function acceptanceEnv(file: string) {
     WORKER_PORT: String(workerPort),
     WORKER_BASE_URL: workerUrl,
     DB_PATH: path.join(stackDir, 'worker.db'),
+    FEISHU_GATEWAY_PORT: String(gatewayPort),
+    FEISHU_GATEWAY_BASE_URL: gatewayUrl,
+    FEISHU_DB_PATH: path.join(stackDir, 'feishu-gateway.db'),
+    FEISHU_LEGACY_DB_PATH: path.join(stackDir, 'worker.db'),
     CAPTURE_DIR: path.join(stackDir, 'captures'),
     N8N_DATA_DIR: path.join(stackDir, 'n8n'),
     N8N_HOST_PORT: String(n8nPort),
@@ -53,7 +59,7 @@ export async function acceptanceEnv(file: string) {
   if (settings.EXECUTION_MODE && !['mock', 'live'].includes(settings.EXECUTION_MODE)) {
     throw new Error('EXECUTION_MODE 只能是 mock 或 live');
   }
-  return { env, stackDir, composeProject: 'douyin-shangjia-acceptance-' + profile, workerUrl, n8nUrl, chromeUrl, chromePort };
+  return { env, stackDir, composeProject: 'douyin-shangjia-acceptance-' + profile, workerUrl, gatewayUrl, n8nUrl, chromeUrl, chromePort };
 }
 
 export function required(env: NodeJS.ProcessEnv, key: string): string {

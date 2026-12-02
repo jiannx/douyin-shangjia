@@ -101,7 +101,7 @@
     {
       "parameters": {
         "method": "GET",
-        "url": "={{ ($env.WORKER_BASE_URL || 'http://host.docker.internal:3100') + '/internal/events/' + encodeURIComponent($json.event_id) }}",
+        "url": "={{ ($env.FEISHU_GATEWAY_BASE_URL || 'http://host.docker.internal:3101') + '/internal/events/' + encodeURIComponent($json.event_id) }}",
         "options": {},
         "sendHeaders": true,
         "headerParameters": {
@@ -158,19 +158,19 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "={{ ($env.MIDSCENE_MODEL_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai/').replace(/\\/$/, '') + '/chat/completions' }}",
+        "url": "={{ ($env.FEISHU_PARSE_MODEL_BASE_URL || $env.MIDSCENE_MODEL_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai/').replace(/\\/$/, '') + '/chat/completions' }}",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
             {
               "name": "Authorization",
-              "value": "={{ 'Bearer ' + $env.MIDSCENE_MODEL_API_KEY }}"
+              "value": "={{ 'Bearer ' + ($env.FEISHU_PARSE_MODEL_API_KEY || $env.MIDSCENE_MODEL_API_KEY) }}"
             }
           ]
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ model: $env.MIDSCENE_MODEL_NAME || 'gemini-3.5-flash', response_format: { type: 'json_object' }, messages: [{ role: 'system', content: '你是电商自动化任务解析器。将用户的自然语言指令转为严格 JSON：{ \"missing_fields\": string[], \"pipeline\": [{ \"module\": \"M1_Discover\"|\"M2_PriceCheck\"|\"M3_Sourcing\"|\"M4_Enrich\"|\"M5a_Draft\", \"params\": object }] }。参数仅支持 M1 keyword/sales_min/sales_max/limit，M2 min_price_ratio，M3 空对象，M4 min_margin/max_shops，M5a erp（miaoshou 或 doudian）/top_n/draft_only。阶段按顺序，一般从 M1 开始，M4 需 M3，M5a 需 M4。默认 M1 销量 10-1000、M4 min_margin=0.35、M5a top_n=30 且 draft_only=true。若缺少商品类目/关键词则在 missing_fields 填入 \"keyword\"。只返回 JSON。' }, { role: 'user', content: $('Code: 提取消息与白名单校验').first().json.raw_prompt }] }) }}",
+        "jsonBody": "={{ JSON.stringify({ model: $env.FEISHU_PARSE_MODEL_NAME || $env.MIDSCENE_MODEL_NAME || 'gemini-3.5-flash', response_format: { type: 'json_object' }, messages: [{ role: 'system', content: '你是电商自动化任务解析器。将用户的自然语言指令转为严格 JSON：{ \"missing_fields\": string[], \"pipeline\": [{ \"module\": \"M1_Discover\"|\"M2_PriceCheck\"|\"M3_Sourcing\"|\"M4_Enrich\"|\"M5a_Draft\", \"params\": object }] }。参数仅支持 M1 keyword/sales_min/sales_max/limit，M2 min_price_ratio，M3 空对象，M4 min_margin/max_shops，M5a erp（miaoshou 或 doudian）/top_n/draft_only。用户指定店长搬家或抖店时选择 doudian。doudian 默认仅复制已匹配商品，只有用户明确要求整店时才添加 copy_mode=whole_shop。阶段按顺序，一般从 M1 开始，M4 需 M3，M5a 需 M4。默认 M1 销量 10-1000、M4 min_margin=0.35、M5a top_n=30 且 draft_only=true。若缺少商品类目/关键词则在 missing_fields 填入 \"keyword\"。只返回 JSON。' }, { role: 'user', content: $('Code: 提取消息与白名单校验').first().json.raw_prompt }] }) }}",
         "options": {}
       },
       "id": "llm-parse",
@@ -198,7 +198,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "={{ ($env.WORKER_BASE_URL || 'http://host.docker.internal:3100') + '/internal/jobs' }}",
+        "url": "={{ ($env.FEISHU_GATEWAY_BASE_URL || 'http://host.docker.internal:3101') + '/internal/jobs' }}",
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify($json) }}",
@@ -303,7 +303,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "={{ ($env.WORKER_BASE_URL || 'http://host.docker.internal:3100') + '/internal/events/finish' }}",
+        "url": "={{ ($env.FEISHU_GATEWAY_BASE_URL || 'http://host.docker.internal:3101') + '/internal/events/finish' }}",
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify({ event_id: $('Code: 提取消息与白名单校验').first().json.event_id, message_id: $json.data.message_id }) }}",

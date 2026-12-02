@@ -1,4 +1,5 @@
 import { computeEstimatedMargin } from './floor-price.js';
+import { is1688OfferId } from './sourcing-1688.js';
 
 export type FilterDecision =
   | 'qualified'
@@ -12,6 +13,7 @@ export interface EnrichCandidate {
   pdd_floor_price: number | null;
   source_1688_price: number | null;
   supplier_shop_id: string | null;
+  source_1688_offer_id?: string | null;
   supplier_shop_name?: string | null;
   supplier_shop_url?: string | null;
 }
@@ -25,6 +27,7 @@ export interface EnrichOptions {
   minMargin?: number;
   /** 单次任务最多保留多少家达标店铺（不传则不限制） */
   maxShops?: number;
+  useMatchedOffers?: boolean;
 }
 
 export interface EnrichItemDecision {
@@ -89,6 +92,7 @@ export function runEnrichFilter(
   prepared.sort((a, b) => (b.estimatedMargin ?? -Infinity) - (a.estimatedMargin ?? -Infinity));
 
   const seenShopsInBatch = new Set<string>();
+  const seenOffers = new Set<string>();
   const decisions: EnrichItemDecision[] = [];
   const qualifiedShops: QualifiedShopSummary[] = [];
 
@@ -101,7 +105,9 @@ export function runEnrichFilter(
   };
 
   for (const { item, costBasis, estimatedMargin } of prepared) {
-    if (!item.supplier_shop_id || costBasis === null || estimatedMargin === null || estimatedMargin < 0) {
+    const offerId = item.source_1688_offer_id;
+    const missingOffer = options.useMatchedOffers && !is1688OfferId(offerId);
+    if (!item.supplier_shop_id || missingOffer || costBasis === null || estimatedMargin === null || estimatedMargin < 0) {
       stats.failed += 1;
       decisions.push({
         item_id: item.item_id,
@@ -109,7 +115,7 @@ export function runEnrichFilter(
         cost_basis: costBasis,
         estimated_margin: estimatedMargin,
         decision: 'failed',
-        reason: 'Missing supplier_shop_id or valid cost price',
+        reason: missingOffer ? '缺少已匹配的 1688 商品 ID' : 'Missing supplier_shop_id or valid cost price',
       });
       continue;
     }
@@ -127,10 +133,10 @@ export function runEnrichFilter(
       continue;
     }
 
-    if (
-      shopHistory.isShopAlreadyPublishedOrDrafted(item.supplier_shop_id) ||
-      seenShopsInBatch.has(item.supplier_shop_id)
-    ) {
+    const alreadyProcessed = shopHistory.isShopAlreadyPublishedOrDrafted(item.supplier_shop_id);
+    const repeatedInBatch = options.useMatchedOffers
+      ? !!offerId && seenOffers.has(offerId) : seenShopsInBatch.has(item.supplier_shop_id);
+    if (alreadyProcessed || repeatedInBatch) {
       stats.rejected_duplicate_shop += 1;
       decisions.push({
         item_id: item.item_id,
@@ -138,12 +144,13 @@ export function runEnrichFilter(
         cost_basis: costBasis,
         estimated_margin: estimatedMargin,
         decision: 'rejected_duplicate_shop',
-        reason: 'Supplier shop already processed in history or current batch',
+        reason: alreadyProcessed ? '供货店铺已处理或有导入待核对'
+          : options.useMatchedOffers ? '同一来源商品已被本任务选中' : '供货店铺已被本任务选中',
       });
       continue;
     }
 
-    if (qualifiedShops.length >= maxShops) {
+    if (!seenShopsInBatch.has(item.supplier_shop_id) && seenShopsInBatch.size >= maxShops) {
       stats.rejected_duplicate_shop += 1;
       decisions.push({
         item_id: item.item_id,
@@ -156,7 +163,9 @@ export function runEnrichFilter(
       continue;
     }
 
+    const firstForShop = !seenShopsInBatch.has(item.supplier_shop_id);
     seenShopsInBatch.add(item.supplier_shop_id);
+    if (offerId) seenOffers.add(offerId);
     stats.qualified += 1;
     decisions.push({
       item_id: item.item_id,
@@ -165,7 +174,7 @@ export function runEnrichFilter(
       estimated_margin: estimatedMargin,
       decision: 'qualified',
     });
-    qualifiedShops.push({
+    if (firstForShop) qualifiedShops.push({
       shop_id: item.supplier_shop_id,
       shop_name: item.supplier_shop_name ?? null,
       shop_url: item.supplier_shop_url ?? null,

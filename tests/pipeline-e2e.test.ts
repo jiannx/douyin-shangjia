@@ -94,12 +94,11 @@ describe('M1 -> M5b 完整流水线端到端集成测试', () => {
     };
 
     const executor = createPipelineStageExecutor({ store, mobile, web });
-    const runner = new DeviceRunner(store, executor, async () => undefined);
+    const runner = new DeviceRunner(store, executor);
 
     store.createJob({
       job_id: 'job_e2e_1',
-      feishu_chat_id: 'oc_1',
-      sender_open_id: 'ou_1',
+      source: 'integration', owner_id: 'ou_1',
       raw_prompt: '男装 10-1000 上30款',
       pipeline: [
         { module: 'M1_Discover', params: { keyword: '男装', sales_min: 10, sales_max: 1000, limit: 2 } },
@@ -149,8 +148,7 @@ describe('M1 -> M5b 完整流水线端到端集成测试', () => {
     // Job 2 再次搜到同一家店，M4 应全局去重拦截
     store.createJob({
       job_id: 'job_e2e_2',
-      feishu_chat_id: 'oc_1',
-      sender_open_id: 'ou_1',
+      source: 'integration', owner_id: 'ou_1',
       raw_prompt: '男装二轮',
       pipeline: store.getJob('job_e2e_1')!.pipeline.slice(0, 4),
     });
@@ -163,11 +161,10 @@ describe('M1 -> M5b 完整流水线端到端集成测试', () => {
     expect(secondM4.summary.rejected_duplicate_shop).toBe(1);
   });
 
-  it('catches CaptchaDetectedError, uploads screenshot, and pauses job cleanly', async () => {
+  it('pauses with the local screenshot when an adapter detects a captcha', async () => {
     store.createJob({
       job_id: 'job_captcha',
-      feishu_chat_id: 'oc_1',
-      sender_open_id: 'ou_1',
+      source: 'integration', owner_id: 'ou_1',
       raw_prompt: '男装',
       pipeline: [{ module: 'M1_Discover', params: {} }],
     });
@@ -197,9 +194,8 @@ describe('M1 -> M5b 完整流水线端到端集成测试', () => {
       store,
       mobile,
       web,
-      uploadCaptchaImage: async () => 'img_v3_mock_key',
     });
-    const runner = new DeviceRunner(store, executor, async () => undefined);
+    const runner = new DeviceRunner(store, executor);
 
     store.enqueueOrStartJob('job_captcha');
     const res = await runner.submitStage({
@@ -207,11 +203,10 @@ describe('M1 -> M5b 完整流水线端到端集成测试', () => {
       step_index: 0,
       module: 'M1_Discover',
       params: {},
-      resume_url: 'http://localhost:5678/webhook-waiting/99',
     });
 
     expect(res.status).toBe('paused_captcha');
-    expect(res.feishu_image_key).toBe('img_v3_mock_key');
+    expect(res.screenshot_path).toBe('/tmp/captcha.png');
     expect(store.getJob('job_captcha')?.status).toBe('paused_captcha');
   });
 });

@@ -5,6 +5,11 @@ export interface Alibaba1688ShopCandidate {
   repeatBuyerRate: number | null; // 0.0 - 1.0
   ratingScore: number | null;     // 0.0 - 5.0
   unitPrice?: number | null;
+  offerId?: string;
+}
+
+export function is1688OfferId(value: unknown): value is string {
+  return typeof value === 'string' && /^[1-9]\d{5,24}$/.test(value);
 }
 
 export interface Ranked1688Shop extends Alibaba1688ShopCandidate {

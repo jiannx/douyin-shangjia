@@ -4,26 +4,16 @@
 -- PRAGMA busy_timeout = 5000;
 -- PRAGMA foreign_keys = ON;
 
--- 1. 飞书事件幂等去重表（防止 3 秒超时重试导致重复建单）
-CREATE TABLE IF NOT EXISTS feishu_events (
-  event_id TEXT PRIMARY KEY,
-  chat_id TEXT NOT NULL,
-  sender_open_id TEXT NOT NULL,
-  received_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
--- 2. 任务主表（Job）与真机串行排队状态
+-- 任务主表（Job）与真机串行排队状态
 CREATE TABLE IF NOT EXISTS jobs (
   job_id TEXT PRIMARY KEY,
-  feishu_chat_id TEXT NOT NULL,
-  feishu_message_id TEXT,                -- 确认/进度卡片 message_id，用于 PATCH 原地刷新
-  sender_open_id TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'dashboard' CHECK (source IN ('dashboard', 'integration')),
+  owner_id TEXT NOT NULL,
   raw_prompt TEXT NOT NULL,
   pipeline_json TEXT NOT NULL,           -- 声明式 Stage 数组 JSON
   current_step INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'pending_confirm'
     CHECK (status IN ('pending_confirm', 'queued', 'running', 'paused_captcha', 'awaiting_publish_confirm', 'awaiting_reconciliation', 'done', 'failed', 'cancelled')),
-  resume_url TEXT,                       -- 当前挂起的 n8n Wait 节点回调地址
   error_msg TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -58,9 +48,11 @@ CREATE TABLE IF NOT EXISTS candidate_items (
   douyin_price REAL NOT NULL,
   douyin_sales INTEGER NOT NULL,         -- 详情页核验后的已售销量
   image_path TEXT NOT NULL,              -- 本地保存的首张高清主图路径
+  douyin_detail_screenshot_path TEXT,    -- 核对售价和销量时的手机全屏截图
   pdd_raw_prices_json TEXT,              -- 拼多多以图搜款原始价格列表 JSON（便于审计与单测复现）
   pdd_floor_price REAL,                  -- 剔除异常低价后的有效底价（FloorPrice）
   supplier_shop_id TEXT REFERENCES supplier_shops(shop_id),
+  source_1688_offer_id TEXT,
   source_1688_price REAL,
   estimated_margin REAL,                 -- 预估毛利率
   filter_decision TEXT NOT NULL DEFAULT 'pending'
@@ -107,34 +99,30 @@ CREATE TABLE IF NOT EXISTS publish_batches (
 
 CREATE INDEX IF NOT EXISTS idx_publish_batches_job ON publish_batches (job_id, status);
 
-CREATE TABLE IF NOT EXISTS stage_result_outbox (
-  id INTEGER PRIMARY KEY REFERENCES job_step_logs(id) ON DELETE CASCADE,
-  payload_json TEXT NOT NULL
-);
-
 -- A durable receipt prevents another import while an ERP mutation has an unknown outcome.
 CREATE TABLE IF NOT EXISTS draft_attempts (
   job_id TEXT NOT NULL REFERENCES jobs(job_id),
   shop_id TEXT NOT NULL REFERENCES supplier_shops(shop_id),
+  target_shop_id TEXT,
   source_ids TEXT NOT NULL,
   receipt TEXT,
   PRIMARY KEY (job_id, shop_id)
+);
+
+CREATE TABLE IF NOT EXISTS douyin_discovery_progress (
+  job_id TEXT PRIMARY KEY REFERENCES jobs(job_id),
+  started_at_ms INTEGER NOT NULL,
+  deadline_ms INTEGER NOT NULL,
+  finished_at_ms INTEGER,
+  rejected_count INTEGER NOT NULL DEFAULT 0,
+  logo_rejected_count INTEGER NOT NULL DEFAULT 0,
+  recent_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS verified_publications (
   batch_id TEXT NOT NULL REFERENCES publish_batches(batch_id),
   draft_id TEXT NOT NULL,
   PRIMARY KEY (batch_id, draft_id)
-);
-
-CREATE TABLE IF NOT EXISTS feishu_inbox (
-  event_id TEXT PRIMARY KEY,
-  chat_id TEXT NOT NULL,
-  sender_open_id TEXT NOT NULL,
-  payload_json TEXT NOT NULL,
-  response_json TEXT,
-  completed INTEGER NOT NULL DEFAULT 0,
-  retry_after INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS worker_notifications (

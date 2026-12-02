@@ -1,10 +1,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import sharp from 'sharp';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   computeCropBox,
   computeScrollGesture,
+  hasProductLogo,
   normalizeCardTitle,
   selectListCandidates,
 } from '../src/adapters/midscene-android-adapter.js';
@@ -60,6 +62,22 @@ describe('Android M1 list helpers', () => {
       endY: 960,
       durationMs: 450,
     });
+  });
+
+  it('checks the product crop without sending the full device screenshot', async () => {
+    const image = await sharp({ create: { width: 1024, height: 768, channels: 3, background: '#ffffff' } })
+      .png().toBuffer();
+    const ask = vi.fn<Parameters<typeof hasProductLogo>[1]>();
+    ask.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+
+    expect(await hasProductLogo(image, ask)).toBe(true);
+    expect(await hasProductLogo(image, ask)).toBe(false);
+    const [query, options] = ask.mock.calls[0];
+    expect(query.prompt).toContain('左上角');
+    expect(query.images).toHaveLength(1);
+    expect(options).toEqual({ screenshotIncluded: false, domIncluded: false });
+    const encoded = query.images[0].url.replace(/^data:image\/jpeg;base64,/, '');
+    expect((await sharp(Buffer.from(encoded, 'base64')).metadata())).toMatchObject({ width: 768, height: 576 });
   });
 
   it('validates crop boxes for scale alignment, min dimensions, and unclipped list boundaries', () => {

@@ -12,7 +12,7 @@ services:
       - N8N_SECURE_COOKIE=false
       - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
       - WEBHOOK_URL=${N8N_PUBLIC_URL:-http://localhost:${N8N_HOST_PORT:-5678}/}
-      - WORKER_BASE_URL=http://host.docker.internal:${WORKER_PORT:-3100}
+      - FEISHU_GATEWAY_BASE_URL=http://host.docker.internal:${FEISHU_GATEWAY_PORT:-3101}
       - N8N_WEBHOOK_BASE_URL=http://localhost:5678/webhook
     extra_hosts:
       - "host.docker.internal:host-gateway"
