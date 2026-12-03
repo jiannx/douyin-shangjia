@@ -1,6 +1,6 @@
 # 02: 从已保存的阶段结果恢复任务
 
-Status: ready-for-agent
+Status: claimed
 Type: task
 Blocked by: 01
 

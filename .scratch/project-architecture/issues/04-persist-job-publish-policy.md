@@ -1,6 +1,6 @@
 # 04: 按任务保存仅草稿或人工审批策略
 
-Status: ready-for-agent
+Status: claimed
 Type: task
 Blocked by: 01
 
