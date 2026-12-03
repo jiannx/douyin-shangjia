@@ -9,7 +9,7 @@ import { resolvePublishPolicy } from '../domain/publish-policy.js';
 import type { TaskStore } from '../store/task-store.js';
 import { resolveCaptureImage } from '../store/capture-image.js';
 import { readItemEvidence, type ItemEvidence } from '../store/item-evidence.js';
-import type { JobRecord } from '../types.js';
+import type { JobRecord, PublishScopeGrant } from '../types.js';
 import { detailPage, listPage, page, statuses } from './views.js';
 
 const require = createRequire(import.meta.url);
@@ -48,6 +48,52 @@ const localHost = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
 const field = (value: unknown) => typeof value === 'string' ? value.trim() : '';
 const ids = (value: unknown) => field(value).split(/\s+/).filter(Boolean);
 const jobUrl = (job: JobRecord) => base + '/jobs/' + encodeURIComponent(job.job_id);
+
+function parseDashboardApprovedItems(
+  raw: unknown,
+): { batchIds: string[]; scopes: PublishScopeGrant[] } | 'empty' | 'invalid' {
+  if (raw === undefined) return 'empty';
+  const values = Array.isArray(raw) ? raw : [raw];
+  if (values.length === 0) return 'empty';
+  const grouped = new Map<string, { targetShopId: string | null; draftIds: string[] }>();
+
+  for (const item of values) {
+    if (typeof item !== 'string') return 'invalid';
+    let parsed: Record<string, unknown>;
+    try {
+      const value: unknown = JSON.parse(item);
+      if (typeof value !== 'object' || value === null || Array.isArray(value)) return 'invalid';
+      parsed = value as Record<string, unknown>;
+    } catch {
+      return 'invalid';
+    }
+    const batchId = typeof parsed.batch_id === 'string' ? parsed.batch_id.trim() : '';
+    const draftId = typeof parsed.draft_id === 'string' ? parsed.draft_id.trim() : '';
+    if (!batchId || !draftId) return 'invalid';
+    let targetShopId: string | null;
+    if (parsed.target_shop_id === undefined || parsed.target_shop_id === null) {
+      targetShopId = null;
+    } else if (typeof parsed.target_shop_id === 'string' && parsed.target_shop_id.trim()) {
+      targetShopId = parsed.target_shop_id.trim();
+    } else {
+      return 'invalid';
+    }
+    const group = grouped.get(batchId);
+    if (!group) {
+      grouped.set(batchId, { targetShopId, draftIds: [draftId] });
+    } else {
+      if (group.targetShopId !== targetShopId) return 'invalid';
+      if (!group.draftIds.includes(draftId)) group.draftIds.push(draftId);
+    }
+  }
+
+  const scopes: PublishScopeGrant[] = [...grouped.entries()].map(([batch_id, group]) => ({
+    batch_id,
+    target_shop_id: group.targetShopId,
+    draft_ids: group.draftIds,
+  }));
+  return { batchIds: scopes.map(scope => scope.batch_id), scopes };
+}
 
 function parseFieldNumber(raw: string, label: string, min: number, max: number, integer = false, unit = ''): number {
   const rangeError = () => {
@@ -296,17 +342,40 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
         return fail('当前任务状态或上架策略不支持审批正式上架。');
       }
       if (!options.mock && body.ack !== 'yes') return fail('请核对草稿并勾选正式上架确认。');
+      let targetBatchIds: string[] | undefined;
+      let scopes: PublishScopeGrant[] | undefined;
+      if (body.scope_selection === 'yes') {
+        const parsed = parseDashboardApprovedItems(body.approved_item);
+        if (parsed === 'empty') return fail('请至少勾选一件要上架的草稿商品。');
+        if (parsed === 'invalid') return fail('上架商品范围参数无效，请刷新页面后重新选择。', 400);
+        targetBatchIds = parsed.batchIds;
+        scopes = parsed.scopes;
+        if (!store.validateApprovalRequest(job.job_id, targetBatchIds, res.locals.operator, true, scopes)) {
+          return fail('草稿批次、目标店铺或商品范围已变化，请刷新后重新核对。');
+        }
+      } else {
+        targetBatchIds = body.batch_ids !== undefined ? ids(body.batch_ids) : undefined;
+        if (targetBatchIds !== undefined &&
+            !store.validateApprovalRequest(job.job_id, targetBatchIds, res.locals.operator, true)) {
+          return fail('当前任务状态或批次不符合审批条件。');
+        }
+      }
       try {
         await triggerN8n('publish-approved', {
           job_id: job.job_id,
           operator: res.locals.operator,
-          batch_ids: body.batch_ids !== undefined ? ids(body.batch_ids) : undefined,
+          batch_ids: targetBatchIds,
+          ...(scopes ? { scopes } : {}),
           publish: true,
         });
         return res.redirect(303, jobUrl(job));
       } catch {
         return fail('无法触发 n8n 正式上架流（publish-approved），请确认 n8n 已启动且工作流已激活。', 502);
       }
+    }
+    if (['resume_captcha', 'retry_failed', 'reconcile_publish'].includes(action) &&
+        !options.publishEnabled && job.current_step === job.pipeline.length) {
+      return fail('此环境停在草稿阶段，未开启正式上架。');
     }
     if (!store.applyJobAction(job, action, {
       ...(body.step_index !== undefined && { step_index: Number(field(body.step_index)) }),

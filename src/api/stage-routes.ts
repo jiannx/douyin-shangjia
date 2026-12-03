@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import express from 'express';
 import { isJobId, parseJobId } from '../domain/ids.js';
 import { normalizePipeline } from '../domain/pipeline.js';
+import { parseScopeGrantInput } from '../domain/publish-authorization.js';
 import { resolvePublishPolicy, type PublishPolicy } from '../domain/publish-policy.js';
 import { stageDevice, stageDeviceLabel } from '../domain/stage-device.js';
 import type { DeviceRunner } from '../runner/device-runner.js';
@@ -126,10 +127,9 @@ export function createStageApiRouter(
       return res.status(200).json(existing);
     }
 
-    const jobSource = req.body?.source === 'dashboard' ? 'dashboard' : 'integration';
     const created = store.createJob({
       job_id: resolvedJobId,
-      source: jobSource,
+      source: 'integration',
       owner_id: owner,
       raw_prompt: prompt,
       pipeline: plan,
@@ -174,18 +174,30 @@ export function createStageApiRouter(
   router.post('/jobs/:jobId/approve-publish', (req, res) => {
     const job = store.getJob(req.params.jobId);
     if (!job) return res.status(404).json({ error: 'Job not found' });
-    const { operator, batch_ids, publish = true } = req.body ?? {};
-    const actor = typeof operator === 'string' && operator.trim() ? operator.trim() : job.owner_id;
+    const { operator, batch_ids, scopes, publish = true } = req.body ?? {};
+    const parsedScopes = scopes !== undefined ? parseScopeGrantInput(scopes) : undefined;
+    if (parsedScopes === null) {
+      return res.status(400).json({ error: '上架授权范围格式无效' });
+    }
+    const actor = typeof operator === 'string' && operator.trim()
+      ? operator.trim()
+      : job.source === 'dashboard'
+        ? ''
+        : job.owner_id;
     if (publish && !options.publishEnabled) {
       return res.status(409).json({ error: '当前环境停在草稿审批，未开启正式上架' });
     }
-    const targetBatchIds = Array.isArray(batch_ids)
-      ? batch_ids.filter((id): id is string => typeof id === 'string')
-      : store
-          .listJobPublishBatches(job.job_id)
-          .filter(batch => batch.status === 'drafted')
-          .map(batch => batch.batch_id);
-    if (!store.resolveDraftApproval(job.job_id, targetBatchIds, actor, Boolean(publish))) {
+    const targetBatchIds = parsedScopes
+      ? Array.isArray(batch_ids)
+        ? batch_ids.filter((id): id is string => typeof id === 'string')
+        : parsedScopes.map(scope => scope.batch_id)
+      : Array.isArray(batch_ids)
+        ? batch_ids.filter((id): id is string => typeof id === 'string')
+        : store
+            .listJobPublishBatches(job.job_id)
+            .filter(batch => batch.status === 'drafted' || batch.status === 'confirmed')
+            .map(batch => batch.batch_id);
+    if (!store.resolveDraftApproval(job.job_id, targetBatchIds, actor, Boolean(publish), parsedScopes)) {
       return res.status(409).json({ error: '当前任务状态或批次不符合审批条件' });
     }
     return res.json({
@@ -193,6 +205,7 @@ export function createStageApiRouter(
       job_id: job.job_id,
       publish: Boolean(publish),
       batch_ids: targetBatchIds,
+      authorizations: store.listJobPublishAuthorizations(job.job_id),
     });
   });
 

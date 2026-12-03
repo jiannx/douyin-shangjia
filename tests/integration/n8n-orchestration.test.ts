@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { lintN8nWorkflows } from '../../scripts/lint-n8n.js';
 import { createCallbackDispatcher } from '../../src/api/callback-dispatcher.js';
 import { DeviceRunner, mockStageExecutor, type StageExecutor } from '../../src/runner/device-runner.js';
+import { createPipelineStageExecutor } from '../../src/runner/real-stage-executor.js';
 import { createApp } from '../../src/server.js';
 import { TaskStore } from '../../src/store/task-store.js';
 
@@ -21,6 +22,7 @@ async function startServer(
     dbPath?: string;
     captureDir?: string;
     dashboardEnabled?: boolean;
+    publishEnabled?: boolean;
     callbackSend?: (url: string, body: string, headers: Record<string, string>) => Promise<void>;
     n8nTrigger?: (url: string, payload: unknown, headers: Record<string, string>) => Promise<void>;
   } = {},
@@ -31,6 +33,7 @@ async function startServer(
     token: testAuth,
     mock: true,
     runScheduler: false,
+    publishEnabled: opts.publishEnabled,
     n8nWebhookBaseUrl: mockN8nBase,
     n8nTrigger: opts.n8nTrigger,
     dashboardEnabled: opts.dashboardEnabled ?? false,
@@ -43,10 +46,13 @@ async function startServer(
   });
   const { port } = server.address() as AddressInfo;
   const baseUrl = `http://localhost:${port}`;
+  let closed = false;
   return {
     store,
     baseUrl,
     close: async () => {
+      if (closed) return;
+      closed = true;
       await new Promise<void>(resolve => server.close(() => resolve()));
       store.close();
     },
@@ -833,5 +839,330 @@ describe('L1 & L2: Worker atomic API, callback retry, and Dashboard n8n triggers
     const chromeBlocked = await post('/stages/M3_Sourcing', { job_id: jobF, step_index: 1, orchestrated: true });
     expect(chromeBlocked.status).toBe(202);
     expect(await chromeBlocked.json()).toMatchObject({ queued: true, blocked_by_device: 'chrome' });
+  });
+
+  it('enforces scoped publish authorizations, blocks when publishEnabled is false, handles scope drifts, and reuses authorization on retry', async () => {
+    const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'n8n-scoped-publish-'));
+    const dbPath = path.join(dbDir, 'scoped.db');
+    cleanups.push(async () => fs.rmSync(dbDir, { recursive: true, force: true }));
+
+    let targetShop = 'shop-target-1';
+    let failBeforeSubmitOnce = false;
+    const submitted: Array<{ jobId: string; batchId: string; draftIds: string[]; targetShopId?: string }> = [];
+
+    const web = {
+      async search1688ByImage() { return []; },
+      matchedOfferTarget: () => targetShop,
+      async draftTopProducts() { throw new Error('unused'); },
+      async publishDraftBatch(input: {
+        jobId: string; batchId: string; draftIds: string[]; targetShopId?: string; beforeSubmit(): void;
+      }) {
+        if (failBeforeSubmitOnce) {
+          failBeforeSubmitOnce = false;
+          throw new Error('ERP 草稿箱响应超时');
+        }
+        input.beforeSubmit();
+        submitted.push({
+          jobId: input.jobId,
+          batchId: input.batchId,
+          draftIds: [...input.draftIds],
+          targetShopId: input.targetShopId,
+        });
+        return { published_ids: input.draftIds };
+      },
+      async verifyPublished(input: { draftIds: string[] }) {
+        return input.draftIds;
+      },
+    };
+
+    let ctxRef: Awaited<ReturnType<typeof startServer>> | undefined;
+    const ctx = await startServer(async req => {
+      return createPipelineStageExecutor({
+        store: ctxRef!.store,
+        mobile: { discoverDouyinItems: vi.fn(), searchPddByImage: vi.fn() },
+        web,
+      })(req);
+    }, { dbPath, publishEnabled: true });
+    ctxRef = ctx;
+    cleanups.push(ctx.close);
+
+    const post = (url: string, payload: unknown) => fetch(`${ctx.baseUrl}/api${url}`, {
+      method: 'POST', headers: jsonHeaders(), body: JSON.stringify(payload),
+    });
+    const getJob = async (jobId: string) => (await (await fetch(`${ctx.baseUrl}/api/jobs/${jobId}`, {
+      headers: jsonHeaders(),
+    })).json());
+
+    const seedMatchedBatch = (
+      jobId: string,
+      batchId: string,
+      shopId: string,
+      draftIds: string[],
+      sourceOffset: number,
+      shopTarget = 'shop-target-1',
+    ) => {
+      const sourceIds = draftIds.map((_, i) => `1016023091${String(sourceOffset + i).padStart(3, '0')}`);
+      const items = sourceIds.map((source_id, i) => ({
+        source_id,
+        status: 'draft' as const,
+        product_id: draftIds[i],
+      }));
+      ctx.store.upsertSupplierShop({ shop_id: shopId, shop_name: `店-${shopId}`, shop_url: `https://${shopId}.1688.com` });
+      ctx.store.beginMatchedDraft(jobId, shopId, shopTarget, sourceIds);
+      ctx.store.finishDraft(jobId, shopId, {
+        erp: 'doudian',
+        target_shop_id: shopTarget,
+        draft_ids: draftIds,
+        draft_success_count: draftIds.length,
+        draft_failed_count: 0,
+        items,
+      });
+      ctx.store.createPublishBatch({
+        batch_id: batchId,
+        job_id: jobId,
+        supplier_shop_id: shopId,
+        draft_success_count: draftIds.length,
+        draft_failed_count: 0,
+        report_json: {
+          shop_name: `店-${shopId}`,
+          erp: 'doudian',
+          draft_ids: draftIds,
+          target_shop_id: shopTarget,
+          items,
+        },
+      });
+    };
+
+    // 1. Subset approval publishes ONLY approved draftIds; duplicate approval returns 409.
+    const job1 = 'job_a1111111-1111-4111-8111-000000000001';
+    const pipeline = [
+      { module: 'M1_Discover', params: {} },
+      { module: 'M3_Sourcing', params: {} },
+      { module: 'M4_Enrich', params: {} },
+      { module: 'M5a_Draft', params: { erp: 'doudian', copy_mode: 'matched_offers' } },
+    ];
+    const stepIdx = pipeline.length;
+    expect((await post('/jobs', { job_id: job1, keyword: '子集审批', pipeline })).status).toBe(201);
+    seedMatchedBatch(job1, 'batch_sub_1', 'sup-sub-1', ['draft-1', 'draft-2'], 100);
+    ctx.store.updateJobStatus(job1, 'awaiting_publish_confirm', { current_step: stepIdx });
+
+    const approveSub = await post(`/jobs/${job1}/approve-publish`, {
+      publish: true,
+      scopes: [{ batch_id: 'batch_sub_1', target_shop_id: 'shop-target-1', draft_ids: ['draft-1'] }],
+    });
+    expect(approveSub.status).toBe(200);
+    expect(await approveSub.json()).toMatchObject({
+      accepted: true,
+      batch_ids: ['batch_sub_1'],
+      authorizations: [expect.objectContaining({ batch_id: 'batch_sub_1', draft_ids: ['draft-1'] })],
+    });
+    // Duplicate approval must not succeed or expand scope.
+    expect((await post(`/jobs/${job1}/approve-publish`, {
+      publish: true,
+      scopes: [{ batch_id: 'batch_sub_1', target_shop_id: 'shop-target-1', draft_ids: ['draft-1', 'draft-2'] }],
+    })).status).toBe(409);
+
+    const m5bSub = await (await post('/stages/M5b_Publish', { job_id: job1, orchestrated: true, sync: true })).json();
+    expect(m5bSub.status).toBe('done');
+    expect(submitted).toEqual([{
+      jobId: job1, batchId: 'batch_sub_1', draftIds: ['draft-1'], targetShopId: 'shop-target-1',
+    }]);
+    expect((await post(`/jobs/${job1}/transition`, {
+      step_index: stepIdx, module: 'M5b_Publish', execution_id: m5bSub.execution_id, action: 'done',
+    })).status).toBe(200);
+    expect((await getJob(job1)).job.status).toBe('done');
+
+    // 2. Retry within authorized scope reuses authorization after pre-submit failure.
+    submitted.length = 0;
+    const job2 = 'job_a2222222-2222-4222-8222-000000000002';
+    expect((await post('/jobs', { job_id: job2, keyword: '范围重试', pipeline })).status).toBe(201);
+    seedMatchedBatch(job2, 'batch_retry_1', 'sup-retry-1', ['r1', 'r2'], 200);
+    ctx.store.updateJobStatus(job2, 'awaiting_publish_confirm', { current_step: stepIdx });
+    expect((await post(`/jobs/${job2}/approve-publish`, {
+      publish: true,
+      scopes: [{ batch_id: 'batch_retry_1', target_shop_id: 'shop-target-1', draft_ids: ['r1'] }],
+    })).status).toBe(200);
+
+    failBeforeSubmitOnce = true;
+    const failRun = await (await post('/stages/M5b_Publish', { job_id: job2, orchestrated: true, sync: true })).json();
+    expect(failRun.status).toBe('failed');
+    expect((await post(`/jobs/${job2}/transition`, {
+      step_index: stepIdx, module: 'M5b_Publish', execution_id: failRun.execution_id, action: 'failed', reason: failRun.error_msg,
+    })).status).toBe(200);
+    expect(ctx.store.applyJobAction(ctx.store.getJob(job2)!, 'retry_failed', {
+      review_id: ctx.store.currentFailureId(ctx.store.getJob(job2)!),
+    }, false)).toBe(true);
+    const retryRun = await (await post('/stages/M5b_Publish', { job_id: job2, orchestrated: true, sync: true })).json();
+    expect(retryRun.status).toBe('done');
+    expect(submitted).toEqual([{
+      jobId: job2, batchId: 'batch_retry_1', draftIds: ['r1'], targetShopId: 'shop-target-1',
+    }]);
+
+    // 3. Scope drift (added draft + runtime target shop change + unapproved batch) blocks submission and requires re-confirmation.
+    submitted.length = 0;
+    const job3 = 'job_a3333333-3333-4333-8333-000000000003';
+    expect((await post('/jobs', { job_id: job3, keyword: '范围漂移', pipeline })).status).toBe(201);
+    seedMatchedBatch(job3, 'batch_drift_1', 'sup-drift-1', ['d1', 'd2'], 300);
+    ctx.store.updateJobStatus(job3, 'awaiting_publish_confirm', { current_step: stepIdx });
+    expect((await post(`/jobs/${job3}/approve-publish`, {
+      publish: true,
+      scopes: [{ batch_id: 'batch_drift_1', target_shop_id: 'shop-target-1', draft_ids: ['d1'] }],
+    })).status).toBe(200);
+
+    // Inject a post-approval added draft ('d3') into report_json.
+    const rawDb = new DatabaseSync(dbPath);
+    const currentBatch = ctx.store.getPublishBatch('batch_drift_1')!;
+    const report = JSON.parse(currentBatch.report_json!);
+    report.draft_ids = ['d1', 'd2', 'd3'];
+    report.items.push({ source_id: '1016023091599', status: 'draft', product_id: 'd3' });
+    rawDb.prepare(`
+      UPDATE publish_batches SET draft_success_count = 3, report_json = ? WHERE batch_id = ?
+    `).run(JSON.stringify(report), 'batch_drift_1');
+    rawDb.prepare(`
+      UPDATE draft_attempts SET source_ids = ?, receipt = ? WHERE job_id = ? AND shop_id = ?
+    `).run(
+      JSON.stringify(['1016023091300', '1016023091301', '1016023091599']),
+      JSON.stringify({ erp: 'doudian', target_shop_id: 'shop-target-1', draft_ids: ['d1', 'd2', 'd3'], draft_success_count: 3, draft_failed_count: 0, items: report.items }),
+      job3,
+      'sup-drift-1',
+    );
+    rawDb.close();
+
+    const driftRun = await (await post('/stages/M5b_Publish', { job_id: job3, orchestrated: true, sync: true })).json();
+    expect(driftRun.status).toBe('awaiting_publish_confirm');
+    expect(driftRun.summary.scope_drifts).toEqual([
+      expect.objectContaining({ batch_id: 'batch_drift_1', reason: 'added_drafts', unapproved_draft_ids: ['d3'] }),
+    ]);
+    expect(submitted).toEqual([]);
+    expect((await post(`/jobs/${job3}/transition`, {
+      step_index: stepIdx, module: 'M5b_Publish', execution_id: driftRun.execution_id, action: 'awaiting_publish_confirm',
+    })).status).toBe(200);
+    expect((await getJob(job3)).publish_scope_drifts).toEqual([
+      expect.objectContaining({ reason: 'added_drafts', unapproved_draft_ids: ['d3'] }),
+    ]);
+
+    // Re-confirm with d1 + d3, then test runtime target shop drift.
+    expect((await post(`/jobs/${job3}/approve-publish`, {
+      publish: true,
+      scopes: [{ batch_id: 'batch_drift_1', target_shop_id: 'shop-target-1', draft_ids: ['d1', 'd3'] }],
+    })).status).toBe(200);
+
+    targetShop = 'shop-target-2';
+    const shopDriftRun = await (await post('/stages/M5b_Publish', { job_id: job3, orchestrated: true, sync: true })).json();
+    expect(shopDriftRun.status).toBe('awaiting_publish_confirm');
+    expect(shopDriftRun.summary.scope_drifts).toEqual([
+      expect.objectContaining({ batch_id: 'batch_drift_1', reason: 'target_shop_changed', expected_target_shop_id: 'shop-target-1', actual_target_shop_id: 'shop-target-2' }),
+    ]);
+    expect(submitted).toEqual([]);
+    expect((await post(`/jobs/${job3}/transition`, {
+      step_index: stepIdx, module: 'M5b_Publish', execution_id: shopDriftRun.execution_id, action: 'awaiting_publish_confirm',
+    })).status).toBe(200);
+
+    // Align target shop back and add an unapproved second batch to verify unapproved_batch drift.
+    targetShop = 'shop-target-1';
+    expect((await post(`/jobs/${job3}/approve-publish`, {
+      publish: true,
+      scopes: [{ batch_id: 'batch_drift_1', target_shop_id: 'shop-target-1', draft_ids: ['d1', 'd3'] }],
+    })).status).toBe(200);
+    ctx.store.upsertSupplierShop({ shop_id: 'sup-drift-2', shop_url: 'https://sup-drift-2.1688.com' });
+    ctx.store.createPublishBatch({
+      batch_id: 'batch_drift_extra',
+      job_id: job3,
+      supplier_shop_id: 'sup-drift-2',
+      draft_success_count: 1,
+      draft_failed_count: 0,
+      report_json: { erp: 'miaoshou', draft_ids: ['extra-1'] },
+    });
+    const extraBatchRun = await (await post('/stages/M5b_Publish', { job_id: job3, orchestrated: true, sync: true })).json();
+    expect(extraBatchRun.status).toBe('awaiting_publish_confirm');
+    expect(extraBatchRun.summary.scope_drifts).toEqual([
+      expect.objectContaining({ batch_id: 'batch_drift_extra', reason: 'unapproved_batch', unapproved_draft_ids: ['extra-1'] }),
+    ]);
+    expect(submitted).toEqual([]);
+    expect((await post(`/jobs/${job3}/transition`, {
+      step_index: stepIdx, module: 'M5b_Publish', execution_id: extraBatchRun.execution_id, action: 'awaiting_publish_confirm',
+    })).status).toBe(200);
+
+    // Re-confirm selecting only batch_drift_1 (cancelling batch_drift_extra), then publish succeeds cleanly.
+    expect((await post(`/jobs/${job3}/approve-publish`, {
+      publish: true,
+      scopes: [{ batch_id: 'batch_drift_1', target_shop_id: 'shop-target-1', draft_ids: ['d1', 'd3'] }],
+    })).status).toBe(200);
+    const okAfterReconfirm = await (await post('/stages/M5b_Publish', { job_id: job3, orchestrated: true, sync: true })).json();
+    expect(okAfterReconfirm.status).toBe('done');
+    expect(submitted).toEqual([{
+      jobId: job3, batchId: 'batch_drift_1', draftIds: ['d1', 'd3'], targetShopId: 'shop-target-1',
+    }]);
+    expect(ctx.store.getPublishBatch('batch_drift_extra')?.status).toBe('cancelled');
+
+    // 4. publishEnabled=false blocks approved dispatch, recovery, and direct executor execution.
+    await ctx.close();
+    const disabledCtx = await startServer(async req => {
+      return createPipelineStageExecutor({
+        store: disabledCtx.store,
+        mobile: { discoverDouyinItems: vi.fn(), searchPddByImage: vi.fn() },
+        web,
+        publishEnabled: false,
+      })(req);
+    }, { dbPath, publishEnabled: false });
+    cleanups.push(disabledCtx.close);
+
+    const job4 = 'job_a4444444-4444-4444-8444-000000000004';
+    disabledCtx.store.createJob({
+      job_id: job4, source: 'integration', owner_id: 'n8n', raw_prompt: '开关关闭阻止', pipeline: [{ module: 'M5a_Draft', params: {} }],
+    });
+    disabledCtx.store.upsertSupplierShop({ shop_id: 'sup-disabled', shop_url: 'https://sup-disabled.1688.com' });
+    disabledCtx.store.createPublishBatch({
+      batch_id: 'batch_disabled', job_id: job4, supplier_shop_id: 'sup-disabled',
+      draft_success_count: 1, draft_failed_count: 0, report_json: { erp: 'miaoshou', draft_ids: ['dis-1'] },
+    });
+    disabledCtx.store.updateJobStatus(job4, 'awaiting_publish_confirm', { current_step: 1 });
+    expect(disabledCtx.store.resolveDraftApproval(job4, ['batch_disabled'], 'n8n', true)).toBe(true);
+
+    const recRes = await fetch(`${disabledCtx.baseUrl}/api/stage-recovery`, { headers: jsonHeaders() });
+    expect((await recRes.json()).stages).toEqual([]);
+    const blockedDispatch = await fetch(`${disabledCtx.baseUrl}/api/stages/M5b_Publish`, {
+      method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ job_id: job4, orchestrated: true, sync: true }),
+    });
+    expect(blockedDispatch.status).toBe(409);
+
+    submitted.length = 0;
+    const blockedDirect = await createPipelineStageExecutor({
+      store: disabledCtx.store,
+      mobile: { discoverDouyinItems: vi.fn(), searchPddByImage: vi.fn() },
+      web,
+      publishEnabled: false,
+    })({ job_id: job4, step_index: 1, module: 'M5b_Publish', params: {} });
+    expect(blockedDirect.status).toBe('awaiting_reconciliation');
+    expect(submitted).toEqual([]);
+  });
+
+  it('ignores spoofed source: dashboard on POST /api/jobs and denies dashboard control', async () => {
+    const ctx = await startServer(mockStageExecutor, { dashboardEnabled: true });
+    cleanups.push(ctx.close);
+
+    const spoofRes = await fetch(`${ctx.baseUrl}/api/jobs`, {
+      method: 'POST',
+      headers: jsonHeaders(),
+      body: JSON.stringify({
+        source: 'dashboard',
+        owner_id: 'dashboard:' + 'ab'.repeat(32),
+        keyword: '伪造来源任务',
+      }),
+    });
+    expect(spoofRes.status).toBe(201);
+    const spoofJob = await spoofRes.json();
+    expect(spoofJob.source).toBe('integration');
+
+    const actionRes = await fetch(`${ctx.baseUrl}/dashboard/jobs/${spoofJob.job_id}/action`, {
+      method: 'POST',
+      headers: {
+        Host: '127.0.0.1:3100',
+        Cookie: 'shangjia_operator=' + 'cd'.repeat(32),
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({ action: 'confirm_job' }).toString(),
+    });
+    expect(actionRes.status).toBe(403);
   });
 });

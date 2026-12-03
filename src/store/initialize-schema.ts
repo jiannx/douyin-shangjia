@@ -31,6 +31,9 @@ export function initializeSchema(db: DatabaseSync, schema: string): void {
       }
       db.exec('DROP TABLE jobs; ALTER TABLE jobs_migrated RENAME TO jobs');
     }
+    const hadPublishAuthorizations = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='publish_authorizations'").get(),
+    );
     db.exec(schema);
     if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='publish_policy'").get()) {
       db.exec("ALTER TABLE jobs ADD COLUMN publish_policy TEXT CHECK (publish_policy IN ('draft_only', 'manual_review'))");
@@ -56,6 +59,60 @@ export function initializeSchema(db: DatabaseSync, schema: string): void {
       db.exec('ALTER TABLE draft_attempts ADD COLUMN target_shop_id TEXT');
     }
     db.exec('CREATE INDEX IF NOT EXISTS idx_draft_attempts_target_shop ON draft_attempts (target_shop_id)');
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('publish_authorizations') WHERE name='snapshot_draft_ids_json'").get()) {
+      db.exec("ALTER TABLE publish_authorizations ADD COLUMN snapshot_draft_ids_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!hadPublishAuthorizations) {
+      const legacyBatches = db.prepare(`
+        SELECT batch_id, job_id, report_json, confirmed_by, confirmed_at
+        FROM publish_batches
+        WHERE confirmed_at IS NOT NULL AND status IN ('confirmed', 'publishing', 'published')
+      `).all() as Array<{
+        batch_id: string;
+        job_id: string;
+        report_json: string | null;
+        confirmed_by: string | null;
+        confirmed_at: string | null;
+      }>;
+      const verifiedStmt = db.prepare('SELECT draft_id FROM verified_publications WHERE batch_id = ?');
+      const insertAuth = db.prepare(`
+        INSERT OR IGNORE INTO publish_authorizations (
+          batch_id, job_id, target_shop_id, draft_ids_json, snapshot_draft_ids_json,
+          authorized_by, authorization_source, authorized_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'manual', COALESCE(?, datetime('now')), datetime('now'))
+      `);
+      for (const row of legacyBatches) {
+        let parsed: Record<string, unknown> = {};
+        try {
+          const candidate = JSON.parse(row.report_json ?? '{}');
+          if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+            parsed = candidate as Record<string, unknown>;
+          }
+        } catch {
+          parsed = {};
+        }
+        const rawDraftIds = Array.isArray(parsed.draft_ids)
+          ? parsed.draft_ids.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).map(id => id.trim())
+          : [];
+        const uniqueReportIds = [...new Set(rawDraftIds)];
+        const draftIds = uniqueReportIds.length
+          ? uniqueReportIds
+          : verifiedStmt.all(row.batch_id).map(item => String(item.draft_id));
+        const targetShopId = typeof parsed.target_shop_id === 'string' && parsed.target_shop_id.trim()
+          ? parsed.target_shop_id.trim()
+          : null;
+        const encoded = JSON.stringify(draftIds);
+        insertAuth.run(
+          row.batch_id,
+          row.job_id,
+          targetShopId,
+          encoded,
+          encoded,
+          row.confirmed_by ?? 'legacy',
+          row.confirmed_at,
+        );
+      }
+    }
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='stage_result_outbox'").get()) {
       db.exec(`
         INSERT INTO worker_notifications(payload_json) SELECT payload_json FROM stage_result_outbox ORDER BY id;

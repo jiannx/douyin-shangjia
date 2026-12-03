@@ -120,7 +120,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ operator: $('Webhook publish-approved').first().json.body.operator, batch_ids: $('Webhook publish-approved').first().json.body.batch_ids, publish: $('Webhook publish-approved').first().json.body.publish !== false }) }}",
+        "jsonBody": "={{ JSON.stringify({ operator: $('Webhook publish-approved').first().json.body.operator, batch_ids: $('Webhook publish-approved').first().json.body.batch_ids, scopes: $('Webhook publish-approved').first().json.body.scopes, publish: $('Webhook publish-approved').first().json.body.publish !== false }) }}",
         "options": {
           "timeout": 10000
         }

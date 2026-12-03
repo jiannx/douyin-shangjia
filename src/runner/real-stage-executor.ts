@@ -20,6 +20,7 @@ export interface PipelineExecutorDeps {
   store: TaskStore;
   mobile: MobileAutomationAdapter;
   web: WebAutomationAdapter;
+  publishEnabled?: boolean;
 }
 
 /**
@@ -42,6 +43,16 @@ export function createPipelineStageExecutor(deps: PipelineExecutorDeps): StageEx
         case 'M5a_Draft':
           return await runM5aDraft(req, store, web);
         case 'M5b_Publish':
+          if (deps.publishEnabled === false) {
+            return {
+              job_id: req.job_id,
+              step_index: req.step_index,
+              module: req.module,
+              status: 'awaiting_reconciliation',
+              summary: {},
+              error_msg: '当前环境未开启正式上架，已阻止向抖店提交。',
+            };
+          }
           return await runM5bPublish(req, store, web);
         default: {
           const exhaustive: never = req.module;

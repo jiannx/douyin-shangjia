@@ -2,6 +2,7 @@ import type { DraftReport, StageRunRequest, StageRunResult } from '../types.js';
 import type { TaskStore } from '../store/task-store.js';
 import type { DraftShopResult, WebAutomationAdapter } from './stage-adapters.js';
 import { matchedDraftResult, type OfferCopyReceipt } from '../domain/offer-copy.js';
+import { validatePublishScopes, type BatchDraftSnapshot } from '../domain/publish-authorization.js';
 
 export async function runM5aDraft(
   req: StageRunRequest,
@@ -164,20 +165,68 @@ export async function runM5bPublish(
 ): Promise<StageRunResult> {
   const job = store.getJob(req.job_id);
   const batches = store.listJobPublishBatches(req.job_id);
-  if (!job || job.status !== 'running' || job.current_step !== job.pipeline.length || !batches.length ||
-      batches.some(b => b.confirmed_by !== job.owner_id || !b.confirmed_at)) {
+  const authorizations = store.listJobPublishAuthorizations(req.job_id);
+  const authByBatch = new Map(authorizations.map(auth => [auth.batch_id, auth]));
+  const activeBatches = batches.filter(batch => batch.status !== 'cancelled');
+  if (!job || job.status !== 'running' || job.current_step !== job.pipeline.length ||
+      job.publish_policy === 'draft_only' || !batches.length || !authorizations.length ||
+      authorizations.some(auth => auth.authorized_by !== job.owner_id) ||
+      activeBatches.some(batch => authByBatch.has(batch.batch_id) &&
+        (batch.confirmed_by !== job.owner_id || !batch.confirmed_at))) {
     throw new Error('任务没有有效的正式上架审批');
   }
 
-  let publishedProducts = 0;
-  for (const batch of batches) {
+  const snapshots: BatchDraftSnapshot[] = activeBatches.map(batch => {
     const draft = store.getBatchDraft(batch);
     if (!draft) throw new Error('草稿批次缺少可核验的商品 ID 或 ERP 来源');
+    return {
+      batch_id: batch.batch_id,
+      supplier_shop_id: batch.supplier_shop_id,
+      status: batch.status,
+      erp: draft.erp,
+      target_shop_id: draft.targetShopId ?? null,
+      draft_ids: draft.draftIds,
+    };
+  });
+
+  const needsMatchedTarget = snapshots.some(snapshot => snapshot.target_shop_id !== null) ||
+    authorizations.some(auth => auth.target_shop_id !== null);
+  const activeTargetShopId = needsMatchedTarget && web.matchedOfferTarget ? web.matchedOfferTarget() : undefined;
+  const validation = validatePublishScopes({
+    batches: snapshots,
+    authorizations,
+    activeTargetShopId,
+  });
+  if (!validation.ok) {
+    const summaryText = validation.drifts.map(drift => drift.message).join('；');
+    return {
+      job_id: req.job_id,
+      step_index: req.step_index,
+      module: req.module,
+      status: 'awaiting_publish_confirm',
+      summary: {
+        scope_drifts: validation.drifts,
+        message: summaryText,
+      },
+      error_msg: `上架范围已变化，请重新核对并确认：${summaryText}`,
+    };
+  }
+
+  let publishedProducts = 0;
+  for (const { batch, authorization } of validation.scopes) {
+    const approvedDraftIds = authorization.draft_ids;
     if (batch.status === 'published') {
-      publishedProducts += draft.draftIds.length;
+      publishedProducts += approvedDraftIds.length;
       continue;
     }
-    const input = { jobId: job.job_id, batchId: batch.batch_id, shopId: batch.supplier_shop_id, ...draft };
+    const input = {
+      jobId: job.job_id,
+      batchId: batch.batch_id,
+      shopId: batch.supplier_shop_id,
+      erp: batch.erp,
+      draftIds: approvedDraftIds,
+      ...(batch.target_shop_id ? { targetShopId: batch.target_shop_id } : {}),
+    };
     const submitting = batch.status === 'confirmed';
 
     let detail = '';
@@ -185,7 +234,7 @@ export async function runM5bPublish(
       const ids = submitting ? (await web.publishDraftBatch({
         ...input, beforeSubmit: () => store.updatePublishBatchStatus(batch.batch_id, 'publishing'),
       })).published_ids : await web.verifyPublished(input);
-      if (ids.some(id => !draft.draftIds.includes(id))) throw new Error('ERP 核验结果含未审批商品');
+      if (ids.some(id => !approvedDraftIds.includes(id))) throw new Error('ERP 核验结果含未审批商品');
       store.recordVerified(batch.batch_id, ids);
     } catch (error) {
       if (submitting && store.getPublishBatch(batch.batch_id)?.status === 'confirmed') {
@@ -195,15 +244,29 @@ export async function runM5bPublish(
       detail = String(error);
     }
     const verified = new Set(store.verifiedIds(batch.batch_id));
-    const missing = draft.draftIds.filter(id => !verified.has(id));
+    const missing = approvedDraftIds.filter(id => !verified.has(id));
     if (missing.length) {
-      return { job_id: req.job_id, module: req.module, step_index: req.step_index, status: 'awaiting_reconciliation',
+      return {
+        job_id: req.job_id,
+        module: req.module,
+        step_index: req.step_index,
+        status: 'awaiting_reconciliation',
         summary: { batch_id: batch.batch_id, missing_ids: missing },
-        error_msg: `批次 ${batch.batch_id} 已核验 ${verified.size}/${draft.draftIds.length} 款。待核对：${missing.join('、')}。${detail}` };
+        error_msg: `批次 ${batch.batch_id} 已核验 ${approvedDraftIds.length - missing.length}/${approvedDraftIds.length} 款。待核对：${missing.join('、')}。${detail}`,
+      };
     }
     store.updatePublishBatchStatus(batch.batch_id, 'published');
-    publishedProducts += verified.size;
+    publishedProducts += approvedDraftIds.length;
   }
-  return { job_id: req.job_id, step_index: req.step_index, module: req.module, status: 'done',
-    summary: { confirmed_by: job.owner_id, published_batches: batches.length, published_products: publishedProducts } };
+  return {
+    job_id: req.job_id,
+    step_index: req.step_index,
+    module: req.module,
+    status: 'done',
+    summary: {
+      confirmed_by: job.owner_id,
+      published_batches: validation.scopes.length,
+      published_products: publishedProducts,
+    },
+  };
 }

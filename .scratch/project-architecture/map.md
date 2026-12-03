@@ -33,3 +33,4 @@
 - **阶段结果恢复已实现**。阶段执行记录、待发回调与流转结果持久化并在重复派发/恢复时复用，定期恢复流覆盖主流水线与 M5b 派发补齐。[工单 02](issues/02-recover-job-transitions.md)
 - **任务级上架策略已实现**。`draft_only` 与默认 `manual_review` 随任务持久化并兼容历史 `publish_after_review: false`，共用 `M5a_Draft` 与草稿汇总报告。[工单 04](issues/04-persist-job-publish-policy.md)
 - **验证码按设备隔离与恢复续跑已实现**。Android / Chrome 验证码暂停仅保留对应设备现场并放行另一设备就绪阶段；看板展示暂停阶段、设备与截图证据，确认恢复后单次重跑暂停阶段并由独立阶段工作流继续剩余流水线。[工单 03](issues/03-resume-after-captcha.md)
+- **看板按商品范围审批上架已实现**。上架授权持久化绑定目标店铺、铺货批次与具体草稿商品 ID；M5b 提交前校验范围漂移与环境开关，仅提交已授权商品并在范围变更后退回重确认。[工单 05](issues/05-approve-scoped-publish.md)

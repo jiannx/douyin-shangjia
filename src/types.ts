@@ -2,6 +2,12 @@ import type { PublishPolicy } from './domain/publish-policy.js';
 import type { StageDevice } from './domain/stage-device.js';
 export type { BatchId, DraftId, JobId, OfferId, SupplierShopId } from './domain/ids.js';
 export type { StageDevice } from './domain/stage-device.js';
+export type {
+  PublishAuthorizationRecord,
+  PublishAuthorizationSource,
+  PublishScopeGrant,
+  ScopeDrift,
+} from './domain/publish-authorization.js';
 
 export type StageName =
   | 'M1_Discover'

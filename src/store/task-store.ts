@@ -4,6 +4,15 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
 import { matchedDraftResult } from '../domain/offer-copy.js';
+import {
+  normalizeDraftIdList,
+  validatePublishScopes,
+  type BatchDraftSnapshot,
+  type PublishAuthorizationRecord,
+  type PublishAuthorizationSource,
+  type PublishScopeGrant,
+  type ScopeDrift,
+} from '../domain/publish-authorization.js';
 import { resolvePublishPolicy } from '../domain/publish-policy.js';
 import { stageDevice, type StageDevice } from '../domain/stage-device.js';
 import { DISCOVERY_TIMEOUT_MESSAGE, MAX_DISCOVERY_MINUTES, type DiscoveryEvent, type DiscoveryProgress } from '../domain/discovery-progress.js';
@@ -163,6 +172,8 @@ export class TaskStore {
     const shopIds = new Set(items.flatMap(item => item.supplier_shop_id ? [item.supplier_shop_id] : []));
     return {
       job, items, batches,
+      publish_authorizations: this.listJobPublishAuthorizations(jobId),
+      publish_scope_drifts: this.detectPublishScopeDrifts(jobId),
       draft_report: this.getDraftReport(jobId),
       pause: this.currentPauseDetails(job),
       failure_id: this.currentFailureId(job),
@@ -246,28 +257,316 @@ export class TaskStore {
     return nextStatus;
   }
 
-  resolveDraftApproval(jobId: string, batchIds: string[], operator: string, publish: boolean): boolean {
-    return this.withTransaction(() => this.resolveApproval(jobId, batchIds, operator, publish));
+  listJobPublishAuthorizations(jobId: string): PublishAuthorizationRecord[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM publish_authorizations WHERE job_id = ? ORDER BY rowid ASC
+    `).all(jobId) as Array<{
+      batch_id: string;
+      job_id: string;
+      target_shop_id: string | null;
+      draft_ids_json: string;
+      snapshot_draft_ids_json: string;
+      authorized_by: string;
+      authorization_source: PublishAuthorizationSource;
+      authorized_at: string;
+      updated_at: string;
+    }>;
+    return rows.map(row => this.mapPublishAuthorizationRow(row));
   }
 
-  private resolveApproval(jobId: string, batchIds: string[], operator: string, publish: boolean): boolean {
-    const job = this.getJob(jobId);
-    if (job?.status !== 'awaiting_publish_confirm' || job.owner_id !== operator) return false;
-    if (publish && job.publish_policy === 'draft_only') return false;
-    const batches = this.listJobPublishBatches(jobId).filter((batch) => batch.status === 'drafted');
-    if (batches.length !== batchIds.length || !batches.every((batch) => batchIds.includes(batch.batch_id))) return false;
-    if (publish && batches.some((batch) => !this.getBatchDraft(batch))) return false;
-    const changeBatch = this.db.prepare(`
-      UPDATE publish_batches SET status = ?, confirmed_by = ?,
-         confirmed_at = CASE WHEN ? IS NULL THEN NULL ELSE datetime('now') END,
-         updated_at = datetime('now') WHERE batch_id = ? AND status = 'drafted'
-    `);
-    for (const batch of batches) {
-      changeBatch.run(publish ? 'confirmed' : 'cancelled', publish ? operator : null,
-        publish ? operator : null, batch.batch_id);
+  getPublishAuthorization(batchId: string): PublishAuthorizationRecord | null {
+    const row = this.db.prepare('SELECT * FROM publish_authorizations WHERE batch_id = ?').get(batchId) as {
+      batch_id: string;
+      job_id: string;
+      target_shop_id: string | null;
+      draft_ids_json: string;
+      snapshot_draft_ids_json: string;
+      authorized_by: string;
+      authorization_source: PublishAuthorizationSource;
+      authorized_at: string;
+      updated_at: string;
+    } | undefined;
+    return row ? this.mapPublishAuthorizationRow(row) : null;
+  }
+
+  private mapPublishAuthorizationRow(row: {
+    batch_id: string;
+    job_id: string;
+    target_shop_id: string | null;
+    draft_ids_json: string;
+    snapshot_draft_ids_json: string;
+    authorized_by: string;
+    authorization_source: PublishAuthorizationSource;
+    authorized_at: string;
+    updated_at: string;
+  }): PublishAuthorizationRecord {
+    return {
+      batch_id: row.batch_id,
+      job_id: row.job_id,
+      target_shop_id: row.target_shop_id,
+      draft_ids: JSON.parse(row.draft_ids_json) as string[],
+      snapshot_draft_ids: JSON.parse(row.snapshot_draft_ids_json) as string[],
+      authorized_by: row.authorized_by,
+      authorization_source: row.authorization_source,
+      authorized_at: row.authorized_at,
+      updated_at: row.updated_at,
+    };
+  }
+
+  private batchSnapshot(batch: PublishBatchRecord): BatchDraftSnapshot | null {
+    const draft = this.getBatchDraft(batch);
+    if (draft) {
+      return {
+        batch_id: batch.batch_id,
+        supplier_shop_id: batch.supplier_shop_id,
+        status: batch.status,
+        erp: draft.erp,
+        target_shop_id: draft.targetShopId ?? null,
+        draft_ids: draft.draftIds,
+      };
     }
-    if (publish && batches.length > 0) this.enqueueOrStart(jobId);
-    else this.updateJobStatus(jobId, 'done');
+    try {
+      const parsed = JSON.parse(batch.report_json ?? '{}') as Record<string, unknown>;
+      const draftIds = Array.isArray(parsed.draft_ids)
+        ? parsed.draft_ids.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).map(id => id.trim())
+        : [];
+      const erp = parsed.erp === 'miaoshou' ? 'miaoshou' : 'doudian';
+      const rawAttemptTarget = this.draftAttempt(batch.job_id, batch.supplier_shop_id)?.target_shop_id;
+      const attemptTarget = typeof rawAttemptTarget === 'string' && rawAttemptTarget.trim()
+        ? rawAttemptTarget.trim()
+        : null;
+      const targetShopId = typeof parsed.target_shop_id === 'string' && parsed.target_shop_id.trim()
+        ? parsed.target_shop_id.trim()
+        : attemptTarget;
+      return {
+        batch_id: batch.batch_id,
+        supplier_shop_id: batch.supplier_shop_id,
+        status: batch.status,
+        erp,
+        target_shop_id: targetShopId,
+        draft_ids: draftIds,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  detectPublishScopeDrifts(jobId: string): ScopeDrift[] {
+    const authorizations = this.listJobPublishAuthorizations(jobId);
+    if (!authorizations.length) return [];
+    const batches = this.listJobPublishBatches(jobId)
+      .filter(batch => batch.status !== 'cancelled')
+      .map(batch => this.batchSnapshot(batch))
+      .filter((snapshot): snapshot is BatchDraftSnapshot => snapshot !== null);
+    const validation = validatePublishScopes({ batches, authorizations });
+    if (!validation.ok) return validation.drifts;
+    const job = this.getJob(jobId);
+    if (job?.status === 'awaiting_publish_confirm') {
+      const latest = this.db.prepare(
+        'SELECT module_name, summary_json FROM job_step_logs WHERE job_id = ? ORDER BY id DESC LIMIT 1',
+      ).get(jobId) as { module_name: string; summary_json: string | null } | undefined;
+      if (latest?.module_name === 'M5b_Publish' && typeof latest.summary_json === 'string') {
+        try {
+          const summary = JSON.parse(latest.summary_json) as { scope_drifts?: unknown };
+          if (Array.isArray(summary.scope_drifts) && summary.scope_drifts.length > 0) {
+            return summary.scope_drifts as ScopeDrift[];
+          }
+        } catch {
+          // Ignore malformed step summary JSON.
+        }
+      }
+    }
+    return [];
+  }
+
+  validateApprovalRequest(
+    jobId: string,
+    batchIds: string[],
+    operator: string,
+    publish: boolean,
+    scopes?: PublishScopeGrant[],
+  ): boolean {
+    return this.planApproval(jobId, batchIds, operator, publish, scopes) !== null;
+  }
+
+  resolveDraftApproval(
+    jobId: string,
+    batchIds: string[],
+    operator: string,
+    publish: boolean,
+    scopes?: PublishScopeGrant[],
+    authorizationSource: PublishAuthorizationSource = 'manual',
+  ): boolean {
+    return this.withTransaction(() =>
+      this.resolveApproval(jobId, batchIds, operator, publish, scopes, authorizationSource),
+    );
+  }
+
+  private planApproval(
+    jobId: string,
+    batchIds: string[],
+    operator: string,
+    publish: boolean,
+    scopes?: PublishScopeGrant[],
+  ) {
+    const job = this.getJob(jobId);
+    if (job?.status !== 'awaiting_publish_confirm' || job.owner_id !== operator) return null;
+    if (publish && job.publish_policy === 'draft_only') return null;
+    const eligible = this.listJobPublishBatches(jobId).filter(
+      batch => batch.status === 'drafted' || batch.status === 'confirmed',
+    );
+    if (!publish) {
+      if (eligible.length !== batchIds.length || new Set(batchIds).size !== eligible.length ||
+          !eligible.every(batch => batchIds.includes(batch.batch_id))) {
+        return null;
+      }
+      return { mode: 'cancel' as const, eligible };
+    }
+    if (eligible.length === 0) {
+      if (batchIds.length > 0 || (scopes && scopes.length > 0)) return null;
+      return { mode: 'mock_empty' as const };
+    }
+
+    let grants: PublishScopeGrant[];
+    if (scopes !== undefined) {
+      if (!scopes.length) return null;
+      const grantBatchIds = scopes.map(scope => scope.batch_id);
+      if (new Set(grantBatchIds).size !== grantBatchIds.length) return null;
+      if (batchIds.length > 0 &&
+          (new Set(batchIds).size !== grantBatchIds.length || !grantBatchIds.every(id => batchIds.includes(id)))) {
+        return null;
+      }
+      grants = scopes;
+    } else {
+      if (!batchIds.length || new Set(batchIds).size !== batchIds.length) return null;
+      grants = batchIds.map(batch_id => ({ batch_id }));
+    }
+
+    const eligibleById = new Map(eligible.map(batch => [batch.batch_id, batch]));
+    const approved: Array<{
+      batch: PublishBatchRecord;
+      targetShopId: string | null;
+      approvedDraftIds: string[];
+      snapshotDraftIds: string[];
+    }> = [];
+    for (const grant of grants) {
+      const batch = eligibleById.get(grant.batch_id);
+      if (!batch) return null;
+      const draft = this.getBatchDraft(batch);
+      if (!draft) return null;
+      const actualTargetShopId = draft.targetShopId ?? null;
+      if (grant.target_shop_id !== undefined) {
+        if (typeof grant.target_shop_id === 'string' && !grant.target_shop_id.trim()) return null;
+        const requested = grant.target_shop_id === null ? null : grant.target_shop_id.trim();
+        if (requested !== actualTargetShopId) return null;
+      }
+      const approvedDraftIds = grant.draft_ids !== undefined ? normalizeDraftIdList(grant.draft_ids) : [...draft.draftIds];
+      if (!approvedDraftIds || approvedDraftIds.some(id => !draft.draftIds.includes(id))) return null;
+      approved.push({
+        batch,
+        targetShopId: actualTargetShopId,
+        approvedDraftIds,
+        snapshotDraftIds: [...draft.draftIds],
+      });
+    }
+
+    const approvedIds = new Set(approved.map(entry => entry.batch.batch_id));
+    const cancelled = eligible.filter(batch => !approvedIds.has(batch.batch_id));
+    return { mode: 'publish' as const, job, approved, cancelled };
+  }
+
+  private resolveApproval(
+    jobId: string,
+    batchIds: string[],
+    operator: string,
+    publish: boolean,
+    scopes?: PublishScopeGrant[],
+    authorizationSource: PublishAuthorizationSource = 'manual',
+  ): boolean {
+    const plan = this.planApproval(jobId, batchIds, operator, publish, scopes);
+    if (!plan) return false;
+
+    if (plan.mode === 'cancel') {
+      const cancelBatch = this.db.prepare(`
+        UPDATE publish_batches SET status = 'cancelled', confirmed_by = NULL,
+           confirmed_at = NULL, error_msg = NULL, updated_at = datetime('now')
+        WHERE batch_id = ? AND status IN ('drafted', 'confirmed')
+      `);
+      const deleteAuth = this.db.prepare('DELETE FROM publish_authorizations WHERE batch_id = ?');
+      for (const batch of plan.eligible) {
+        cancelBatch.run(batch.batch_id);
+        deleteAuth.run(batch.batch_id);
+      }
+      this.updateJobStatus(jobId, 'done', { error_msg: null });
+      return true;
+    }
+
+    if (plan.mode === 'mock_empty') {
+      this.updateJobStatus(jobId, 'done', { error_msg: null });
+      return true;
+    }
+
+    const confirmBatch = this.db.prepare(`
+      UPDATE publish_batches
+      SET status = 'confirmed', confirmed_by = ?, confirmed_at = datetime('now'),
+          error_msg = NULL, updated_at = datetime('now')
+      WHERE batch_id = ? AND status IN ('drafted', 'confirmed')
+    `);
+    const cancelBatch = this.db.prepare(`
+      UPDATE publish_batches
+      SET status = 'cancelled', confirmed_by = NULL, confirmed_at = NULL,
+          error_msg = NULL, updated_at = datetime('now')
+      WHERE batch_id = ? AND status IN ('drafted', 'confirmed')
+    `);
+    const upsertAuth = this.db.prepare(`
+      INSERT INTO publish_authorizations (
+        batch_id, job_id, target_shop_id, draft_ids_json, snapshot_draft_ids_json,
+        authorized_by, authorization_source, authorized_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+      ON CONFLICT(batch_id) DO UPDATE SET
+        target_shop_id = excluded.target_shop_id,
+        draft_ids_json = excluded.draft_ids_json,
+        snapshot_draft_ids_json = excluded.snapshot_draft_ids_json,
+        authorized_by = excluded.authorized_by,
+        authorization_source = excluded.authorization_source,
+        authorized_at = datetime('now'),
+        updated_at = datetime('now')
+    `);
+    const deleteAuth = this.db.prepare('DELETE FROM publish_authorizations WHERE batch_id = ?');
+    for (const entry of plan.approved) {
+      confirmBatch.run(operator, entry.batch.batch_id);
+      upsertAuth.run(
+        entry.batch.batch_id,
+        jobId,
+        entry.targetShopId,
+        JSON.stringify(entry.approvedDraftIds),
+        JSON.stringify(entry.snapshotDraftIds),
+        operator,
+        authorizationSource,
+      );
+    }
+    for (const batch of plan.cancelled) {
+      cancelBatch.run(batch.batch_id);
+      deleteAuth.run(batch.batch_id);
+    }
+
+    const latestLog = this.db.prepare(
+      'SELECT step_index, module_name, status FROM job_step_logs WHERE job_id = ? ORDER BY id DESC LIMIT 1',
+    ).get(jobId) as { step_index: number; module_name: string; status: string } | undefined;
+    if (
+      this.executionAtStage(jobId, plan.job.pipeline.length, 'M5b_Publish') ||
+      (latestLog?.step_index === plan.job.pipeline.length &&
+        latestLog.module_name === 'M5b_Publish' &&
+        latestLog.status !== 'resumed')
+    ) {
+      this.appendStepLog({
+        job_id: jobId,
+        step_index: plan.job.pipeline.length,
+        module_name: 'M5b_Publish',
+        status: 'resumed',
+      });
+    }
+    this.enqueueOrStart(jobId);
     return true;
   }
 
@@ -944,9 +1243,12 @@ export class TaskStore {
         result.status = 'done';
         result.summary = { ...result.summary, message: result.summary.mock ? '模拟草稿阶段已完成。' : '草稿已保存，任务已完成。' };
       }
-      if (result.status === 'done' && result.module === 'M5b_Publish' &&
-          this.listJobPublishBatches(job.job_id).some(b => b.status !== 'published')) {
-        throw new Error('存在未核验的发布批次');
+      if (result.status === 'done' && result.module === 'M5b_Publish') {
+        const activeBatches = this.listJobPublishBatches(job.job_id).filter(batch => batch.status !== 'cancelled');
+        const authByBatch = new Map(this.listJobPublishAuthorizations(job.job_id).map(auth => [auth.batch_id, auth]));
+        if (!activeBatches.length || activeBatches.some(batch => batch.status !== 'published' || !authByBatch.has(batch.batch_id))) {
+          throw new Error('存在未核验的发布批次');
+        }
       }
       const logId = this.appendStepLog({
         job_id: result.job_id, step_index: result.step_index, module_name: result.module,
@@ -972,7 +1274,10 @@ export class TaskStore {
       if (result.status === 'paused_captcha') {
         this.updateJobStatus(result.job_id, 'paused_captcha');
       } else if (result.status === 'awaiting_publish_confirm') {
-        this.updateJobStatus(result.job_id, 'awaiting_publish_confirm', { current_step: job.pipeline.length });
+        this.updateJobStatus(result.job_id, 'awaiting_publish_confirm', {
+          current_step: job.pipeline.length,
+          error_msg: result.error_msg ?? null,
+        });
       } else if (result.status === 'awaiting_reconciliation') {
         this.updateJobStatus(job.job_id, result.status, { error_msg: result.error_msg });
       } else if (result.status === 'failed') {
@@ -1078,7 +1383,9 @@ export class TaskStore {
         if (stage.module !== 'M5b_Publish') currentStep = nextStep;
         errorMsg = reason ?? null;
       } else {
-        if (result.status !== action || (action === 'awaiting_publish_confirm' && (stage.module !== 'M5a_Draft' || draftOnly))) {
+        if (result.status !== action ||
+            (action === 'awaiting_publish_confirm' &&
+             ((stage.module !== 'M5a_Draft' && stage.module !== 'M5b_Publish') || draftOnly))) {
           return null;
         }
         status = action;

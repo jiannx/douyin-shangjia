@@ -136,6 +136,22 @@ CREATE TABLE IF NOT EXISTS verified_publications (
   PRIMARY KEY (batch_id, draft_id)
 );
 
+-- 7. 上架授权范围表（PublishAuthorization，绑定目标店铺、铺货批次与具体草稿商品 ID）
+CREATE TABLE IF NOT EXISTS publish_authorizations (
+  batch_id TEXT PRIMARY KEY REFERENCES publish_batches(batch_id) ON DELETE CASCADE,
+  job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+  target_shop_id TEXT,
+  draft_ids_json TEXT NOT NULL,
+  snapshot_draft_ids_json TEXT NOT NULL,
+  authorized_by TEXT NOT NULL,
+  authorization_source TEXT NOT NULL DEFAULT 'manual'
+    CHECK (authorization_source IN ('manual', 'auto')),
+  authorized_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_publish_authorizations_job ON publish_authorizations (job_id);
+
 CREATE TABLE IF NOT EXISTS worker_notifications (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   payload_json TEXT NOT NULL
