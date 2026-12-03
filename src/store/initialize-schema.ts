@@ -29,6 +29,17 @@ export function initializeSchema(db: DatabaseSync, schema: string): void {
       db.exec('DROP TABLE jobs; ALTER TABLE jobs_migrated RENAME TO jobs');
     }
     db.exec(schema);
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('stage_executions') WHERE name='transition_json'").get()) {
+      db.exec('ALTER TABLE stage_executions ADD COLUMN transition_json TEXT');
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('stage_executions') WHERE name='claimed_at'").get()) {
+      db.exec(`
+        ALTER TABLE stage_executions ADD COLUMN claimed_at TEXT;
+        ALTER TABLE stage_executions ADD COLUMN callback_url TEXT;
+        -- Older Workers did not record when an execution reached the device.
+        UPDATE stage_executions SET claimed_at = datetime('now');
+      `);
+    }
     if (!db.prepare("SELECT 1 FROM pragma_table_info('candidate_items') WHERE name='source_1688_offer_id'").get()) {
       db.exec('ALTER TABLE candidate_items ADD COLUMN source_1688_offer_id TEXT');
     }

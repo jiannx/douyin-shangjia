@@ -162,7 +162,48 @@ async function run() {
   const approvedDetail = await pollJob(fullJobId, d => d.job.status === 'done', '空草稿批次的模拟审批结束');
   console.log(`      ✓ 模拟草稿审批结束 (job_id=${approvedDetail.job.job_id})`);
 
-  console.log('\n[E2E] 全部 5 个 n8n + Mock Worker 编排场景通过！');
+  const recoveryPipeline = [
+    { module: 'M1_Discover', params: { keyword: 'E2E恢复选品' } },
+    { module: 'M3_Sourcing', params: {} },
+  ];
+  const postWorker = <T>(route: string, body: object) => fetchJson<T>(`${WORKER_BASE_URL}/api${route}`, {
+    method: 'POST', headers, body: JSON.stringify(body),
+  });
+  const provisionRecoveryJob = async () => {
+    const created = await postWorker<{ job_id: string }>('/jobs', { keyword: 'E2E恢复任务', pipeline: recoveryPipeline });
+    assert(created.status === 201, '创建恢复任务失败');
+    return created.data.job_id;
+  };
+
+  console.log('[E2E] 模拟阶段回调丢失与状态提交后中断...');
+  const lostCallbackJob = await provisionRecoveryJob();
+  const lost = await postWorker('/stages/M1_Discover', {
+    job_id: lostCallbackJob, orchestrated: true, step_index: 0,
+    resume_url: `${N8N_WEBHOOK_BASE_URL}/missing-recovery-callback`,
+  });
+  assert(lost.status === 202, '模拟丢失回调的阶段受理失败');
+
+  const lostDispatchJob = await provisionRecoveryJob();
+  const finished = await postWorker<{ execution_id: number }>('/stages/M1_Discover', {
+    job_id: lostDispatchJob, orchestrated: true, step_index: 0, sync: true,
+  });
+  assert(finished.status === 200, '模拟派发中断前的阶段失败');
+  const decision = { module: 'M1_Discover', step_index: 0, execution_id: finished.data.execution_id, action: 'continue' };
+  const committed = await postWorker(`/jobs/${lostDispatchJob}/transition`, decision);
+  assert(committed.status === 200, '模拟阶段流转提交失败');
+
+  const recovered = await Promise.all([lostCallbackJob, lostDispatchJob].map(jobId =>
+    pollJob(jobId, d => d.job.status === 'done', '定期恢复补齐流转及派发')));
+  for (const detail of recovered) {
+    assert(stagesRun(detail).join() === 'M1_Discover,M3_Sourcing', '恢复时每个阶段只执行一次');
+    const page = await fetch(`${WORKER_BASE_URL}/dashboard/jobs/${detail.job.job_id}`, { headers: { Cookie: cookie } });
+    assert(page.ok && (await page.text()).includes('已完成'), '看板显示恢复后的完成状态');
+  }
+  const late = await postWorker(`/jobs/${lostDispatchJob}/transition`, decision);
+  assert(late.status === 200 && JSON.stringify(late.data) === JSON.stringify(committed.data), '迟到回调复用原流转结果');
+  console.log('      ✓ 已保存的结果与下一阶段均已恢复');
+
+  console.log('\n[E2E] n8n + Mock Worker 编排场景全部通过！');
 }
 
 run().catch(error => {

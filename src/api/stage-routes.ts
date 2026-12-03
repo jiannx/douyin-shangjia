@@ -66,6 +66,7 @@ export function createStageApiRouter(
   options: StageApiRouterOptions,
 ) {
   const router = express.Router();
+  const activeExecutions = new Map<number, Promise<StageRunResult>>();
   router.use(express.json({ limit: '5mb' }));
 
   /**
@@ -143,6 +144,10 @@ export function createStageApiRouter(
     });
   });
 
+  router.get('/stage-recovery', (_req, res) => {
+    return res.json({ stages: store.listRecoverableStages(options.publishEnabled) });
+  });
+
   router.post('/jobs/:jobId/transition', (req, res) => {
     const { step_index, module, execution_id, action, reason } = req.body ?? {};
     if (!Number.isSafeInteger(step_index) || step_index < 0 || !VALID_STAGES.has(module) ||
@@ -189,7 +194,7 @@ export function createStageApiRouter(
    * - sync=true: 同步等待阶段执行完毕并返回 200（适合快速阶段或本地调试）
    * - sync=false（默认）: 立即返回 202 Accepted，后台经 DeviceRunner 串行锁执行完毕后回调 resume_url
    */
-  router.post('/stages/:module', async (req, res) => {
+  router.post('/stages/:module', async (req, res, next) => {
     const moduleName = req.params.module as StageName;
     if (!VALID_STAGES.has(moduleName)) {
       return res.status(400).json({ error: `不支持的阶段模块: ${req.params.module}` });
@@ -221,7 +226,7 @@ export function createStageApiRouter(
         job_id,
         moduleName,
         params as Record<string, unknown> | undefined,
-        orchestrated ? { stepIndex: step_index } : undefined,
+        orchestrated ? { stepIndex: step_index, callbackUrl: resume_url } : undefined,
       );
     } catch (error) {
       return res.status(409).json({ error: (error as Error).message });
@@ -235,42 +240,39 @@ export function createStageApiRouter(
         ...(moduleName === 'M5a_Draft' && { publish_after_review: stageReq.params.publish_after_review }),
       }),
     });
-    const enqueueResult = (payload: ReturnType<typeof resultPayload>) => {
-      if (!resume_url) return;
-      store.enqueueCallback(job_id, moduleName, resume_url, payload);
-      options.onCallbackEnqueued?.();
-    };
+    if (stageReq.saved_result) return res.json(resultPayload(stageReq.saved_result));
 
-    if (sync) {
-      const result = await runner.submitStage(stageReq, false);
-      const payload = resultPayload(result);
-      enqueueResult(payload);
-      return res.status(200).json(payload);
+    const executionId = stageReq.execution_id;
+    const callbackUrl = orchestrated ? stageReq.callback_url : resume_url;
+
+    let execution = executionId === undefined ? undefined : activeExecutions.get(executionId);
+    if (!execution && !stageReq.claimed) {
+      execution = runner.submitStage(stageReq, false, callbackUrl ? {
+        callback: { url: callbackUrl, payload: resultPayload },
+        onCallbackEnqueued: options.onCallbackEnqueued,
+      } : undefined);
+      if (executionId !== undefined) {
+        activeExecutions.set(executionId, execution);
+        const forget = () => activeExecutions.delete(executionId);
+        void execution.then(forget, forget);
+      }
+      if (!sync) void execution.catch(error => console.error('[StageApi]', error));
     }
-
-    void runner
-      .submitStage(stageReq, false, result => enqueueResult(resultPayload(result)))
-      .catch(error => {
-        console.error('[StageApi]', error);
-        if (!orchestrated) {
-          enqueueResult({
-            job_id,
-            step_index: stageReq.step_index,
-            module: moduleName,
-            status: 'failed',
-            summary: {},
-            error_msg: error instanceof Error ? error.message : String(error),
-          });
-        }
-      });
+    if (sync && execution) {
+      try {
+        return res.json(resultPayload(await execution));
+      } catch (error) {
+        return next(error);
+      }
+    }
 
     return res.status(202).json({
       accepted: true,
       job_id,
       step_index: stageReq.step_index,
       module: moduleName,
-      callback_configured: Boolean(resume_url),
-      ...(stageReq.execution_id !== undefined && { execution_id: stageReq.execution_id }),
+      callback_configured: Boolean(resume_url && resume_url === callbackUrl && execution),
+      ...(executionId !== undefined && { execution_id: executionId }),
     });
   });
 

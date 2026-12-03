@@ -81,8 +81,11 @@ CREATE INDEX IF NOT EXISTS idx_job_step_logs_job ON job_step_logs (job_id, step_
 -- n8n commits the Job transition separately from the stage result.
 CREATE TABLE IF NOT EXISTS stage_executions (
   execution_id INTEGER PRIMARY KEY REFERENCES job_step_logs(id) ON DELETE CASCADE,
+  claimed_at TEXT,
+  callback_url TEXT,
   result_json TEXT,
-  transitioned_at TEXT
+  transitioned_at TEXT,
+  transition_json TEXT
 );
 
 -- 6. 铺货批次表（PublishBatch，支撑 M5a 进草稿出报告 -> M5b 确认后异步正式上架）

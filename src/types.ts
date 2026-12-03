@@ -165,6 +165,11 @@ export interface StageRunResult {
   error_msg?: string;
 }
 
+export interface StageCallback {
+  url: string;
+  payload: (result: StageRunResult) => unknown;
+}
+
 export interface JobTransition {
   step_index: number;
   module: StageName;
