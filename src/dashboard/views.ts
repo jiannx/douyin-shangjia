@@ -455,6 +455,14 @@ function publishReportPanel(data: Detail) {
   const badgeHtml = publishReport.status === 'finalized'
     ? '<span class="badge text-bg-success">已定稿</span>'
     : '<span class="badge text-bg-warning">过程结果</span>';
+  const shopSummaryRows = publishReport.shops.map(shop => `<tr>
+    <th scope="row" class="text-nowrap font-monospace">${e(shop.target_shop_id ?? '未指定店铺')}</th>
+    <td class="num">${shop.batch_ids.length}</td>
+    <td class="num">${shop.counts.total}</td>
+    <td class="num">${shop.counts.published}</td>
+    <td class="num">${shop.counts.failed}</td>
+    <td class="num">${shop.counts.unverified + shop.counts.pending}</td>
+  </tr>`);
   const batchSummaryRows = publishReport.batches.map(batch => `<tr>
     <td class="text-nowrap font-monospace">${e(batch.target_shop_id ?? '—')}</td>
     <th scope="row" class="text-nowrap font-monospace">${e(batch.batch_id)}</th>
@@ -519,6 +527,7 @@ function publishReportPanel(data: Detail) {
         ${publishReport.finalized_at ? `<div><dt>定稿时间</dt><dd>${time(publishReport.finalized_at)}</dd></div>` : ''}
       </dl>
     </div>
+    ${shopSummaryRows.length ? table('按目标店铺汇总', ['目标店铺', '铺货批次数', '授权总数', '已上架', '明确失败', '待核实'], shopSummaryRows) : ''}
     ${batchSummaryRows.length ? table('按目标店铺和铺货批次汇总', ['目标店铺', '铺货批次', '供货店铺', '批次状态', '授权总数', '已上架', '明确失败', '待核实'], batchSummaryRows) : ''}
     ${groupSection(`已核实上架（${publishedItems.length} 件）`, ['草稿商品 ID', '目标店铺', '铺货批次', '实际抖店商品 ID', '核验依据'], publishedRows)}
     ${groupSection(`明确失败（${failedItems.length} 件）`, ['草稿商品 ID', '目标店铺', '铺货批次', '未上架原因', '重提状态', '核验依据'], failedRows)}

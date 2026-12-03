@@ -1,6 +1,6 @@
 import type { DraftReport, StageRunRequest, StageRunResult } from '../types.js';
 import type { TaskStore } from '../store/task-store.js';
-import type { DraftShopResult, WebAutomationAdapter } from './stage-adapters.js';
+import { CaptchaDetectedError, type DraftShopResult, type WebAutomationAdapter } from './stage-adapters.js';
 import { matchedDraftResult, type OfferCopyReceipt } from '../domain/offer-copy.js';
 import { validatePublishScopes, type BatchDraftSnapshot } from '../domain/publish-authorization.js';
 import {
@@ -162,6 +162,18 @@ export async function runM5aDraft(
   };
 }
 
+function isShopOrDeviceUnavailableError(error: unknown): boolean {
+  if (error instanceof CaptchaDetectedError) return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    /ERP 操作已开始但结果待核对/.test(message) ||
+    /当前 ERP 店铺与.*不一致|当前 ERP 店铺与配置的测试店铺不符|当前 ERP 页面或配置与已记录的目标店铺不一致|ERP 页面已跳转|按商品链接复制的目标店铺必须和验收店铺一致/.test(
+      message,
+    ) ||
+    /Target page, context or browser has been closed|browser has been closed|设备.*不可用/i.test(message)
+  );
+}
+
 export async function runM5bPublish(
   req: StageRunRequest,
   store: TaskStore,
@@ -217,17 +229,60 @@ export async function runM5bPublish(
   }
 
   let publishedProducts = 0;
+  let publishedBatches = 0;
+  const completedBatches: string[] = [];
+  const unresolvedBatches: Array<{
+    batch_id: string;
+    target_shop_id: string | null;
+    published_count: number;
+    failed_count: number;
+    unverified_count: number;
+    missing_ids: string[];
+    detail?: string;
+  }> = [];
+  let deviceBlockedReason = '';
+  let processedAnyBatch = false;
+
   for (const { batch, authorization } of validation.scopes) {
     const approvedDraftIds = authorization.draft_ids;
+    const approvedSet = new Set(approvedDraftIds);
     if (batch.status === 'published') {
       const existingItems = store.ensurePublishItemResults(
         job.job_id,
         batch.batch_id,
         batch.target_shop_id,
         approvedDraftIds,
-      );
-      publishedProducts += existingItems.filter(item => item.status === 'published').length;
+      ).filter(item => approvedSet.has(item.draft_id));
+      const count = existingItems.filter(item => item.status === 'published').length;
+      publishedProducts += count;
+      if (count > 0) publishedBatches += 1;
+      completedBatches.push(batch.batch_id);
       continue;
+    }
+    if (batch.status === 'failed') {
+      const existingItems = store.listBatchPublishItemResults(batch.batch_id).filter(item => approvedSet.has(item.draft_id));
+      const allTerminal = existingItems.length >= approvedDraftIds.length && approvedDraftIds.every(id => {
+        const row = existingItems.find(item => item.draft_id === id);
+        return Boolean(row && isPublishItemTerminal(row));
+      });
+      if (allTerminal) {
+        completedBatches.push(batch.batch_id);
+        continue;
+      }
+    }
+
+    if (batch.target_shop_id && web.matchedOfferTarget) {
+      let currentTarget: string;
+      try {
+        currentTarget = web.matchedOfferTarget();
+      } catch (error) {
+        deviceBlockedReason = error instanceof Error ? error.message : String(error);
+        break;
+      }
+      if (currentTarget !== batch.target_shop_id) {
+        deviceBlockedReason = `当前 ERP 目标店铺已变化（预期 ${batch.target_shop_id}，当前 ${currentTarget}），停止后续批次提交`;
+        break;
+      }
     }
 
     let items = store.ensurePublishItemResults(
@@ -235,7 +290,7 @@ export async function runM5bPublish(
       batch.batch_id,
       batch.target_shop_id,
       approvedDraftIds,
-    );
+    ).filter(item => approvedSet.has(item.draft_id));
     const needsVerification = items
       .filter(item => item.status === 'submitted' || item.status === 'unverified')
       .map(item => item.draft_id);
@@ -252,6 +307,7 @@ export async function runM5bPublish(
     };
 
     let detail = '';
+    let skippedBeforeSubmit = false;
     if (batch.status === 'publishing' || needsVerification.length > 0) {
       const toVerify = needsVerification.length > 0
         ? needsVerification
@@ -264,6 +320,7 @@ export async function runM5bPublish(
           store.applyPublishItemReceipts(job.job_id, batch.batch_id, batch.target_shop_id, outcomes);
           verifiedCleanly = true;
         } catch (error) {
+          if (error instanceof CaptchaDetectedError) throw error;
           detail = String(error);
           store.markSubmittedItemsUnverified(
             job.job_id,
@@ -272,13 +329,14 @@ export async function runM5bPublish(
             `核验失败，保持待核实：${detail}`,
             'erp_verify_list',
           );
+          if (isShopOrDeviceUnavailableError(error)) deviceBlockedReason = detail;
         }
       } else {
         verifiedCleanly = true;
       }
 
-      if (verifiedCleanly) {
-        items = store.listBatchPublishItemResults(batch.batch_id);
+      if (verifiedCleanly && !deviceBlockedReason) {
+        items = store.listBatchPublishItemResults(batch.batch_id).filter(item => approvedSet.has(item.draft_id));
         const retryIds = items
           .filter(item => (item.status === 'pending' && item.retryable) || (item.status === 'failed' && item.retryable))
           .map(item => item.draft_id);
@@ -293,6 +351,7 @@ export async function runM5bPublish(
             const outcomes = normalizePublishReceipts(retryIds, rawSubmit, 'submit');
             store.applyPublishItemReceipts(job.job_id, batch.batch_id, batch.target_shop_id, outcomes);
           } catch (error) {
+            if (error instanceof CaptchaDetectedError) throw error;
             detail = String(error);
             store.markSubmittedItemsUnverified(
               job.job_id,
@@ -301,6 +360,7 @@ export async function runM5bPublish(
               `重试提交未收到明确回执，等待核验：${detail}`,
               'erp_submit_receipt',
             );
+            if (isShopOrDeviceUnavailableError(error)) deviceBlockedReason = detail;
           }
         }
       }
@@ -315,45 +375,51 @@ export async function runM5bPublish(
         const outcomes = normalizePublishReceipts(eligibleToSubmit, rawSubmit, 'submit');
         store.applyPublishItemReceipts(job.job_id, batch.batch_id, batch.target_shop_id, outcomes);
       } catch (error) {
+        if (error instanceof CaptchaDetectedError) throw error;
         if (store.getPublishBatch(batch.batch_id)?.status === 'confirmed') {
-          // No submission was attempted. Keep approval and allow a retry of this batch.
-          throw error;
+          if (!processedAnyBatch && unresolvedBatches.length === 0) {
+            // No submission was attempted on any batch yet. Keep approval and allow clean stage retry.
+            throw error;
+          }
+          detail = String(error);
+          skippedBeforeSubmit = true;
+          if (isShopOrDeviceUnavailableError(error)) deviceBlockedReason = detail;
+        } else {
+          detail = String(error);
+          store.markSubmittedItemsUnverified(
+            job.job_id,
+            batch.batch_id,
+            eligibleToSubmit,
+            `点击上架后未收到明确回执，等待核验：${detail}`,
+            'erp_submit_receipt',
+          );
+          if (isShopOrDeviceUnavailableError(error)) deviceBlockedReason = detail;
         }
-        detail = String(error);
-        store.markSubmittedItemsUnverified(
-          job.job_id,
-          batch.batch_id,
-          eligibleToSubmit,
-          `点击上架后未收到明确回执，等待核验：${detail}`,
-          'erp_submit_receipt',
-        );
       }
     }
 
-    items = store.listBatchPublishItemResults(batch.batch_id);
+    processedAnyBatch = true;
+    items = store.listBatchPublishItemResults(batch.batch_id).filter(item => approvedSet.has(item.draft_id));
     const published = items.filter(item => item.status === 'published');
     const terminalFailed = items.filter(item => item.status === 'failed' && !item.retryable);
     const retryableFailed = items.filter(item => item.status === 'failed' && item.retryable);
     const unverified = items.filter(item => item.status === 'unverified' || item.status === 'submitted');
     const pending = items.filter(item => item.status === 'pending');
 
-    if (unverified.length > 0 || pending.length > 0 || retryableFailed.length > 0) {
+    if (unverified.length > 0 || pending.length > 0 || retryableFailed.length > 0 || skippedBeforeSubmit) {
       store.refreshPublishReport(job.job_id);
       const missingIds = [...unverified, ...pending, ...retryableFailed].map(item => item.draft_id);
-      return {
-        job_id: req.job_id,
-        module: req.module,
-        step_index: req.step_index,
-        status: 'awaiting_reconciliation',
-        summary: {
-          batch_id: batch.batch_id,
-          published_count: published.length,
-          failed_count: terminalFailed.length + retryableFailed.length,
-          unverified_count: unverified.length,
-          missing_ids: missingIds,
-        },
-        error_msg: `批次 ${batch.batch_id} 已核验 ${published.length}/${approvedDraftIds.length} 款（明确失败 ${terminalFailed.length + retryableFailed.length} 款，待核实 ${unverified.length + pending.length} 款）。待核对：${missingIds.join('、')}。${detail}`,
-      };
+      unresolvedBatches.push({
+        batch_id: batch.batch_id,
+        target_shop_id: batch.target_shop_id ?? null,
+        published_count: published.length,
+        failed_count: terminalFailed.length + retryableFailed.length,
+        unverified_count: unverified.length + pending.length,
+        missing_ids: missingIds,
+        ...(detail && { detail }),
+      });
+      if (deviceBlockedReason) break;
+      continue;
     }
 
     store.updatePublishBatchStatus(
@@ -361,10 +427,45 @@ export async function runM5bPublish(
       published.length > 0 ? 'published' : 'failed',
       published.length === 0 ? { error_msg: '批次商品全部明确失败' } : undefined,
     );
+    store.refreshPublishReport(job.job_id);
     publishedProducts += published.length;
+    if (published.length > 0) publishedBatches += 1;
+    completedBatches.push(batch.batch_id);
+    if (deviceBlockedReason) break;
   }
 
   const report = store.refreshPublishReport(job.job_id);
+  if (unresolvedBatches.length > 0 || deviceBlockedReason) {
+    const allMissingIds = unresolvedBatches.flatMap(entry => entry.missing_ids);
+    const batchMessages = unresolvedBatches.map(entry => {
+      const total = entry.published_count + entry.failed_count + entry.unverified_count;
+      return `批次 ${entry.batch_id} 已核验 ${entry.published_count}/${total} 款（明确失败 ${entry.failed_count} 款，待核实 ${entry.unverified_count} 款）${entry.missing_ids.length ? `。待核对：${entry.missing_ids.join('、')}` : ''}${entry.detail ? `。${entry.detail}` : ''}`;
+    });
+    const errorMsg = [
+      ...batchMessages,
+      ...(deviceBlockedReason ? [`设备和目标店铺异常停止后续批次：${deviceBlockedReason}`] : []),
+    ].join('；');
+    return {
+      job_id: req.job_id,
+      module: req.module,
+      step_index: req.step_index,
+      status: 'awaiting_reconciliation',
+      summary: {
+        ...(unresolvedBatches[0] && { batch_id: unresolvedBatches[0].batch_id }),
+        unresolved_batches: unresolvedBatches,
+        completed_batches: completedBatches,
+        published_batches: publishedBatches,
+        published_count: report?.counts.published ?? publishedProducts,
+        failed_count: report?.counts.failed ?? 0,
+        unverified_count: (report?.counts.unverified ?? 0) + (report?.counts.pending ?? 0),
+        missing_ids: allMissingIds,
+        publish_report_status: report?.status ?? 'in_progress',
+        ...(deviceBlockedReason && { device_blocked_reason: deviceBlockedReason }),
+      },
+      error_msg: errorMsg,
+    };
+  }
+
   return {
     job_id: req.job_id,
     step_index: req.step_index,

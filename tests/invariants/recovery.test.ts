@@ -35,7 +35,7 @@ function createBatch(id: string) {
     draft_failed_count: 0, report_json: { erp: 'doudian', draft_ids: [id + '1', id + '2'] } });
 }
 
-it('recovers a submitted batch by ID after restart and resumes other approved batches only after verification', async () => {
+it('continues other approved batches when one submitted batch needs verification, without resubmitting unverified items', async () => {
   store.createJob({ ...input, pipeline: [{ module: 'M5a_Draft', params: {} }] });
   createBatch('a');
   createBatch('b');
@@ -52,14 +52,24 @@ it('recovers a submitted batch by ID after restart and resumes other approved ba
     input.beforeSubmit();
     return { published_ids: input.draftIds };
   });
-  expect((await runner.submitStage(store.currentStage(store.getJob('job')!)!)).status).toBe('awaiting_reconciliation');
-  expect(store.getPublishBatch('b')?.status).toBe('confirmed');
-  expect(web.publishDraftBatch).not.toHaveBeenCalled();
+  const firstRun = await runner.submitStage(store.currentStage(store.getJob('job')!)!);
+  expect(firstRun.status).toBe('awaiting_reconciliation');
+  expect(store.getPublishBatch('a')?.status).toBe('publishing');
+  expect(store.getPublishBatch('b')?.status).toBe('published');
+  expect(web.publishDraftBatch.mock.calls.map(([batch]) => batch.batchId)).toEqual(['b']);
+  expect(store.getPublishReport('job')).toMatchObject({
+    status: 'in_progress',
+    counts: { total: 4, published: 3, failed: 0, unverified: 1, pending: 0 },
+  });
   expect(store.applyJobAction(store.getJob('job')!, 'reconcile_publish', { review_id: store.latestLogId('job') }, false)).toBe(true);
   web.verifyPublished.mockResolvedValue(['a2']);
   expect((await runner.submitStage(store.currentStage(store.getJob('job')!)!)).status).toBe('done');
   expect(web.publishDraftBatch.mock.calls.map(([batch]) => batch.batchId)).toEqual(['b']);
   expect(store.listJobPublishBatches('job').map(b => b.status)).toEqual(['published', 'published']);
+  expect(store.getPublishReport('job')).toMatchObject({
+    status: 'finalized',
+    counts: { total: 4, published: 4, failed: 0, unverified: 0, pending: 0 },
+  });
 });
 
 it('requires a matching manual receipt after interrupted draft import, then reuses it before approval', async () => {

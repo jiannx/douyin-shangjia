@@ -1226,4 +1226,210 @@ describe('Dashboard and optional-Feishu worker control', () => {
     expect(finalHtml).toContain('违禁词拦截未上架');
     expect(finalHtml).toContain('人工查得商品 dy-live-18');
   });
+
+  it('continues ready batches across target shops and keeps unified dashboard report in progress until all batches reconcile', async () => {
+    const jobId = 'job_08333333-3333-4333-8333-000000000003';
+    const batch1 = `${jobId}_shop_sup_1`;
+    const batch2 = `${jobId}_shop_sup_2`;
+    const submitOrder: string[] = [];
+
+    const executor = createPipelineStageExecutor({
+      store,
+      mobile: { discoverDouyinItems: async () => [], searchPddByImage: async () => [] },
+      web: {
+        search1688ByImage: async () => [],
+        draftTopProducts: async () => ({ draft_success_count: 0, draft_failed_count: 0, warnings: [], draft_ids: [] }),
+        verifyPublished: async () => [],
+        publishDraftBatch: async input => {
+          submitOrder.push(input.batchId);
+          input.beforeSubmit();
+          if (input.batchId === batch1) {
+            return {
+              published_ids: ['a1'],
+              items: [
+                { draft_id: 'a1', status: 'published', douyin_product_id: 'dy-a1', evidence: '店铺A已核实 a1' },
+                { draft_id: 'a2', status: 'unverified', evidence: '店铺A回执丢失 a2' },
+              ],
+            };
+          }
+          return {
+            published_ids: ['b1', 'b2'],
+            items: [
+              { draft_id: 'b1', status: 'published', douyin_product_id: 'dy-b1', evidence: '店铺B已上架 b1' },
+              { draft_id: 'b2', status: 'published', douyin_product_id: 'dy-b2', evidence: '店铺B已上架 b2' },
+            ],
+          };
+        },
+      },
+    });
+
+    await startServer({ executor, publishEnabled: true, mock: false });
+    store.createJob({
+      job_id: jobId,
+      source: 'dashboard',
+      owner_id: browserOwner,
+      raw_prompt: '多店协同上架',
+      pipeline: [{ module: 'M5a_Draft', params: { erp: 'doudian', copy_mode: 'matched_offers' } }],
+      publish_policy: 'manual_review',
+    });
+    store.upsertSupplierShop({ shop_id: 'sup_1', shop_name: '货源甲', shop_url: 'https://sup-1.1688.com' });
+    store.upsertSupplierShop({ shop_id: 'sup_2', shop_name: '货源乙', shop_url: 'https://sup-2.1688.com' });
+    const itemsA = [
+      { source_id: '101608330001', status: 'draft' as const, product_id: 'a1' },
+      { source_id: '101608330002', status: 'draft' as const, product_id: 'a2' },
+    ];
+    const itemsB = [
+      { source_id: '101608330003', status: 'draft' as const, product_id: 'b1' },
+      { source_id: '101608330004', status: 'draft' as const, product_id: 'b2' },
+    ];
+    store.beginMatchedDraft(jobId, 'sup_1', 'shop-A', ['101608330001', '101608330002']);
+    store.finishDraft(jobId, 'sup_1', {
+      erp: 'doudian', target_shop_id: 'shop-A', draft_ids: ['a1', 'a2'], draft_success_count: 2, draft_failed_count: 0, items: itemsA,
+    });
+    store.beginMatchedDraft(jobId, 'sup_2', 'shop-B', ['101608330003', '101608330004']);
+    store.finishDraft(jobId, 'sup_2', {
+      erp: 'doudian', target_shop_id: 'shop-B', draft_ids: ['b1', 'b2'], draft_success_count: 2, draft_failed_count: 0, items: itemsB,
+    });
+    store.createPublishBatch({
+      batch_id: batch1,
+      job_id: jobId,
+      supplier_shop_id: 'sup_1',
+      draft_success_count: 2,
+      draft_failed_count: 0,
+      report_json: { shop_name: '货源甲', erp: 'doudian', target_shop_id: 'shop-A', draft_ids: ['a1', 'a2'], items: itemsA },
+    });
+    store.createPublishBatch({
+      batch_id: batch2,
+      job_id: jobId,
+      supplier_shop_id: 'sup_2',
+      draft_success_count: 2,
+      draft_failed_count: 0,
+      report_json: { shop_name: '货源乙', erp: 'doudian', target_shop_id: 'shop-B', draft_ids: ['b1', 'b2'], items: itemsB },
+    });
+    store.updateJobStatus(jobId, 'awaiting_publish_confirm', { current_step: 1 });
+
+    const approveBody = new URLSearchParams({ action: 'confirm_publish', scope_selection: 'yes', ack: 'yes' });
+    for (const entry of [
+      { batch_id: batch1, target_shop_id: 'shop-A', draft_id: 'a1' },
+      { batch_id: batch1, target_shop_id: 'shop-A', draft_id: 'a2' },
+      { batch_id: batch2, target_shop_id: 'shop-B', draft_id: 'b1' },
+      { batch_id: batch2, target_shop_id: 'shop-B', draft_id: 'b2' },
+    ]) {
+      approveBody.append('approved_item', JSON.stringify(entry));
+    }
+    const approveRes = await dashboardFetch(`${baseUrl}/dashboard/jobs/${jobId}/action`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: approveBody.toString(),
+    });
+    expect(approveRes.status).toBe(303);
+    await expect.poll(() => store.getJob(jobId)?.status).toBe('awaiting_reconciliation');
+
+    expect(submitOrder).toEqual([batch1, batch2]);
+    expect(store.getPublishBatch(batch1)?.status).toBe('publishing');
+    expect(store.getPublishBatch(batch2)?.status).toBe('published');
+
+    const midHtml = await (await dashboardFetch(`${baseUrl}/dashboard/jobs/${jobId}`)).text();
+    expect(midHtml).toContain('过程结果');
+    expect(midHtml).toContain('按目标店铺汇总');
+    expect(midHtml).toContain('shop-A');
+    expect(midHtml).toContain('shop-B');
+    expect(midHtml).toContain(`批次 <span class="font-monospace">${batch1}</span>`);
+    expect(midHtml).not.toContain(`人工逐件对账：批次 <span class="font-monospace">${batch2}</span>`);
+
+    const recRes = await postForm(`/dashboard/jobs/${jobId}/reconcile-publish`, {
+      batch_id: batch1,
+      draft_id_0: 'a2',
+      decision_0: 'failed',
+      reason_0: '品牌授权缺失',
+      evidence_0: '抖店发布驳回截图',
+    });
+    expect(recRes.status).toBe(303);
+    expect(store.getJob(jobId)?.status).toBe('done');
+
+    const finalData = store.describeJob(jobId)!;
+    expect(finalData.publish_report).toMatchObject({
+      status: 'finalized',
+      counts: { total: 4, published: 3, failed: 1, unverified: 0, pending: 0 },
+    });
+    expect(finalData.publish_items.filter(item => item.batch_id === batch2)).toEqual([
+      expect.objectContaining({ draft_id: 'b1', status: 'published', douyin_product_id: 'dy-b1', evidence_detail: '店铺B已上架 b1' }),
+      expect.objectContaining({ draft_id: 'b2', status: 'published', douyin_product_id: 'dy-b2', evidence_detail: '店铺B已上架 b2' }),
+    ]);
+
+    const finalHtml = await (await dashboardFetch(`${baseUrl}/dashboard/jobs/${jobId}`)).text();
+    expect(finalHtml).toContain('已定稿');
+    expect(finalHtml).toContain('已核实上架（3 件）');
+    expect(finalHtml).toContain('明确失败（1 件）');
+    expect(finalHtml).toContain('品牌授权缺失');
+  });
+
+  it('keeps job awaiting_reconciliation and report in_progress until every unresolved batch is reconciled independently', async () => {
+    await startServer({ mock: false });
+    const jobId = 'job_08444444-4444-4444-8444-000000000004';
+    const b1 = `${jobId}_shop_s1`;
+    const b2 = `${jobId}_shop_s2`;
+    store.createJob({
+      job_id: jobId,
+      source: 'dashboard',
+      owner_id: browserOwner,
+      raw_prompt: '双批次依次对账',
+      pipeline: [{ module: 'M5a_Draft', params: { erp: 'doudian', copy_mode: 'matched_offers' } }],
+      publish_policy: 'manual_review',
+    });
+    store.upsertSupplierShop({ shop_id: 's1', shop_name: '货源1', shop_url: 'https://s1.1688.com' });
+    store.upsertSupplierShop({ shop_id: 's2', shop_name: '货源2', shop_url: 'https://s2.1688.com' });
+    const itemsX = [{ source_id: '101608440001', status: 'draft' as const, product_id: 'x1' }];
+    const itemsY = [{ source_id: '101608440002', status: 'draft' as const, product_id: 'y1' }];
+    store.beginMatchedDraft(jobId, 's1', 'shop-X', ['101608440001']);
+    store.finishDraft(jobId, 's1', {
+      erp: 'doudian', target_shop_id: 'shop-X', draft_ids: ['x1'], draft_success_count: 1, draft_failed_count: 0, items: itemsX,
+    });
+    store.beginMatchedDraft(jobId, 's2', 'shop-Y', ['101608440002']);
+    store.finishDraft(jobId, 's2', {
+      erp: 'doudian', target_shop_id: 'shop-Y', draft_ids: ['y1'], draft_success_count: 1, draft_failed_count: 0, items: itemsY,
+    });
+    store.createPublishBatch({
+      batch_id: b1, job_id: jobId, supplier_shop_id: 's1', draft_success_count: 1, draft_failed_count: 0,
+      report_json: { shop_name: '货源1', erp: 'doudian', target_shop_id: 'shop-X', draft_ids: ['x1'], items: itemsX },
+    });
+    store.createPublishBatch({
+      batch_id: b2, job_id: jobId, supplier_shop_id: 's2', draft_success_count: 1, draft_failed_count: 0,
+      report_json: { shop_name: '货源2', erp: 'doudian', target_shop_id: 'shop-Y', draft_ids: ['y1'], items: itemsY },
+    });
+    store.updateJobStatus(jobId, 'awaiting_publish_confirm', { current_step: 1 });
+    expect(store.resolveDraftApproval(jobId, [b1, b2], browserOwner, true, [
+      { batch_id: b1, target_shop_id: 'shop-X', draft_ids: ['x1'] },
+      { batch_id: b2, target_shop_id: 'shop-Y', draft_ids: ['y1'] },
+    ])).toBe(true);
+    store.recordPublishSubmitCheckpoint(jobId, b1, 'shop-X', ['x1']);
+    store.recordPublishSubmitCheckpoint(jobId, b2, 'shop-Y', ['y1']);
+    store.markSubmittedItemsUnverified(jobId, b1, ['x1'], '批次1待核实', 'erp_submit_receipt');
+    store.markSubmittedItemsUnverified(jobId, b2, ['y1'], '批次2待核实', 'erp_submit_receipt');
+    store.updateJobStatus(jobId, 'awaiting_reconciliation', { current_step: 1, error_msg: '双批次待核对' });
+    store.refreshPublishReport(jobId);
+
+    // Reconcile batch 1 only -> job remains awaiting_reconciliation, batch 2 untouched, report still in_progress.
+    expect((await postForm(`/dashboard/jobs/${jobId}/reconcile-publish`, {
+      batch_id: b1, draft_id_0: 'x1', decision_0: 'published', product_id_0: 'dy-x1', evidence_0: '人工查得 dy-x1',
+    })).status).toBe(303);
+    expect(store.getJob(jobId)?.status).toBe('awaiting_reconciliation');
+    expect(store.getPublishBatch(b1)?.status).toBe('published');
+    expect(store.getPublishBatch(b2)?.status).toBe('publishing');
+    expect(store.getPublishReport(jobId)).toMatchObject({
+      status: 'in_progress',
+      counts: { total: 2, published: 1, failed: 0, unverified: 1, pending: 0 },
+    });
+
+    // Reconcile batch 2 -> job finishes and unified report finalizes.
+    expect((await postForm(`/dashboard/jobs/${jobId}/reconcile-publish`, {
+      batch_id: b2, draft_id_0: 'y1', decision_0: 'published', product_id_0: 'dy-y1', evidence_0: '人工查得 dy-y1',
+    })).status).toBe(303);
+    expect(store.getJob(jobId)?.status).toBe('done');
+    expect(store.getPublishReport(jobId)).toMatchObject({
+      status: 'finalized',
+      counts: { total: 2, published: 2, failed: 0, unverified: 0, pending: 0 },
+    });
+  });
 });
