@@ -146,7 +146,52 @@ describe('L1 & L2: Worker atomic API, callback retry, and Dashboard n8n triggers
     });
   });
 
-  it('sanitizes paused_captcha callback and serves pause image safely', async () => {
+  it('keeps a finished stage current until n8n submits the next task transition', async () => {
+    const ctx = await startServer();
+    cleanups.push(ctx.close);
+    const post = (url: string, payload: unknown) => fetch(`${ctx.baseUrl}/api${url}`, {
+      method: 'POST', headers: jsonHeaders(), body: JSON.stringify(payload),
+    });
+    const { job_id } = await (await post('/jobs', {
+      keyword: '卫衣',
+      pipeline: [{ module: 'M1_Discover', params: {} }, { module: 'M3_Sourcing', params: {} }],
+    })).json();
+    const jobsUrl = `/jobs/${job_id}`;
+    const read = async () => (await fetch(`${ctx.baseUrl}/api${jobsUrl}`, { headers: jsonHeaders() })).json();
+
+    const skipped = await post('/stages/M3_Sourcing', { job_id, orchestrated: true, sync: true });
+    expect(skipped.status).toBe(409);
+
+    const stage = await post('/stages/M1_Discover', { job_id, step_index: 0, orchestrated: true, sync: true });
+    expect(stage.status).toBe(200);
+    const { execution_id } = await stage.json();
+    expect(await read()).toMatchObject({
+      job: { status: 'running', current_step: 0 },
+      steps: expect.arrayContaining([expect.objectContaining({ module_name: 'M1_Discover', status: 'done' })]),
+    });
+    expect(execution_id).toEqual(expect.any(Number));
+    const decision = { step_index: 0, module: 'M1_Discover', execution_id, action: 'continue' };
+    const commit = (body: typeof decision) => post(`${jobsUrl}/transition`, body);
+    expect((await commit({ ...decision, execution_id: execution_id + 1 })).status).toBe(409);
+    expect((await commit({ ...decision, module: 'M3_Sourcing' })).status).toBe(409);
+    expect((await commit({ ...decision, step_index: 1 })).status).toBe(409);
+    expect((await commit({ ...decision, action: 'paused_captcha' })).status).toBe(409);
+    expect((await read()).job.current_step).toBe(0);
+    expect((await commit(decision)).status).toBe(200);
+
+    const nextStage = await post('/stages/M3_Sourcing', { job_id, step_index: 1, orchestrated: true, sync: true });
+    expect(nextStage.status).toBe(200);
+    expect((await commit(decision)).status).toBe(409);
+    expect((await commit({ ...decision, step_index: 1, module: 'M3_Sourcing', action: 'done' })).status).toBe(409);
+    expect(await read()).toMatchObject({ job: { status: 'running', current_step: 1 } });
+    const nextExecution = await nextStage.json();
+    expect((await commit({
+      step_index: 1, module: 'M3_Sourcing', execution_id: nextExecution.execution_id, action: 'done',
+    })).status).toBe(200);
+    expect(await read()).toMatchObject({ job: { status: 'done' } });
+  });
+
+  it('serves the pause evidence after n8n commits the stage pause', async () => {
     const captureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'n8n-pause-'));
     cleanups.push(async () => fs.rmSync(captureDir, { recursive: true, force: true }));
 
@@ -162,6 +207,7 @@ describe('L1 & L2: Worker atomic API, callback retry, and Dashboard n8n triggers
         module: req.module,
         status: 'paused_captcha',
         summary: { reason: 'security_verification' },
+        error_msg: '需要完成安全验证',
         screenshot_path: shot,
       };
     };
@@ -185,15 +231,116 @@ describe('L1 & L2: Worker atomic API, callback retry, and Dashboard n8n triggers
     await fetch(`${ctx.baseUrl}/api/stages/M1_Discover`, {
       method: 'POST',
       headers: jsonHeaders(),
-      body: JSON.stringify({ job_id, resume_url: `${mockN8nBase}-waiting/2` }),
+      body: JSON.stringify({ job_id, orchestrated: true, resume_url: `${mockN8nBase}-waiting/2` }),
     });
     await expect.poll(() => delivered.length, { timeout: 2000 }).toBe(1);
-    expect(delivered[0].screenshot_path).toBeUndefined();
+    const callback = delivered[0];
+    expect(callback.screenshot_path).toBeUndefined();
+    const jobUrl = `${ctx.baseUrl}/api/jobs/${job_id}`;
+    const before = await (await fetch(jobUrl, { headers: jsonHeaders() })).json();
+    expect(before.job).toMatchObject({ status: 'running', current_step: 0 });
+    expect(before.pause_id).toBeUndefined();
+    expect((await fetch(`${ctx.baseUrl}${String(callback.pause_image_path)}`, { headers: jsonHeaders() })).status).toBe(404);
+    const commit = await fetch(`${jobUrl}/transition`, {
+      method: 'POST',
+      headers: jsonHeaders(),
+      body: JSON.stringify({
+        module: callback.module, step_index: callback.step_index, execution_id: callback.execution_id, action: 'paused_captcha',
+      }),
+    });
+    expect(commit.status).toBe(200);
+    expect(await (await fetch(jobUrl, { headers: jsonHeaders() })).json()).toMatchObject({
+      job: { status: 'paused_captcha', current_step: 0, error_msg: '需要完成安全验证' },
+      pause_id: callback.pause_id,
+    });
     const imgRes = await fetch(`${ctx.baseUrl}${String(delivered[0].pause_image_path)}`, {
       headers: { 'X-Worker-Token': testAuth },
     });
     expect(imgRes.status).toBe(200);
     expect(Buffer.from(await imgRes.arrayBuffer()).toString()).toBe('png-bytes');
+  });
+
+  it('delivers the discovery timeout to n8n while the device operation settles', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const executing = new Promise<void>(resolve => { entered = resolve; });
+    const delivered: unknown[] = [];
+    const ctx = await startServer(async req => {
+      entered();
+      await gate;
+      return { ...req, status: 'done', summary: {} };
+    }, {
+      callbackSend: async (_url, body) => { delivered.push(JSON.parse(body)); },
+    });
+    cleanups.push(ctx.close);
+
+    try {
+      const created = await fetch(`${ctx.baseUrl}/api/jobs`, {
+        method: 'POST',
+        headers: jsonHeaders(),
+        body: JSON.stringify({
+          keyword: '卫衣', pipeline: [{ module: 'M1_Discover', params: { time_limit_minutes: 1 } }],
+        }),
+      });
+      const { job_id } = await created.json();
+      const stage = await fetch(`${ctx.baseUrl}/api/stages/M1_Discover`, {
+        method: 'POST',
+        headers: jsonHeaders(),
+        body: JSON.stringify({ job_id, orchestrated: true, resume_url: `${mockN8nBase}-waiting/timeout` }),
+      });
+      expect(stage.status).toBe(202);
+      const { execution_id } = await stage.json();
+      await executing;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(delivered).toEqual([expect.objectContaining({
+        job_id, execution_id, status: 'failed', error_msg: '抖音选品超时',
+      })]);
+    } finally {
+      release();
+      vi.useRealTimers();
+    }
+  });
+
+  it('publishes the approved batch and waits for the n8n completion transition', async () => {
+    const batchId = 'batch_mock_approved';
+    const publishedBatches: string[] = [];
+    const ctx = await startServer(async req => {
+      for (const batch of ctx.store.listJobPublishBatches(req.job_id)) {
+        if (batch.status !== 'confirmed') continue;
+        publishedBatches.push(batch.batch_id);
+        ctx.store.updatePublishBatchStatus(batch.batch_id, 'published');
+      }
+      return { ...req, status: 'done', summary: {} };
+    });
+    cleanups.push(ctx.close);
+    const post = (url: string, payload: unknown) => fetch(`${ctx.baseUrl}/api${url}`, {
+      method: 'POST', headers: jsonHeaders(), body: JSON.stringify(payload),
+    });
+    const { job_id, pipeline } = await (await post('/jobs', { keyword: '卫衣' })).json();
+    ctx.store.upsertSupplierShop({ shop_id: 'mock-shop', shop_url: 'https://shop.example.test' });
+    ctx.store.createPublishBatch({
+      batch_id: batchId, job_id, supplier_shop_id: 'mock-shop', draft_success_count: 1, draft_failed_count: 0,
+      report_json: { erp: 'miaoshou', draft_ids: ['mock-draft'] },
+    });
+    ctx.store.updateJobStatus(job_id, 'awaiting_publish_confirm', { current_step: pipeline.length });
+
+    const jobUrl = `/jobs/${job_id}`;
+    const read = async () => (await fetch(`${ctx.baseUrl}/api${jobUrl}`, { headers: jsonHeaders() })).json();
+    const dispatch = () => post('/stages/M5b_Publish', { job_id, orchestrated: true, sync: true });
+    expect((await dispatch()).status).toBe(409);
+    expect((await post(`${jobUrl}/approve-publish`, { batch_ids: [batchId], publish: true })).status).toBe(200);
+    const stage = await dispatch();
+    expect(stage.status).toBe(200);
+    const { execution_id, module, step_index, status } = await stage.json();
+    expect(publishedBatches).toEqual([batchId]);
+    expect((await read()).job.status).toBe('running');
+    expect((await post(`${jobUrl}/transition`, { execution_id, module, step_index, action: status })).status).toBe(200);
+    expect(await read()).toMatchObject({
+      job: { status: 'done' },
+      batches: [expect.objectContaining({ batch_id: batchId, status: 'published' })],
+    });
   });
 
   it('retries failed callbacks with exponential backoff via callback_outbox', async () => {
@@ -220,7 +367,7 @@ describe('L1 & L2: Worker atomic API, callback retry, and Dashboard n8n triggers
       .mockResolvedValueOnce(undefined);
 
     const dispatcher = createCallbackDispatcher(store, { send, baseDelaySec: 5, maxAttempts: 3 });
-    const now = 1_700_000_000;
+    const now = Math.floor(Date.now() / 1000);
     expect(await dispatcher.flush(now)).toBe(0);
     expect(await dispatcher.flush(now + 3)).toBe(0);
     expect(await dispatcher.flush(now + 5)).toBe(1);

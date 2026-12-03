@@ -88,7 +88,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ job_id: $('Webhook stage-m1-discover').first().json.body.job_id, params: $('Webhook stage-m1-discover').first().json.body.params, resume_url: $execution.resumeUrl }) }}",
+        "jsonBody": "={{ JSON.stringify({ job_id: $('Webhook stage-m1-discover').first().json.body.job_id, orchestrated: true, step_index: $('Webhook stage-m1-discover').first().json.body.step_index, params: $('Webhook stage-m1-discover').first().json.body.params, resume_url: $execution.resumeUrl }) }}",
         "options": {
           "timeout": 10000
         }
@@ -102,9 +102,7 @@
     {
       "parameters": {
         "resume": "webhook",
-        "options": {
-          "httpMethod": "POST"
-        }
+        "httpMethod": "POST"
       },
       "id": "m1-wait",
       "name": "Wait: 等待 Worker 回调",
@@ -115,7 +113,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const res = $input.first().json.body || $input.first().json;\nconst parent = $('Webhook stage-m1-discover').first().json.body?.parent_resume_url || null;\nconst discovered = Number(res.summary?.discovered_count ?? 1);\nreturn [{ json: { ...res, continue: res.status === 'done' && discovered > 0, parent_resume_url: parent } }];"
+        "jsCode": "const res = $input.first().json.body || $input.first().json;\nconst parent = $('Webhook stage-m1-discover').first().json.body?.parent_resume_url || null;\nif (res.execution_id !== $('HTTP: 派发 Worker M1_Discover').first().json.execution_id) {\n  throw new Error('阶段回调与本次执行不一致');\n}\nlet action = res.status === 'done' && res.has_next_stage ? 'continue' : res.status;\nlet reason;\nif (res.status === 'done' && res.summary?.discovered_count === 0) {\n  action = 'done';\n  reason = '抖音选品未发现符合条件的商品。';\n}\nconst { step_index, module, execution_id } = res;\nconst transition = { step_index, module, execution_id, action, reason };\nreturn [{ json: { ...res, transition, parent_resume_url: parent } }];"
       },
       "id": "m1-format",
       "name": "Code: 整理 M1 结果",
@@ -168,7 +166,36 @@
       "name": "HTTP: 回调主调度流",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [1680, 240]
+      "position": [1680, 240],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.WORKER_BASE_URL || 'http://host.docker.internal:3100') + '/api/jobs/' + encodeURIComponent($json.job_id) + '/transition' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Worker-Token",
+              "value": "={{ $env.INTERNAL_API_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.transition) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "m1-commit-transition",
+      "name": "HTTP: 提交独立阶段流转",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1680, 400]
     }
   ],
   "connections": {
@@ -196,7 +223,7 @@
     "存在主调度回调地址": {
       "main": [
         [{ "node": "HTTP: 回调主调度流", "type": "main", "index": 0 }],
-        []
+        [{ "node": "HTTP: 提交独立阶段流转", "type": "main", "index": 0 }]
       ]
     }
   },

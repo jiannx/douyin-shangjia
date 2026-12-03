@@ -150,6 +150,7 @@ export interface StageRunRequest {
   step_index: number;
   module: StageName;
   params: Record<string, unknown>;
+  execution_id?: number;
 }
 
 export interface StageRunResult {
@@ -162,6 +163,14 @@ export interface StageRunResult {
   pause_id?: number;
   draft_report?: DraftReport;
   error_msg?: string;
+}
+
+export interface JobTransition {
+  step_index: number;
+  module: StageName;
+  execution_id: number;
+  action: StageRunResult['status'] | 'continue';
+  reason?: string;
 }
 
 export interface ActionNotice {

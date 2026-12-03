@@ -158,7 +158,8 @@ export function lintN8nWorkflows(dir = path.resolve('n8n')): { files: number; we
           }
           if (hasResumeUrl) {
             const directTargets = getDirectTargets(workflow, node.name);
-            const connectsToWait = directTargets.some(t => nodeByName.get(t)?.type === 'n8n-nodes-base.wait');
+            const connectsToWait = workflow.nodes.some(target =>
+              directTargets.includes(target.name) && target.type === 'n8n-nodes-base.wait');
             if (!connectsToWait) {
               errors.push(`${file}: 节点 "${node.name}" 传入了 resume_url 但下游未直接连接 Wait 节点（修复：在下游紧接 n8n-nodes-base.wait 接收回调）`);
             }

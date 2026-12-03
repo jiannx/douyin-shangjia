@@ -14,6 +14,7 @@ import type {
   JobActionArgs,
   JobRecord,
   JobStatus,
+  JobTransition,
   PipelineStep,
   PublishBatchRecord,
   PublishBatchStatus,
@@ -830,6 +831,13 @@ export class TaskStore {
   startStage(req: StageRunRequest): { stage: StageRunRequest; attempt: number } {
     return this.withTransaction(() => {
       const stage = this.requireStage(req);
+      if (req.execution_id !== undefined) {
+        const execution = this.pendingExecution(req.job_id);
+        if (execution?.execution_id !== req.execution_id || execution.result_json !== null) {
+          throw new Error('阶段执行记录已失效');
+        }
+        return { stage, attempt: req.execution_id };
+      }
       const attempt = this.appendStepLog({ job_id: req.job_id, step_index: req.step_index, module_name: req.module, status: 'started' });
       return { stage, attempt };
     });
@@ -841,8 +849,9 @@ export class TaskStore {
       if (!job) throw new Error(`Job not found: ${result.job_id}`);
       const stage = this.requireStage(result);
       if (this.latestLogId(job.job_id) !== attempt) throw new Error('阶段执行记录已失效');
+      const managed = this.pendingExecution(job.job_id)?.execution_id === attempt;
       if (result.module === 'M1_Discover' && result.status !== 'paused_captcha') this.finishDiscoveryProgress(result.job_id);
-      if (result.module === 'M5a_Draft' && result.status === 'awaiting_publish_confirm' && stage.params.publish_after_review === false) {
+      if (!managed && result.module === 'M5a_Draft' && result.status === 'awaiting_publish_confirm' && stage.params.publish_after_review === false) {
         result.status = 'done';
         result.summary = { ...result.summary, message: result.summary.mock ? '模拟草稿阶段已完成。' : '草稿已保存，任务已完成。' };
       }
@@ -856,9 +865,16 @@ export class TaskStore {
         summary: result.status === 'failed' && result.error_msg ? { ...result.summary, message: result.error_msg } : result.summary,
         screenshot_path: result.screenshot_path,
       });
-      const nextStep = result.step_index + 1;
       if (result.status === 'paused_captcha') {
         result.pause_id = logId;
+      }
+      if (managed) {
+        this.db.prepare('UPDATE stage_executions SET result_json = ? WHERE execution_id = ?')
+          .run(JSON.stringify(result), attempt);
+        return;
+      }
+      const nextStep = result.step_index + 1;
+      if (result.status === 'paused_captcha') {
         this.updateJobStatus(result.job_id, 'paused_captcha');
       } else if (result.status === 'awaiting_publish_confirm') {
         this.updateJobStatus(result.job_id, 'awaiting_publish_confirm', { current_step: job.pipeline.length });
@@ -876,6 +892,58 @@ export class TaskStore {
       if (notify && job.source === 'integration') {
         this.notify(result);
       }
+    });
+  }
+
+  private pendingExecution(jobId: string) {
+    return this.db.prepare(`
+      SELECT e.execution_id, e.result_json FROM stage_executions e
+      JOIN job_step_logs l ON l.id = e.execution_id
+      WHERE l.job_id = ? AND e.transitioned_at IS NULL
+      ORDER BY l.id DESC LIMIT 1
+    `).get(jobId);
+  }
+
+  commitJobTransition(jobId: string, transition: JobTransition): JobRecord | null {
+    return this.withTransaction(() => {
+      const job = this.getJob(jobId);
+      const stage = job && this.currentStage(job);
+      const execution = this.pendingExecution(jobId);
+      if (!job || !stage || stage.step_index !== transition.step_index || stage.module !== transition.module ||
+          execution?.execution_id !== transition.execution_id || typeof execution.result_json !== 'string') return null;
+      const result: StageRunResult = JSON.parse(execution.result_json);
+      if (result.step_index !== stage.step_index || result.module !== stage.module) return null;
+
+      const { action, reason } = transition;
+      const nextStep = stage.step_index + 1;
+      const hasNext = nextStep < job.pipeline.length;
+      const draftOnly = stage.module === 'M5a_Draft' && stage.params.publish_after_review === false;
+      let currentStep = stage.step_index;
+      let status: JobStatus;
+      let errorMsg: string | null = null;
+      if (action === 'continue') {
+        if (result.status !== 'done' || !hasNext) return null;
+        status = 'running';
+        currentStep = nextStep;
+      } else if (action === 'done') {
+        if (result.status !== 'done' && !(draftOnly && result.status === 'awaiting_publish_confirm')) return null;
+        if (hasNext && !reason) return null;
+        status = 'done';
+        if (stage.module !== 'M5b_Publish') currentStep = nextStep;
+        errorMsg = reason ?? null;
+      } else {
+        if (result.status !== action || (action === 'awaiting_publish_confirm' && (stage.module !== 'M5a_Draft' || draftOnly))) {
+          return null;
+        }
+        status = action;
+        if (action === 'awaiting_publish_confirm') currentStep = job.pipeline.length;
+        errorMsg = result.error_msg ?? (action === 'failed' ? 'Unknown stage error' : null);
+      }
+
+      this.updateJobStatus(jobId, status, { current_step: currentStep, error_msg: errorMsg });
+      this.db.prepare("UPDATE stage_executions SET transitioned_at = datetime('now') WHERE execution_id = ?")
+        .run(transition.execution_id);
+      return this.getJob(jobId);
     });
   }
 
@@ -897,11 +965,20 @@ export class TaskStore {
     jobId: string,
     moduleName: StageRunRequest['module'],
     overrideParams?: Record<string, unknown>,
+    orchestration?: { stepIndex?: number },
   ): StageRunRequest {
     return this.withTransaction(() => {
       const job = this.getJob(jobId);
       if (!job) throw new Error(`Job not found: ${jobId}`);
       if (job.status === 'cancelled') throw new Error('任务已取消，无法执行阶段');
+      if (this.pendingExecution(jobId)) throw new Error('任务已有阶段等待执行或流转');
+      if (orchestration) {
+        const expectedStep = orchestration.stepIndex ?? job.current_step;
+        const resuming = orchestration.stepIndex === undefined && ['paused_captcha', 'failed'].includes(job.status);
+        if (expectedStep !== job.current_step || (!resuming && !['pending_confirm', 'queued', 'running'].includes(job.status))) {
+          throw new Error('任务阶段已失效');
+        }
+      }
 
       if (moduleName === 'M5b_Publish') {
         const batches = this.listJobPublishBatches(jobId);
@@ -909,14 +986,18 @@ export class TaskStore {
           throw new Error('缺少已审批的草稿批次，无法执行正式上架');
         }
         const stepIndex = job.pipeline.length;
+        if (orchestration && (stepIndex !== job.current_step || !['queued', 'running'].includes(job.status))) {
+          throw new Error('任务阶段已失效');
+        }
         this.updateJobStatus(jobId, 'running', { current_step: stepIndex, error_msg: null });
-        return { job_id: jobId, step_index: stepIndex, module: 'M5b_Publish', params: {} };
+        return this.reserveStage({ job_id: jobId, step_index: stepIndex, module: 'M5b_Publish', params: {} }, orchestration !== undefined);
       }
 
       const stepIndex = job.pipeline.findIndex(step => step.module === moduleName);
       if (stepIndex < 0) {
         throw new Error(`任务计划中未包含阶段 ${moduleName}`);
       }
+      if (orchestration && stepIndex !== job.current_step) throw new Error('任务阶段已失效');
 
       const nextPipeline = job.pipeline.map((step, idx) =>
         idx === stepIndex && overrideParams
@@ -939,13 +1020,22 @@ export class TaskStore {
       }
 
       this.updateJobStatus(jobId, 'running', { current_step: stepIndex, error_msg: null });
-      return {
+      return this.reserveStage({
         job_id: jobId,
         step_index: stepIndex,
         module: moduleName,
         params: nextPipeline[stepIndex].params,
-      };
+      }, orchestration !== undefined);
     });
+  }
+
+  private reserveStage(stage: StageRunRequest, orchestrated: boolean): StageRunRequest {
+    if (!orchestrated) return stage;
+    const executionId = this.appendStepLog({
+      job_id: stage.job_id, step_index: stage.step_index, module_name: stage.module, status: 'started',
+    });
+    this.db.prepare('INSERT INTO stage_executions (execution_id) VALUES (?)').run(executionId);
+    return { ...stage, execution_id: executionId };
   }
 
   enqueueCallback(jobId: string, moduleName: string, callbackUrl: string, payload: unknown): number {

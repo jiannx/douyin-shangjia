@@ -33,7 +33,13 @@ export const mockStageExecutor: StageExecutor = async (req) => {
     step_index: req.step_index,
     module: req.module,
     status: 'done',
-    summary: { mock: true, module: req.module },
+    summary: {
+      mock: true,
+      module: req.module,
+      ...(req.module === 'M4_Enrich' && {
+        qualified_shop_ids: Number(req.params.min_margin) <= 0.42 ? ['mock-qualified-shop'] : [],
+      }),
+    },
   };
 };
 
@@ -45,7 +51,7 @@ export class DeviceRunner {
     private readonly executor: StageExecutor = mockStageExecutor,
   ) {}
 
-  submitStage(req: StageRunRequest, notify = false): Promise<StageRunResult> {
+  submitStage(req: StageRunRequest, notify = false, onResult?: (result: StageRunResult) => void): Promise<StageRunResult> {
     const submittedAt = performance.now();
     const run = async (): Promise<StageRunResult> => {
       const startedAt = performance.now();
@@ -54,6 +60,7 @@ export class DeviceRunner {
         result.summary = { ...result.summary, device_queue_ms: Math.round(startedAt - submittedAt),
           stage_ms: Math.round(performance.now() - startedAt) };
         this.store.completeStage(result, notify, attempt);
+        onResult?.(result);
         return result;
       };
       let deadline: number | undefined;

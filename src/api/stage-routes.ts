@@ -5,7 +5,7 @@ import { normalizePipeline } from '../domain/pipeline.js';
 import type { DeviceRunner } from '../runner/device-runner.js';
 import { resolveCaptureImage } from '../store/capture-image.js';
 import type { TaskStore } from '../store/task-store.js';
-import type { PipelineStep, StageName, StageRunResult } from '../types.js';
+import type { JobTransition, PipelineStep, StageName, StageRunResult } from '../types.js';
 
 const VALID_STAGES = new Set<StageName>([
   'M1_Discover',
@@ -14,6 +14,9 @@ const VALID_STAGES = new Set<StageName>([
   'M4_Enrich',
   'M5a_Draft',
   'M5b_Publish',
+]);
+const TRANSITION_ACTIONS = new Set<JobTransition['action']>([
+  'continue', 'done', 'paused_captcha', 'awaiting_reconciliation', 'awaiting_publish_confirm', 'failed',
 ]);
 
 export interface StageApiRouterOptions {
@@ -136,8 +139,21 @@ export function createStageApiRouter(
     return res.json({
       ...details,
       publish_enabled: options.publishEnabled,
-      pause_id: store.currentPauseId(details.job.job_id, details.job.current_step),
+      pause_id: details.job.status === 'paused_captcha' ? store.currentPauseId(details.job.job_id, details.job.current_step) : undefined,
     });
+  });
+
+  router.post('/jobs/:jobId/transition', (req, res) => {
+    const { step_index, module, execution_id, action, reason } = req.body ?? {};
+    if (!Number.isSafeInteger(step_index) || step_index < 0 || !VALID_STAGES.has(module) ||
+        !Number.isSafeInteger(execution_id) || execution_id < 1 || !TRANSITION_ACTIONS.has(action) ||
+        (reason !== undefined && (typeof reason !== 'string' || !reason.trim()))) {
+      return res.status(400).json({ error: '任务流转请求无效' });
+    }
+    if (!store.getJob(req.params.jobId)) return res.status(404).json({ error: 'Job not found' });
+    const job = store.commitJobTransition(req.params.jobId, { step_index, module, execution_id, action, reason });
+    if (!job) return res.status(409).json({ error: '流转与当前任务阶段、执行记录或结果不符' });
+    return res.json({ job, action });
   });
 
   /**
@@ -178,7 +194,7 @@ export function createStageApiRouter(
     if (!VALID_STAGES.has(moduleName)) {
       return res.status(400).json({ error: `不支持的阶段模块: ${req.params.module}` });
     }
-    const { job_id, params, resume_url, sync = false } = req.body ?? {};
+    const { job_id, params, resume_url, sync = false, orchestrated = false, step_index } = req.body ?? {};
     if (typeof job_id !== 'string' || !job_id.trim()) {
       return res.status(400).json({ error: '缺少 job_id' });
     }
@@ -187,6 +203,10 @@ export function createStageApiRouter(
     }
     if (params !== undefined && (typeof params !== 'object' || params === null || Array.isArray(params))) {
       return res.status(400).json({ error: 'params 必须是对象' });
+    }
+    if (typeof orchestrated !== 'boolean' ||
+        (step_index !== undefined && (!orchestrated || !Number.isSafeInteger(step_index) || step_index < 0))) {
+      return res.status(400).json({ error: '阶段调度参数无效' });
     }
     if (moduleName === 'M5b_Publish' && !options.publishEnabled) {
       return res.status(409).json({ error: '当前环境未开启正式上架' });
@@ -201,33 +221,39 @@ export function createStageApiRouter(
         job_id,
         moduleName,
         params as Record<string, unknown> | undefined,
+        orchestrated ? { stepIndex: step_index } : undefined,
       );
     } catch (error) {
       return res.status(409).json({ error: (error as Error).message });
     }
 
+    const resultPayload = (result: StageRunResult) => ({
+      ...sanitizeStageResult(result),
+      ...(stageReq.execution_id !== undefined && {
+        execution_id: stageReq.execution_id,
+        has_next_stage: stageReq.step_index + 1 < job.pipeline.length,
+        ...(moduleName === 'M5a_Draft' && { publish_after_review: stageReq.params.publish_after_review }),
+      }),
+    });
+    const enqueueResult = (payload: ReturnType<typeof resultPayload>) => {
+      if (!resume_url) return;
+      store.enqueueCallback(job_id, moduleName, resume_url, payload);
+      options.onCallbackEnqueued?.();
+    };
+
     if (sync) {
       const result = await runner.submitStage(stageReq, false);
-      const payload = sanitizeStageResult(result);
-      if (resume_url) {
-        store.enqueueCallback(job_id, moduleName, resume_url, payload);
-        options.onCallbackEnqueued?.();
-      }
+      const payload = resultPayload(result);
+      enqueueResult(payload);
       return res.status(200).json(payload);
     }
 
     void runner
-      .submitStage(stageReq, false)
-      .then(result => {
-        if (resume_url) {
-          store.enqueueCallback(job_id, moduleName, resume_url, sanitizeStageResult(result));
-          options.onCallbackEnqueued?.();
-        }
-      })
+      .submitStage(stageReq, false, result => enqueueResult(resultPayload(result)))
       .catch(error => {
         console.error('[StageApi]', error);
-        if (resume_url) {
-          store.enqueueCallback(job_id, moduleName, resume_url, {
+        if (!orchestrated) {
+          enqueueResult({
             job_id,
             step_index: stageReq.step_index,
             module: moduleName,
@@ -235,7 +261,6 @@ export function createStageApiRouter(
             summary: {},
             error_msg: error instanceof Error ? error.message : String(error),
           });
-          options.onCallbackEnqueued?.();
         }
       });
 
@@ -245,6 +270,7 @@ export function createStageApiRouter(
       step_index: stageReq.step_index,
       module: moduleName,
       callback_configured: Boolean(resume_url),
+      ...(stageReq.execution_id !== undefined && { execution_id: stageReq.execution_id }),
     });
   });
 
