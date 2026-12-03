@@ -137,7 +137,7 @@ export function lintN8nWorkflows(dir = path.resolve('n8n')): { files: number; we
           errors.push(`${file}: 节点 "${node.name}" 仍指向已废弃的 3101 飞书网关（修复：改用 $env.WORKER_BASE_URL 指向 3100 Worker）`);
         }
 
-        const callsWorkerApi = url.includes('/api/jobs') || url.includes('/api/stages/');
+        const callsWorkerApi = url.includes('/api/jobs') || url.includes('/api/stages/') || url.includes('/api/stage-recovery');
         if (callsWorkerApi && !hasWorkerTokenHeader(node)) {
           errors.push(`${file}: 节点 "${node.name}" 调用 Worker API 但未携带 X-Worker-Token 请求头（修复：在 headerParameters 中加入 X-Worker-Token = $env.INTERNAL_API_TOKEN）`);
         }
@@ -157,11 +157,15 @@ export function lintN8nWorkflows(dir = path.resolve('n8n')): { files: number; we
             errors.push(`${file}: 节点 "${node.name}" 异步调用 /api/stages/${stageModule} 但未传 resume_url（修复：传入 resume_url: $execution.resumeUrl 或显式设置 sync: true）`);
           }
           if (hasResumeUrl) {
+            const nodes = workflow.nodes;
             const directTargets = getDirectTargets(workflow, node.name);
-            const connectsToWait = workflow.nodes.some(target =>
-              directTargets.includes(target.name) && target.type === 'n8n-nodes-base.wait');
+            const waitsAfter = (targets: string[]) => nodes.some(target =>
+              targets.includes(target.name) && target.type === 'n8n-nodes-base.wait');
+            const connectsToWait = waitsAfter(directTargets) || nodes.some(target =>
+              directTargets.includes(target.name) && target.type === 'n8n-nodes-base.if' &&
+              waitsAfter(getDirectTargets(workflow, target.name)));
             if (!connectsToWait) {
-              errors.push(`${file}: 节点 "${node.name}" 传入了 resume_url 但下游未直接连接 Wait 节点（修复：在下游紧接 n8n-nodes-base.wait 接收回调）`);
+              errors.push(`${file}: 节点 "${node.name}" 传入了 resume_url 但未连接回调分支（修复：直接或通过 If 节点连接 n8n-nodes-base.wait）`);
             }
           }
         }

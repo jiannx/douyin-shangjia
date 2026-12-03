@@ -15,7 +15,7 @@ pnpm n8n:up
 pnpm n8n:import
 ```
 
-在 `http://localhost:5678` 激活 `n8n/` 目录下的 7 条工作流（`workflow-orchestrator`、`stage-m1-discover` 至 `stage-m5a-draft`、`workflow-m5b-publish`），再启动本地 Worker：
+在 `http://localhost:5678` 激活 `n8n/` 目录下的 8 条工作流（`workflow-orchestrator`、`stage-m1-discover` 至 `stage-m5a-draft`、`workflow-m5b-publish`、`workflow-stage-recovery`），再启动本地 Worker：
 
 ```bash
 EXECUTION_MODE=mock pnpm dev

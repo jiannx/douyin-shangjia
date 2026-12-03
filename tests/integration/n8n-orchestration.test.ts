@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -12,17 +13,19 @@ import { TaskStore } from '../../src/store/task-store.js';
 
 const testAuth = 'local-unit-check';
 const mockN8nBase = 'https://n8n.example.test/webhook';
+const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
 
 async function startServer(
   executor: StageExecutor = mockStageExecutor,
   opts: {
+    dbPath?: string;
     captureDir?: string;
     dashboardEnabled?: boolean;
     callbackSend?: (url: string, body: string, headers: Record<string, string>) => Promise<void>;
     n8nTrigger?: (url: string, payload: unknown, headers: Record<string, string>) => Promise<void>;
   } = {},
 ) {
-  const store = new TaskStore(':memory:');
+  const store = new TaskStore(opts.dbPath ?? ':memory:');
   const runner = new DeviceRunner(store, executor);
   const app = createApp(store, runner, {
     token: testAuth,
@@ -58,7 +61,7 @@ describe('L0: n8n workflow contract lint', () => {
   it('validates all workflow JSON files in n8n/ with zero errors', () => {
     const result = lintN8nWorkflows();
     expect(result.errors).toEqual([]);
-    expect(result.files).toBe(7);
+    expect(result.files).toBe(8);
     expect(result.webhooks).toEqual(
       expect.arrayContaining([
         'start-pipeline',
@@ -68,6 +71,7 @@ describe('L0: n8n workflow contract lint', () => {
         'stage-m3-sourcing',
         'stage-m4-enrich',
         'stage-m5a-draft',
+        'stage-m5b-publish',
       ]),
     );
   });
@@ -177,18 +181,82 @@ describe('L1 & L2: Worker atomic API, callback retry, and Dashboard n8n triggers
     expect((await commit({ ...decision, step_index: 1 })).status).toBe(409);
     expect((await commit({ ...decision, action: 'paused_captcha' })).status).toBe(409);
     expect((await read()).job.current_step).toBe(0);
-    expect((await commit(decision)).status).toBe(200);
+    const committed = await commit(decision);
+    expect(committed.status).toBe(200);
+    const committedResult = await committed.json();
 
     const nextStage = await post('/stages/M3_Sourcing', { job_id, step_index: 1, orchestrated: true, sync: true });
     expect(nextStage.status).toBe(200);
-    expect((await commit(decision)).status).toBe(409);
     expect((await commit({ ...decision, step_index: 1, module: 'M3_Sourcing', action: 'done' })).status).toBe(409);
     expect(await read()).toMatchObject({ job: { status: 'running', current_step: 1 } });
     const nextExecution = await nextStage.json();
     expect((await commit({
       step_index: 1, module: 'M3_Sourcing', execution_id: nextExecution.execution_id, action: 'done',
     })).status).toBe(200);
+    const replay = await commit(decision);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual(committedResult);
+    expect((await commit({ ...decision, action: 'done' })).status).toBe(409);
     expect(await read()).toMatchObject({ job: { status: 'done' } });
+  });
+
+  it('reuses the same stage execution during concurrent dispatch and after Worker restart', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'n8n-execution-'));
+    cleanups.push(async () => fs.rmSync(tempDir, { recursive: true, force: true }));
+    const dbPath = path.join(tempDir, 'worker.db');
+    const execute = vi.fn(mockStageExecutor);
+    const firstWorker = await startServer(execute, { dbPath });
+    const post = (base: string, route: string, payload: unknown) => fetch(`${base}/api${route}`, {
+      method: 'POST', headers: jsonHeaders(), body: JSON.stringify(payload),
+    });
+    let dispatchBody: unknown;
+    let completed: Record<string, unknown>;
+    try {
+      const { job_id } = await (await post(firstWorker.baseUrl, '/jobs', {
+        keyword: '卫衣', pipeline: [{ module: 'M1_Discover', params: {} }],
+      })).json();
+      dispatchBody = { job_id, step_index: 0, orchestrated: true, sync: true };
+      const first = post(firstWorker.baseUrl, '/stages/M1_Discover', dispatchBody);
+      const duplicate = post(firstWorker.baseUrl, '/stages/M1_Discover', { job_id, step_index: 0, orchestrated: true });
+      const [finished, replay] = await Promise.all([first, duplicate]);
+      expect(finished.status).toBe(200);
+      expect([200, 202]).toContain(replay.status);
+      completed = await finished.json();
+      expect(await replay.json()).toMatchObject({ execution_id: completed.execution_id });
+      const { module, step_index, execution_id } = completed;
+      expect((await post(firstWorker.baseUrl, `/jobs/${job_id}/transition`, { module, step_index, execution_id, action: 'done' })).status).toBe(200);
+    } finally {
+      await firstWorker.close();
+    }
+
+    const reopened = await startServer(execute, { dbPath });
+    cleanups.push(reopened.close);
+    const replay = await post(reopened.baseUrl, '/stages/M1_Discover', dispatchBody);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual(completed);
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves no completed stage result when the callback cannot be saved', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'n8n-atomic-callback-'));
+    cleanups.push(async () => fs.rmSync(tempDir, { recursive: true, force: true }));
+    const dbPath = path.join(tempDir, 'worker.db');
+    const ctx = await startServer(mockStageExecutor, { dbPath, callbackSend: async () => {} });
+    cleanups.push(ctx.close);
+    const db = new DatabaseSync(dbPath);
+    db.exec(`CREATE TRIGGER callback_write_failure BEFORE INSERT ON callback_outbox
+      BEGIN SELECT RAISE(ABORT, 'simulated callback write failure'); END;`);
+    db.close();
+
+    const post = (route: string, payload: unknown) => fetch(`${ctx.baseUrl}/api${route}`, {
+      method: 'POST', headers: jsonHeaders(), body: JSON.stringify(payload),
+    });
+    const { job_id } = await (await post('/jobs', { keyword: '卫衣' })).json();
+    const dispatch = { job_id, orchestrated: true, sync: true, resume_url: `${mockN8nBase}-waiting/atomic` };
+    expect((await post('/stages/M1_Discover', dispatch)).status).toBe(500);
+
+    const detail = await (await fetch(`${ctx.baseUrl}/api/jobs/${job_id}`, { headers: jsonHeaders() })).json();
+    expect(detail.steps.map((step: { status: string }) => step.status)).toEqual(['started']);
   });
 
   it('serves the pause evidence after n8n commits the stage pause', async () => {
@@ -328,15 +396,25 @@ describe('L1 & L2: Worker atomic API, callback retry, and Dashboard n8n triggers
 
     const jobUrl = `/jobs/${job_id}`;
     const read = async () => (await fetch(`${ctx.baseUrl}/api${jobUrl}`, { headers: jsonHeaders() })).json();
+    const recoveryStages = async () => {
+      const response = await fetch(`${ctx.baseUrl}/api/stage-recovery`, { headers: jsonHeaders() });
+      expect(response.status).toBe(200);
+      return (await response.json()).stages;
+    };
     const dispatch = () => post('/stages/M5b_Publish', { job_id, orchestrated: true, sync: true });
     expect((await dispatch()).status).toBe(409);
     expect((await post(`${jobUrl}/approve-publish`, { batch_ids: [batchId], publish: true })).status).toBe(200);
+    expect(await recoveryStages()).toEqual([{ job_id, module: 'M5b_Publish', step_index: pipeline.length }]);
     const stage = await dispatch();
     expect(stage.status).toBe(200);
     const { execution_id, module, step_index, status } = await stage.json();
     expect(publishedBatches).toEqual([batchId]);
     expect((await read()).job.status).toBe('running');
+    expect(await recoveryStages()).toEqual([{ job_id, module, step_index }]);
     expect((await post(`${jobUrl}/transition`, { execution_id, module, step_index, action: status })).status).toBe(200);
+    expect(await recoveryStages()).toEqual([]);
+    expect(await (await dispatch()).json()).toMatchObject({ execution_id, status: 'done' });
+    expect(publishedBatches).toEqual([batchId]);
     expect(await read()).toMatchObject({
       job: { status: 'done' },
       batches: [expect.objectContaining({ batch_id: batchId, status: 'published' })],

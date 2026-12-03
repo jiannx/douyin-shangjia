@@ -101,7 +101,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const res = $input.first().json.body || $input.first().json;\nconst parent = $('Webhook stage-m4-enrich').first().json.body?.parent_resume_url || null;\nlet action = res.status === 'done' && res.has_next_stage ? 'continue' : res.status;\nlet reason;\nconst qualifiedCount = Array.isArray(res.summary?.qualified_shop_ids) ? res.summary.qualified_shop_ids.length : 0;\nif (res.status === 'done' && qualifiedCount === 0) {\n  action = 'done';\n  reason = '毛利筛选后没有达标店铺。';\n}\nconst { step_index, module, execution_id } = res;\nconst transition = { step_index, module, execution_id, action, reason };\nreturn [{ json: { ...res, qualified_shop_count: qualifiedCount, transition, parent_resume_url: parent } }];"
+        "jsCode": "const res = $input.first().json.body || $input.first().json;\nif (!res.status) return [];\nconst parent = $('Webhook stage-m4-enrich').first().json.body?.parent_resume_url || null;\nlet action = res.status === 'done' && res.has_next_stage ? 'continue' : res.status;\nlet reason;\nconst qualifiedCount = Array.isArray(res.summary?.qualified_shop_ids) ? res.summary.qualified_shop_ids.length : 0;\nif (res.status === 'done' && qualifiedCount === 0) {\n  action = 'done';\n  reason = '毛利筛选后没有达标店铺。';\n}\nconst { step_index, module, execution_id } = res;\nconst transition = { step_index, module, execution_id, action, reason };\nreturn [{ json: { ...res, qualified_shop_count: qualifiedCount, transition, parent_resume_url: parent } }];"
       },
       "id": "m4-format",
       "name": "Code: 判定是否存在达标店铺",

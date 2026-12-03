@@ -18,6 +18,7 @@ import type {
   PipelineStep,
   PublishBatchRecord,
   PublishBatchStatus,
+  StageCallback,
   StageRunResult,
   StageRunRequest,
   WorkerNotification,
@@ -39,6 +40,12 @@ interface JobRow {
   error_msg: string | null;
   created_at: string;
   updated_at: string;
+}
+
+interface StageDispatch extends StageRunRequest {
+  claimed?: boolean;
+  saved_result?: StageRunResult;
+  callback_url?: string;
 }
 
 export class TaskStore {
@@ -833,9 +840,12 @@ export class TaskStore {
       const stage = this.requireStage(req);
       if (req.execution_id !== undefined) {
         const execution = this.pendingExecution(req.job_id);
-        if (execution?.execution_id !== req.execution_id || execution.result_json !== null) {
+        if (execution?.execution_id !== req.execution_id || execution.result_json !== null || this.latestLogId(req.job_id) !== req.execution_id) {
           throw new Error('阶段执行记录已失效');
         }
+        const claim = this.db.prepare("UPDATE stage_executions SET claimed_at = datetime('now') WHERE execution_id = ? AND claimed_at IS NULL")
+          .run(req.execution_id);
+        if (!claim.changes) throw new Error('阶段执行记录已领取');
         return { stage, attempt: req.execution_id };
       }
       const attempt = this.appendStepLog({ job_id: req.job_id, step_index: req.step_index, module_name: req.module, status: 'started' });
@@ -843,7 +853,7 @@ export class TaskStore {
     });
   }
 
-  completeStage(result: StageRunResult, notify: boolean, attempt: number): void {
+  completeStage(result: StageRunResult, notify: boolean, attempt: number, callback?: StageCallback): void {
     this.withTransaction(() => {
       const job = this.getJob(result.job_id);
       if (!job) throw new Error(`Job not found: ${result.job_id}`);
@@ -868,6 +878,7 @@ export class TaskStore {
       if (result.status === 'paused_captcha') {
         result.pause_id = logId;
       }
+      if (callback) this.enqueueCallback(result.job_id, result.module, callback.url, callback.payload(result));
       if (managed) {
         this.db.prepare('UPDATE stage_executions SET result_json = ? WHERE execution_id = ?')
           .run(JSON.stringify(result), attempt);
@@ -904,8 +915,53 @@ export class TaskStore {
     `).get(jobId);
   }
 
+  private executionAtStage(jobId: string, stepIndex: number, module: StageRunRequest['module']) {
+    return this.db.prepare(`
+      SELECT e.execution_id, e.result_json, e.claimed_at, e.callback_url, e.transitioned_at FROM stage_executions e
+      JOIN job_step_logs l ON l.id = e.execution_id
+      WHERE l.job_id = ? AND l.step_index = ? AND l.module_name = ?
+        AND NOT EXISTS (SELECT 1 FROM job_step_logs r WHERE r.job_id = l.job_id AND r.step_index = l.step_index
+          AND r.module_name = l.module_name AND r.status = 'resumed' AND r.id > l.id)
+      ORDER BY l.id DESC LIMIT 1
+    `).get(jobId, stepIndex, module);
+  }
+
+  listRecoverableStages(publishEnabled: boolean): Array<Pick<StageRunRequest, 'job_id' | 'module' | 'step_index'>> {
+    const active = this.db.prepare("SELECT * FROM jobs WHERE status IN ('running', 'queued') ORDER BY rowid").all() as unknown as JobRow[];
+    return active.flatMap(row => {
+      const job = this.mapJobRow(row);
+      const stage = this.stageAtCurrentStep(job);
+      if (!stage || (!publishEnabled && stage.module === 'M5b_Publish')) return [];
+      const { job_id, module, step_index } = stage;
+      const candidate = { job_id, module, step_index };
+      const execution = this.executionAtStage(job_id, step_index, module);
+      if (execution) {
+        return execution.transitioned_at === null && (execution.result_json !== null || execution.claimed_at === null)
+          ? [candidate] : [];
+      }
+      const latest = this.db.prepare(`
+        SELECT step_index, status FROM job_step_logs WHERE job_id = ? ORDER BY id DESC LIMIT 1
+      `).get(job_id);
+      if (latest?.step_index === step_index) return latest.status === 'resumed' ? [candidate] : [];
+      if (module === 'M5b_Publish') return [candidate];
+      if (latest?.step_index !== step_index - 1 || latest.status !== 'done') return [];
+      const previousModule = job.pipeline[step_index - 1].module;
+      const previous = this.executionAtStage(job_id, step_index - 1, previousModule);
+      return previous?.transitioned_at ? [candidate] : [];
+    });
+  }
+
   commitJobTransition(jobId: string, transition: JobTransition): JobRecord | null {
     return this.withTransaction(() => {
+      const { action, reason } = transition;
+      const previous = this.db.prepare(`
+        SELECT e.transition_json FROM stage_executions e JOIN job_step_logs l ON l.id = e.execution_id
+        WHERE l.id = ? AND l.job_id = ? AND l.step_index = ? AND l.module_name = ?
+      `).get(transition.execution_id, jobId, transition.step_index, transition.module);
+      if (typeof previous?.transition_json === 'string') {
+        const saved: { action: JobTransition['action']; reason?: string; job: JobRecord } = JSON.parse(previous.transition_json);
+        return saved.action === action && saved.reason === reason ? saved.job : null;
+      }
       const job = this.getJob(jobId);
       const stage = job && this.currentStage(job);
       const execution = this.pendingExecution(jobId);
@@ -914,7 +970,6 @@ export class TaskStore {
       const result: StageRunResult = JSON.parse(execution.result_json);
       if (result.step_index !== stage.step_index || result.module !== stage.module) return null;
 
-      const { action, reason } = transition;
       const nextStep = stage.step_index + 1;
       const hasNext = nextStep < job.pipeline.length;
       const draftOnly = stage.module === 'M5a_Draft' && stage.params.publish_after_review === false;
@@ -941,9 +996,10 @@ export class TaskStore {
       }
 
       this.updateJobStatus(jobId, status, { current_step: currentStep, error_msg: errorMsg });
-      this.db.prepare("UPDATE stage_executions SET transitioned_at = datetime('now') WHERE execution_id = ?")
-        .run(transition.execution_id);
-      return this.getJob(jobId);
+      const committed = this.getJob(jobId)!;
+      this.db.prepare("UPDATE stage_executions SET transitioned_at = datetime('now'), transition_json = ? WHERE execution_id = ?")
+        .run(JSON.stringify({ action, reason, job: committed }), transition.execution_id);
+      return committed;
     });
   }
 
@@ -965,12 +1021,24 @@ export class TaskStore {
     jobId: string,
     moduleName: StageRunRequest['module'],
     overrideParams?: Record<string, unknown>,
-    orchestration?: { stepIndex?: number },
-  ): StageRunRequest {
+    orchestration?: { stepIndex?: number; callbackUrl?: string },
+  ): StageDispatch {
     return this.withTransaction(() => {
       const job = this.getJob(jobId);
       if (!job) throw new Error(`Job not found: ${jobId}`);
       if (job.status === 'cancelled') throw new Error('任务已取消，无法执行阶段');
+      const stepIndex = moduleName === 'M5b_Publish' ? job.pipeline.length : job.pipeline.findIndex(step => step.module === moduleName);
+      if (stepIndex < 0) throw new Error(`任务计划中未包含阶段 ${moduleName}`);
+      if (orchestration) {
+        if (orchestration.stepIndex !== undefined && orchestration.stepIndex !== stepIndex) throw new Error('任务阶段已失效');
+        const existing = this.executionAtStage(jobId, stepIndex, moduleName);
+        if (existing) return {
+          job_id: jobId, step_index: stepIndex, module: moduleName, params: job.pipeline[stepIndex]?.params ?? {},
+          execution_id: Number(existing.execution_id), claimed: existing.claimed_at !== null,
+          ...(typeof existing.result_json === 'string' && { saved_result: JSON.parse(existing.result_json) as StageRunResult }),
+          ...(typeof existing.callback_url === 'string' && { callback_url: existing.callback_url }),
+        };
+      }
       if (this.pendingExecution(jobId)) throw new Error('任务已有阶段等待执行或流转');
       if (orchestration) {
         const expectedStep = orchestration.stepIndex ?? job.current_step;
@@ -985,18 +1053,13 @@ export class TaskStore {
         if (!batches.some(b => b.confirmed_at)) {
           throw new Error('缺少已审批的草稿批次，无法执行正式上架');
         }
-        const stepIndex = job.pipeline.length;
         if (orchestration && (stepIndex !== job.current_step || !['queued', 'running'].includes(job.status))) {
           throw new Error('任务阶段已失效');
         }
         this.updateJobStatus(jobId, 'running', { current_step: stepIndex, error_msg: null });
-        return this.reserveStage({ job_id: jobId, step_index: stepIndex, module: 'M5b_Publish', params: {} }, orchestration !== undefined);
+        return this.reserveStage({ job_id: jobId, step_index: stepIndex, module: 'M5b_Publish', params: {} }, orchestration);
       }
 
-      const stepIndex = job.pipeline.findIndex(step => step.module === moduleName);
-      if (stepIndex < 0) {
-        throw new Error(`任务计划中未包含阶段 ${moduleName}`);
-      }
       if (orchestration && stepIndex !== job.current_step) throw new Error('任务阶段已失效');
 
       const nextPipeline = job.pipeline.map((step, idx) =>
@@ -1025,17 +1088,18 @@ export class TaskStore {
         step_index: stepIndex,
         module: moduleName,
         params: nextPipeline[stepIndex].params,
-      }, orchestration !== undefined);
+      }, orchestration);
     });
   }
 
-  private reserveStage(stage: StageRunRequest, orchestrated: boolean): StageRunRequest {
-    if (!orchestrated) return stage;
+  private reserveStage(stage: StageRunRequest, orchestration?: { callbackUrl?: string }): StageDispatch {
+    if (!orchestration) return stage;
     const executionId = this.appendStepLog({
       job_id: stage.job_id, step_index: stage.step_index, module_name: stage.module, status: 'started',
     });
-    this.db.prepare('INSERT INTO stage_executions (execution_id) VALUES (?)').run(executionId);
-    return { ...stage, execution_id: executionId };
+    this.db.prepare('INSERT INTO stage_executions (execution_id, callback_url) VALUES (?, ?)')
+      .run(executionId, orchestration.callbackUrl ?? null);
+    return { ...stage, execution_id: executionId, callback_url: orchestration.callbackUrl };
   }
 
   enqueueCallback(jobId: string, moduleName: string, callbackUrl: string, payload: unknown): number {

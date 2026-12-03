@@ -101,6 +101,26 @@
     },
     {
       "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 1 },
+          "conditions": [{
+            "id": "callback-configured",
+            "leftValue": "={{ $json.callback_configured === true }}",
+            "rightValue": true,
+            "operator": { "type": "boolean", "operation": "equals" }
+          }],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-callback-configured",
+      "name": "Worker 将发送回调",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1000, 300]
+    },
+    {
+      "parameters": {
         "resume": "webhook",
         "httpMethod": "POST"
       },
@@ -108,18 +128,18 @@
       "name": "Wait: 等待 Worker 回调",
       "type": "n8n-nodes-base.wait",
       "typeVersion": 1.1,
-      "position": [1000, 300],
+      "position": [1220, 300],
       "webhookId": "3a100005-0000-4000-8000-000000000010"
     },
     {
       "parameters": {
-        "jsCode": "const res = $input.first().json.body || $input.first().json;\nconst parent = $('Webhook stage-m5a-draft').first().json.body?.parent_resume_url || null;\nif (res.execution_id !== $('HTTP: 派发 Worker M5a_Draft').first().json.execution_id) {\n  throw new Error('阶段回调与本次执行不一致');\n}\nlet action = res.status === 'done' && res.has_next_stage ? 'continue' : res.status;\nif (res.status === 'awaiting_publish_confirm' && res.publish_after_review === false) {\n  action = 'done';\n}\nconst { step_index, module, execution_id } = res;\nconst transition = { step_index, module, execution_id, action };\nreturn [{ json: { ...res, transition, parent_resume_url: parent } }];"
+        "jsCode": "const res = $input.first().json.body || $input.first().json;\nif (!res.status) return [];\nconst parent = $('Webhook stage-m5a-draft').first().json.body?.parent_resume_url || null;\nif (res.execution_id !== $('HTTP: 派发 Worker M5a_Draft').first().json.execution_id) {\n  throw new Error('阶段回调与本次执行不一致');\n}\nlet action = res.status === 'done' && res.has_next_stage ? 'continue' : res.status;\nif (res.status === 'awaiting_publish_confirm' && res.publish_after_review === false) {\n  action = 'done';\n}\nconst { step_index, module, execution_id } = res;\nconst transition = { step_index, module, execution_id, action };\nreturn [{ json: { ...res, transition, parent_resume_url: parent } }];"
       },
       "id": "m5a-format",
       "name": "Code: 整理 M5a 草稿报告",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [1220, 300]
+      "position": [1440, 300]
     },
     {
       "parameters": {
@@ -149,7 +169,7 @@
       "name": "存在主调度回调地址",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
-      "position": [1440, 300]
+      "position": [1660, 300]
     },
     {
       "parameters": {
@@ -166,7 +186,7 @@
       "name": "HTTP: 回调主调度流",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [1680, 240],
+      "position": [1900, 240],
       "retryOnFail": true,
       "maxTries": 3,
       "waitBetweenTries": 1000
@@ -195,7 +215,7 @@
       "name": "HTTP: 提交独立阶段流转",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [1680, 400]
+      "position": [1900, 400]
     }
   ],
   "connections": {
@@ -212,7 +232,13 @@
       "main": [[{ "node": "HTTP: 派发 Worker M5a_Draft", "type": "main", "index": 0 }]]
     },
     "HTTP: 派发 Worker M5a_Draft": {
-      "main": [[{ "node": "Wait: 等待 Worker 回调", "type": "main", "index": 0 }]]
+      "main": [[{ "node": "Worker 将发送回调", "type": "main", "index": 0 }]]
+    },
+    "Worker 将发送回调": {
+      "main": [
+        [{ "node": "Wait: 等待 Worker 回调", "type": "main", "index": 0 }],
+        [{ "node": "Code: 整理 M5a 草稿报告", "type": "main", "index": 0 }]
+      ]
     },
     "Wait: 等待 Worker 回调": {
       "main": [[{ "node": "Code: 整理 M5a 草稿报告", "type": "main", "index": 0 }]]
