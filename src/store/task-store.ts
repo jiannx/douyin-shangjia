@@ -21,6 +21,7 @@ import {
   type PublishItemEvidenceSource,
   type PublishItemRecord,
   type PublishItemStatus,
+  type PublishReconciliationDecision,
   type PublishReport,
 } from '../domain/publish-verification.js';
 import { resolvePublishPolicy } from '../domain/publish-policy.js';
@@ -701,6 +702,168 @@ export class TaskStore {
         )
     `).run();
     return Number(res.changes ?? 0);
+  }
+
+  reconcilePublishItems(
+    jobId: string,
+    batchId: string,
+    operator: string,
+    decisions: PublishReconciliationDecision[],
+  ): { ok: true; finalized: boolean; report: PublishReport } | { ok: false; error: string } {
+    return this.withTransaction(() => {
+      const job = this.getJob(jobId);
+      if (!job || job.status !== 'awaiting_reconciliation' || job.current_step !== job.pipeline.length ||
+          job.owner_id !== operator) {
+        return { ok: false, error: '当前任务状态不支持人工上架对账，或操作人无权限。' };
+      }
+      const batch = this.getPublishBatch(batchId);
+      const auth = this.getPublishAuthorization(batchId);
+      if (!batch || batch.job_id !== jobId || batch.status === 'cancelled' || !auth || auth.authorized_by !== operator) {
+        return { ok: false, error: '找不到对应的已授权铺货批次。' };
+      }
+      if (!decisions.length) {
+        return { ok: false, error: '请至少选择一件商品填写人工对账结论。' };
+      }
+
+      const allowedIds = new Set(auth.draft_ids);
+      const seen = new Set<string>();
+      const existingRows = this.ensurePublishItemRows(jobId, batchId, auth.target_shop_id, auth.draft_ids);
+      const byDraftId = new Map(existingRows.map(row => [row.draft_id, row]));
+
+      const normalized: Array<{
+        draftId: string;
+        status: PublishItemStatus;
+        douyinProductId: string | null;
+        reason: string | null;
+        retryable: number;
+        evidence: string;
+      }> = [];
+
+      for (const entry of decisions) {
+        const draftId = entry.draft_id.trim();
+        if (!draftId || !allowedIds.has(draftId)) {
+          return { ok: false, error: `商品 ${entry.draft_id} 不在当前批次的已授权范围内。` };
+        }
+        if (seen.has(draftId)) {
+          return { ok: false, error: `商品 ${draftId} 提交了重复的对账记录。` };
+        }
+        seen.add(draftId);
+
+        const current = byDraftId.get(draftId);
+        if (!current || !(current.status === 'unverified' || current.status === 'submitted' ||
+            (current.status === 'failed' && current.retryable))) {
+          return { ok: false, error: `商品 ${draftId} 已得出最终结论，不能重复修改。` };
+        }
+
+        const evidence = entry.evidence.trim();
+        if (!evidence) {
+          return { ok: false, error: `请填写商品 ${draftId} 的人工核验依据。` };
+        }
+
+        if (entry.decision === 'published') {
+          const productId = entry.douyin_product_id?.trim() ?? '';
+          if (!productId) {
+            return { ok: false, error: `商品 ${draftId} 确认为已上架时必须填写实际抖店商品 ID。` };
+          }
+          normalized.push({
+            draftId, status: 'published', douyinProductId: productId, reason: null, retryable: 0, evidence,
+          });
+        } else if (entry.decision === 'failed' || entry.decision === 'failed_retryable') {
+          const reason = entry.reason?.trim() ?? '';
+          if (!reason) {
+            return { ok: false, error: `商品 ${draftId} 确认为失败时必须填写未上架原因。` };
+          }
+          normalized.push({
+            draftId,
+            status: 'failed',
+            douyinProductId: null,
+            reason,
+            retryable: entry.decision === 'failed_retryable' ? 1 : 0,
+            evidence,
+          });
+        } else {
+          normalized.push({
+            draftId, status: 'pending', douyinProductId: null, reason: null, retryable: 1, evidence,
+          });
+        }
+      }
+
+      const updateItem = this.db.prepare(`
+        UPDATE publish_item_results
+        SET status = ?,
+            douyin_product_id = ?,
+            failure_reason = ?,
+            retryable = ?,
+            evidence_source = 'manual_reconciliation',
+            evidence_detail = ?,
+            reconciled_by = ?,
+            reconciled_at = datetime('now'),
+            updated_at = datetime('now')
+        WHERE batch_id = ? AND draft_id = ?
+      `);
+      const insertVerified = this.db.prepare('INSERT OR IGNORE INTO verified_publications VALUES(?, ?)');
+
+      for (const item of normalized) {
+        updateItem.run(
+          item.status,
+          item.douyinProductId,
+          item.reason,
+          item.retryable,
+          item.evidence,
+          operator,
+          batchId,
+          item.draftId,
+        );
+        if (item.status === 'published') {
+          insertVerified.run(batchId, item.draftId);
+        }
+      }
+
+      const batchItems = this.listBatchPublishItemResults(batchId);
+      const batchResolved = batchItems.length >= auth.draft_ids.length && auth.draft_ids.every(id => {
+        const row = batchItems.find(item => item.draft_id === id);
+        return Boolean(row && isPublishItemTerminal(row));
+      });
+      if (batchResolved) {
+        const anyPublished = batchItems.some(item => item.status === 'published');
+        this.db.prepare(`
+          UPDATE publish_batches
+          SET status = ?,
+              published_at = CASE WHEN ? = 'published' THEN COALESCE(published_at, datetime('now')) ELSE published_at END,
+              error_msg = ?,
+              updated_at = datetime('now')
+          WHERE batch_id = ?
+        `).run(
+          anyPublished ? 'published' : 'failed',
+          anyPublished ? 'published' : 'failed',
+          anyPublished ? null : '批次商品全部明确失败',
+          batchId,
+        );
+      }
+
+      const report = this.refreshPublishReportRow(jobId);
+      if (!report) {
+        return { ok: false, error: '当前任务缺少有效的上架授权范围。' };
+      }
+
+      if (report.status === 'finalized') {
+        this.updateJobStatus(jobId, 'done', { error_msg: null });
+        this.appendStepLog({
+          job_id: jobId,
+          step_index: job.pipeline.length,
+          module_name: 'M5b_Publish',
+          status: 'done',
+          summary: {
+            reconciled_by: operator,
+            published_products: report.counts.published,
+            failed_products: report.counts.failed,
+            finalized: true,
+          },
+        });
+      }
+
+      return { ok: true, finalized: report.status === 'finalized', report };
+    });
   }
 
   private batchSnapshot(batch: PublishBatchRecord): BatchDraftSnapshot | null {

@@ -16,6 +16,7 @@ export type {
   PublishItemReceipt,
   PublishItemRecord,
   PublishItemStatus,
+  PublishReconciliationDecision,
   PublishReport,
   PublishReportBatchSummary,
   PublishReportCounts,

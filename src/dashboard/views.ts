@@ -581,12 +581,72 @@ function reconcileForms(data: Detail, errorShopId?: string, values?: Record<stri
   }).join('');
 }
 
+function reconcilePublishForms(
+  data: Detail,
+  errorBatchId?: string,
+  values?: Record<string, unknown>,
+) {
+  const authByBatch = new Map(data.publish_authorizations.map(auth => [auth.batch_id, auth]));
+  return data.batches.filter(batch => batch.status !== 'cancelled').map(batch => {
+    const auth = authByBatch.get(batch.batch_id);
+    if (!auth) return '';
+    const items = data.publish_items.filter(item =>
+      item.batch_id === batch.batch_id &&
+      (item.status === 'unverified' || item.status === 'submitted' || (item.status === 'failed' && item.retryable)),
+    );
+    if (!items.length) return '';
+    const keepOpen = errorBatchId === batch.batch_id;
+    const val = (key: string, fallback = '') => e(keepOpen && values?.[key] !== undefined ? values[key] : fallback);
+    const decisionSelected = (index: number, option: string) =>
+      keepOpen && values?.['decision_' + index] === option ? ' selected' : '';
+    return `<details class="receipt-form"${keepOpen ? ' open' : ''}>
+      <summary>人工逐件对账：批次 <span class="font-monospace">${e(batch.batch_id)}</span>（目标店铺 ${e(auth.target_shop_id ?? '未指定')} · 待核实 ${items.length} 件）</summary>
+      <form class="mt-3" method="post" action="${detailUrl(data.job.job_id)}/reconcile-publish" aria-label="提交上架对账结果" data-submit-lock>
+        ${hidden('batch_id', batch.batch_id)}
+        ${items.map((item, i) => `<fieldset class="receipt-item">
+          ${hidden('draft_id_' + i, item.draft_id)}
+          <legend>草稿商品 <span class="font-monospace">${e(item.draft_id)}</span>（${e(item.status === 'failed' ? '待重提失败' : '待核实')}）</legend>
+          <p class="small text-body-secondary mb-2">当前依据：${formatItemEvidence(item)}</p>
+          <div class="row g-2">
+            <div class="col-md-3 field">
+              <label class="form-label-sm d-block" for="pub-decision-${e(batch.batch_id)}-${i}">对账结论</label>
+              <select id="pub-decision-${e(batch.batch_id)}-${i}" name="decision_${i}" class="form-select mt-1">
+                <option value="">暂不处理</option>
+                <option value="published"${decisionSelected(i, 'published')}>确认已上架</option>
+                <option value="failed"${decisionSelected(i, 'failed')}>明确失败（不可重提）</option>
+                <option value="failed_retryable"${decisionSelected(i, 'failed_retryable')}>明确失败（允许重试）</option>
+                <option value="not_submitted"${decisionSelected(i, 'not_submitted')}>确认未提交（可重试）</option>
+              </select>
+            </div>
+            <div class="col-md-3 field">
+              <label class="form-label-sm d-block" for="pub-product-${e(batch.batch_id)}-${i}">实际抖店商品 ID</label>
+              <input id="pub-product-${e(batch.batch_id)}-${i}" name="product_id_${i}" class="form-control mt-1" value="${val('product_id_' + i)}">
+            </div>
+            <div class="col-md-3 field">
+              <label class="form-label-sm d-block" for="pub-reason-${e(batch.batch_id)}-${i}">未上架原因</label>
+              <input id="pub-reason-${e(batch.batch_id)}-${i}" name="reason_${i}" class="form-control mt-1" value="${val('reason_' + i)}">
+            </div>
+            <div class="col-md-3 field">
+              <label class="form-label-sm d-block" for="pub-evidence-${e(batch.batch_id)}-${i}">核验依据</label>
+              <input id="pub-evidence-${e(batch.batch_id)}-${i}" name="evidence_${i}" class="form-control mt-1" value="${val('evidence_' + i)}">
+            </div>
+          </div>
+        </fieldset>`).join('')}
+        <p class="form-text">确认为已上架时填写实际抖店商品 ID 和核验依据；确认为失败时填写未上架原因和核验依据。</p>
+        <button class="btn btn-primary" type="submit">保存逐件对账结果</button>
+      </form>
+    </details>`;
+  }).join('');
+}
+
 function availableActions(
   data: Detail,
   publishEnabled: boolean,
   mock: boolean,
   reconcileErrorShopId?: string,
   reconcileValues?: Record<string, unknown>,
+  reconcilePublishErrorBatchId?: string,
+  reconcilePublishValues?: Record<string, unknown>,
 ) {
   const { job, steps, batches } = data;
   const latest = steps.at(-1);
@@ -673,7 +733,8 @@ function availableActions(
     }
     case 'awaiting_reconciliation':
       if (job.current_step === job.pipeline.length && latest) {
-        return action('reconcile_publish', '核对已上架商品并继续', { review_id: latest.id });
+        return action('reconcile_publish', '核对已上架商品并继续', { review_id: latest.id }) +
+          reconcilePublishForms(data, reconcilePublishErrorBatchId, reconcilePublishValues);
       }
       return reconcileForms(data, reconcileErrorShopId, reconcileValues);
     default:
@@ -688,6 +749,8 @@ export function detailPage(data: Detail, options: {
   error?: string;
   reconcileErrorShopId?: string;
   reconcileValues?: Record<string, unknown>;
+  reconcilePublishErrorBatchId?: string;
+  reconcilePublishValues?: Record<string, unknown>;
   canOpen1688?: boolean;
   sourcingBrowserOpened?: boolean;
   evidence?: ReadonlyMap<string, ItemEvidence[]>;
@@ -699,7 +762,15 @@ export function detailPage(data: Detail, options: {
     <button type="submit" class="btn btn-outline-secondary">在任务 Chrome 中打开 1688</button>
   </form>` : '';
   const actions = options.canAct
-    ? availableActions(data, options.publishEnabled, options.mock, options.reconcileErrorShopId, options.reconcileValues)
+    ? availableActions(
+      data,
+      options.publishEnabled,
+      options.mock,
+      options.reconcileErrorShopId,
+      options.reconcileValues,
+      options.reconcilePublishErrorBatchId,
+      options.reconcilePublishValues,
+    )
     : '';
   const latest = steps.at(-1);
   const latestSummary = parseRecord(latest?.summary_json);

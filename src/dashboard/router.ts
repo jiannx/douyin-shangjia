@@ -9,7 +9,7 @@ import { resolvePublishPolicy } from '../domain/publish-policy.js';
 import type { TaskStore } from '../store/task-store.js';
 import { resolveCaptureImage } from '../store/capture-image.js';
 import { readItemEvidence, type ItemEvidence } from '../store/item-evidence.js';
-import type { JobRecord, PublishScopeGrant } from '../types.js';
+import type { JobRecord, PublishReconciliationDecision, PublishScopeGrant } from '../types.js';
 import { detailPage, listPage, page, statuses } from './views.js';
 
 const require = createRequire(import.meta.url);
@@ -261,7 +261,12 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
   });
 
   async function renderDetail(id: string, operator: string, extra?: {
-    error?: string; reconcileErrorShopId?: string; reconcileValues?: Record<string, unknown>; sourcingBrowserOpened?: boolean;
+    error?: string;
+    reconcileErrorShopId?: string;
+    reconcileValues?: Record<string, unknown>;
+    reconcilePublishErrorBatchId?: string;
+    reconcilePublishValues?: Record<string, unknown>;
+    sourcingBrowserOpened?: boolean;
   }) {
     const data = store.describeJob(id);
     if (!data) return null;
@@ -275,6 +280,8 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
     return detailPage(data, {
       canAct: ownsJob(data.job, operator), mock: options.mock, publishEnabled: options.publishEnabled,
       error: extra?.error, reconcileErrorShopId: extra?.reconcileErrorShopId, reconcileValues: extra?.reconcileValues,
+      reconcilePublishErrorBatchId: extra?.reconcilePublishErrorBatchId,
+      reconcilePublishValues: extra?.reconcilePublishValues,
       canOpen1688: canOpen1688(data.job, operator), sourcingBrowserOpened: extra?.sourcingBrowserOpened,
       evidence,
     });
@@ -437,6 +444,66 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
         error: '回执已保存，但触发 n8n 草稿汇总流（stage-m5a-draft）失败，请确认 n8n 已启动。',
       }).then(html => res.status(502).send(html)).catch(next);
       return;
+    }
+    return res.redirect(303, jobUrl(job));
+  });
+
+  router.post('/jobs/:id/reconcile-publish', (req, res, next) => {
+    const job = store.getJob(req.params.id);
+    if (!job) return res.sendStatus(404);
+    if (!ownsJob(job, res.locals.operator)) return res.sendStatus(403);
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const batchId = field(body.batch_id);
+    const renderErr = (error: string, status: number) => {
+      void renderDetail(job.job_id, res.locals.operator, {
+        error,
+        reconcilePublishErrorBatchId: batchId,
+        reconcilePublishValues: body,
+      }).then(html => res.status(status).send(html)).catch(next);
+    };
+
+    if (job.status !== 'awaiting_reconciliation' || job.current_step !== job.pipeline.length) {
+      return renderErr('当前任务状态不支持人工上架对账。', 409);
+    }
+
+    const decisions: PublishReconciliationDecision[] = [];
+    for (let i = 0; body['draft_id_' + i] !== undefined; i += 1) {
+      const draftId = field(body['draft_id_' + i]);
+      const decision = field(body['decision_' + i]);
+      if (!decision) continue;
+      const productId = field(body['product_id_' + i]);
+      const reason = field(body['reason_' + i]);
+      const evidence = field(body['evidence_' + i]);
+
+      if (!['published', 'failed', 'failed_retryable', 'not_submitted'].includes(decision)) {
+        return renderErr(`商品 ${draftId || '#' + i} 的对账结论无效。`, 400);
+      }
+      if (!evidence) {
+        return renderErr(`请填写商品 ${draftId} 的核验依据。`, 400);
+      }
+      if (decision === 'published' && !productId) {
+        return renderErr(`商品 ${draftId} 确认为已上架时必须填写实际抖店商品 ID。`, 400);
+      }
+      if ((decision === 'failed' || decision === 'failed_retryable') && !reason) {
+        return renderErr(`商品 ${draftId} 确认为失败时必须填写未上架原因。`, 400);
+      }
+
+      decisions.push({
+        draft_id: draftId,
+        decision: decision as PublishReconciliationDecision['decision'],
+        ...(productId ? { douyin_product_id: productId } : {}),
+        ...(reason ? { reason } : {}),
+        evidence,
+      });
+    }
+
+    if (!decisions.length) {
+      return renderErr('请至少为一件待核实商品选择对账结论并填写核验依据。', 400);
+    }
+
+    const outcome = store.reconcilePublishItems(job.job_id, batchId, res.locals.operator, decisions);
+    if (!outcome.ok) {
+      return renderErr(outcome.error, 409);
     }
     return res.redirect(303, jobUrl(job));
   });

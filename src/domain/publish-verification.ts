@@ -71,6 +71,14 @@ export interface NormalizedPublishItemOutcome {
   evidence_detail: string;
 }
 
+export interface PublishReconciliationDecision {
+  draft_id: string;
+  decision: 'published' | 'failed' | 'failed_retryable' | 'not_submitted';
+  douyin_product_id?: string;
+  reason?: string;
+  evidence: string;
+}
+
 export interface PublishReportItem {
   batch_id: string;
   supplier_shop_id: string;
