@@ -1165,4 +1165,150 @@ describe('L1 & L2: Worker atomic API, callback retry, and Dashboard n8n triggers
     });
     expect(actionRes.status).toBe(403);
   });
+
+  it('recovers interrupted publish from checkpoint, verifies items first, retries only confirmed unsubmitted items, and prevents duplicate submission', async () => {
+    const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'n8n-t06-checkpoint-'));
+    const dbPath = path.join(dbDir, 't06.db');
+    cleanups.push(async () => fs.rmSync(dbDir, { recursive: true, force: true }));
+
+    const jobId = 'job_06111111-1111-4111-8111-000000000001';
+    const batchId = 'batch_t06_1';
+    const targetShop = 'target-shop-t06';
+    const draftIds = ['d1', 'd2', 'd3', 'd4'];
+    const pipeline = [
+      { module: 'M1_Discover' as const, params: {} },
+      { module: 'M3_Sourcing' as const, params: {} },
+      { module: 'M4_Enrich' as const, params: {} },
+      { module: 'M5a_Draft' as const, params: { erp: 'doudian', copy_mode: 'matched_offers' } },
+    ];
+
+    // Phase 1: Seed approved batch, claim M5b_Publish, persist pre-submit checkpoint, and close without completeStage (simulating crash mid-submit).
+    const worker1 = await startServer(mockStageExecutor, { dbPath, publishEnabled: true });
+    try {
+      const post1 = (url: string, payload: unknown) => fetch(`${worker1.baseUrl}/api${url}`, {
+        method: 'POST', headers: jsonHeaders(), body: JSON.stringify(payload),
+      });
+      expect((await post1('/jobs', { job_id: jobId, keyword: '中断恢复', pipeline })).status).toBe(201);
+      const sourceIds = draftIds.map((_, i) => `1016023092${String(100 + i)}`);
+      const items = sourceIds.map((source_id, i) => ({
+        source_id, status: 'draft' as const, product_id: draftIds[i],
+      }));
+      worker1.store.upsertSupplierShop({ shop_id: 'sup_t06', shop_name: '中断测试供应链', shop_url: 'https://sup-t06.1688.com' });
+      worker1.store.beginMatchedDraft(jobId, 'sup_t06', targetShop, sourceIds);
+      worker1.store.finishDraft(jobId, 'sup_t06', {
+        erp: 'doudian', target_shop_id: targetShop, draft_ids: draftIds, draft_success_count: 4, draft_failed_count: 0, items,
+      });
+      worker1.store.createPublishBatch({
+        batch_id: batchId, job_id: jobId, supplier_shop_id: 'sup_t06', draft_success_count: 4, draft_failed_count: 0,
+        report_json: { shop_name: '中断测试供应链', erp: 'doudian', draft_ids: draftIds, target_shop_id: targetShop, items },
+      });
+      worker1.store.updateJobStatus(jobId, 'awaiting_publish_confirm', { current_step: pipeline.length });
+      expect((await post1(`/jobs/${jobId}/approve-publish`, {
+        publish: true,
+        scopes: [{ batch_id: batchId, target_shop_id: targetShop, draft_ids: draftIds }],
+      })).status).toBe(200);
+
+      const dispatchReq = worker1.store.prepareAtomicStage(jobId, 'M5b_Publish', undefined, { stepIndex: pipeline.length });
+      worker1.store.startStage(dispatchReq);
+      worker1.store.recordPublishSubmitCheckpoint(jobId, batchId, targetShop, draftIds);
+      expect(worker1.store.getPublishCheckpoint(batchId)?.attempt_no).toBe(1);
+    } finally {
+      await worker1.close();
+    }
+
+    // Phase 2: Restart Worker on same DB -> releases interrupted claim -> verify-first + selective retry -> duplicate dispatch safe.
+    const verifyCalls: string[][] = [];
+    const submitCalls: string[][] = [];
+    let worker2Ref: Awaited<ReturnType<typeof startServer>> | undefined;
+    const worker2 = await startServer(async req => {
+      return createPipelineStageExecutor({
+        store: worker2Ref!.store,
+        mobile: { discoverDouyinItems: vi.fn(), searchPddByImage: vi.fn() },
+        web: {
+          search1688ByImage: vi.fn(async () => []),
+          matchedOfferTarget: () => targetShop,
+          draftTopProducts: vi.fn(),
+          async verifyPublished(input) {
+            verifyCalls.push([...input.draftIds]);
+            return {
+              items: [
+                { draft_id: 'd1', status: 'published', douyin_product_id: 'dy-pub-d1', evidence: '已上架列表命中 dy-pub-d1' },
+                { draft_id: 'd2', status: 'failed', reason: '主图违规', retryable: false, evidence: '抖店审核驳回不可重提' },
+                { draft_id: 'd3', status: 'not_submitted', reason: '未到达提交节点', evidence: '草稿仍在列表且无提交流水' },
+                { draft_id: 'd4', status: 'unverified', evidence: '单次列表未查到，待人工对账' },
+              ],
+            };
+          },
+          async publishDraftBatch(input) {
+            input.beforeSubmit();
+            submitCalls.push([...input.draftIds]);
+            return {
+              published_ids: ['d3'],
+              items: [{ draft_id: 'd3', status: 'published', douyin_product_id: 'dy-pub-d3', evidence: '重提后上架' }],
+            };
+          },
+        },
+        publishEnabled: true,
+      })(req);
+    }, { dbPath, dashboardEnabled: true, publishEnabled: true });
+    worker2Ref = worker2;
+    cleanups.push(worker2.close);
+
+    const recRes = await fetch(`${worker2.baseUrl}/api/stage-recovery`, { headers: jsonHeaders() });
+    expect((await recRes.json()).stages).toEqual([{ job_id: jobId, module: 'M5b_Publish', step_index: pipeline.length }]);
+
+    const syncDispatch = fetch(`${worker2.baseUrl}/api/stages/M5b_Publish`, {
+      method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ job_id: jobId, orchestrated: true, sync: true }),
+    });
+    const dupDispatch = fetch(`${worker2.baseUrl}/api/stages/M5b_Publish`, {
+      method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ job_id: jobId, orchestrated: true }),
+    });
+    const [firstRes, secondRes] = await Promise.all([syncDispatch, dupDispatch]);
+    expect(firstRes.status).toBe(200);
+    expect([200, 202]).toContain(secondRes.status);
+    const firstBody = await firstRes.json();
+    const secondBody = await secondRes.json();
+    expect(secondBody.execution_id).toBe(firstBody.execution_id);
+    expect(firstBody.status).toBe('awaiting_reconciliation');
+
+    // Verify first ran once on all 4 items; only d3 (confirmed not_submitted) was re-submitted!
+    expect(verifyCalls).toEqual([['d1', 'd2', 'd3', 'd4']]);
+    expect(submitCalls).toEqual([['d3']]);
+    expect(worker2.store.getPublishCheckpoint(batchId)?.attempt_no).toBe(2);
+
+    expect((await fetch(`${worker2.baseUrl}/api/jobs/${jobId}/transition`, {
+      method: 'POST',
+      headers: jsonHeaders(),
+      body: JSON.stringify({
+        step_index: pipeline.length,
+        module: 'M5b_Publish',
+        execution_id: firstBody.execution_id,
+        action: 'awaiting_reconciliation',
+      }),
+    })).status).toBe(200);
+
+    const jobData = await (await fetch(`${worker2.baseUrl}/api/jobs/${jobId}`, { headers: jsonHeaders() })).json();
+    expect(jobData.job.status).toBe('awaiting_reconciliation');
+    expect(jobData.publish_report).toMatchObject({
+      status: 'in_progress',
+      counts: { total: 4, published: 2, failed: 1, unverified: 1, pending: 0 },
+    });
+    expect(jobData.publish_items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ draft_id: 'd1', status: 'published', douyin_product_id: 'dy-pub-d1' }),
+      expect.objectContaining({ draft_id: 'd2', status: 'failed', failure_reason: '主图违规', retryable: false }),
+      expect.objectContaining({ draft_id: 'd3', status: 'published', douyin_product_id: 'dy-pub-d3' }),
+      expect.objectContaining({ draft_id: 'd4', status: 'unverified' }),
+    ]));
+
+    const dashHtml = await (await fetch(`${worker2.baseUrl}/dashboard/jobs/${jobId}`, {
+      headers: { Host: '127.0.0.1:3100' },
+    })).text();
+    expect(dashHtml).toContain('上架结果报表');
+    expect(dashHtml).toContain('过程结果');
+    expect(dashHtml).toContain('已核实上架（2 件）');
+    expect(dashHtml).toContain('dy-pub-d1');
+    expect(dashHtml).toContain('明确失败（1 件）');
+    expect(dashHtml).toContain('主图违规');
+    expect(dashHtml).toContain('待核实（1 件）');
+  });
 });

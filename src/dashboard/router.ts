@@ -384,7 +384,7 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
       ...(body.extra_minutes !== undefined && { extra_minutes: Number(field(body.extra_minutes)) }),
       ...(body.batch_ids !== undefined && { batch_ids: ids(body.batch_ids) }),
     }, options.mock)) return fail('任务状态已变化，或当前操作不可用。请核对最新状态。');
-    if (['resume_captcha', 'retry_failed', 'extend_discovery'].includes(action)) {
+    if (['resume_captcha', 'retry_failed', 'extend_discovery', 'reconcile_publish'].includes(action)) {
       const updated = store.getJob(job.job_id) ?? job;
       const step = updated.pipeline[updated.current_step];
       const moduleName = step?.module ?? (updated.current_step === updated.pipeline.length ? 'M5b_Publish' : undefined);

@@ -152,6 +152,49 @@ CREATE TABLE IF NOT EXISTS publish_authorizations (
 
 CREATE INDEX IF NOT EXISTS idx_publish_authorizations_job ON publish_authorizations (job_id);
 
+-- 8. 正式上架提交前检查点表（点击上架前持久化，用于重启后先核验再决策）
+CREATE TABLE IF NOT EXISTS publish_checkpoints (
+  batch_id TEXT PRIMARY KEY REFERENCES publish_batches(batch_id) ON DELETE CASCADE,
+  job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+  target_shop_id TEXT,
+  draft_ids_json TEXT NOT NULL,
+  attempt_no INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_publish_checkpoints_job ON publish_checkpoints (job_id);
+
+-- 9. 正式上架逐件核验与对账结果表（覆盖授权范围内全部商品）
+CREATE TABLE IF NOT EXISTS publish_item_results (
+  batch_id TEXT NOT NULL REFERENCES publish_batches(batch_id) ON DELETE CASCADE,
+  job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+  draft_id TEXT NOT NULL,
+  target_shop_id TEXT,
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'submitted', 'published', 'failed', 'unverified')),
+  douyin_product_id TEXT,
+  failure_reason TEXT,
+  retryable INTEGER NOT NULL DEFAULT 0 CHECK (retryable IN (0, 1)),
+  evidence_source TEXT,
+  evidence_detail TEXT,
+  reconciled_by TEXT,
+  reconciled_at TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (batch_id, draft_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_publish_item_results_job ON publish_item_results (job_id, batch_id);
+
+-- 10. 正式上架结果报表快照表（支持过程结果与最终定稿持久查询）
+CREATE TABLE IF NOT EXISTS publish_reports (
+  job_id TEXT PRIMARY KEY REFERENCES jobs(job_id) ON DELETE CASCADE,
+  status TEXT NOT NULL CHECK (status IN ('in_progress', 'finalized')),
+  report_json TEXT NOT NULL,
+  finalized_at TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS worker_notifications (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   payload_json TEXT NOT NULL

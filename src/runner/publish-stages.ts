@@ -3,6 +3,10 @@ import type { TaskStore } from '../store/task-store.js';
 import type { DraftShopResult, WebAutomationAdapter } from './stage-adapters.js';
 import { matchedDraftResult, type OfferCopyReceipt } from '../domain/offer-copy.js';
 import { validatePublishScopes, type BatchDraftSnapshot } from '../domain/publish-authorization.js';
+import {
+  isPublishItemTerminal,
+  normalizePublishReceipts,
+} from '../domain/publish-verification.js';
 
 export async function runM5aDraft(
   req: StageRunRequest,
@@ -216,48 +220,151 @@ export async function runM5bPublish(
   for (const { batch, authorization } of validation.scopes) {
     const approvedDraftIds = authorization.draft_ids;
     if (batch.status === 'published') {
-      publishedProducts += approvedDraftIds.length;
+      const existingItems = store.ensurePublishItemResults(
+        job.job_id,
+        batch.batch_id,
+        batch.target_shop_id,
+        approvedDraftIds,
+      );
+      publishedProducts += existingItems.filter(item => item.status === 'published').length;
       continue;
     }
-    const input = {
+
+    let items = store.ensurePublishItemResults(
+      job.job_id,
+      batch.batch_id,
+      batch.target_shop_id,
+      approvedDraftIds,
+    );
+    const needsVerification = items
+      .filter(item => item.status === 'submitted' || item.status === 'unverified')
+      .map(item => item.draft_id);
+    const eligibleToSubmit = items
+      .filter(item => item.status === 'pending' || (item.status === 'failed' && item.retryable))
+      .map(item => item.draft_id);
+
+    const baseInput = {
       jobId: job.job_id,
       batchId: batch.batch_id,
       shopId: batch.supplier_shop_id,
       erp: batch.erp,
-      draftIds: approvedDraftIds,
       ...(batch.target_shop_id ? { targetShopId: batch.target_shop_id } : {}),
     };
-    const submitting = batch.status === 'confirmed';
 
     let detail = '';
-    try {
-      const ids = submitting ? (await web.publishDraftBatch({
-        ...input, beforeSubmit: () => store.updatePublishBatchStatus(batch.batch_id, 'publishing'),
-      })).published_ids : await web.verifyPublished(input);
-      if (ids.some(id => !approvedDraftIds.includes(id))) throw new Error('ERP 核验结果含未审批商品');
-      store.recordVerified(batch.batch_id, ids);
-    } catch (error) {
-      if (submitting && store.getPublishBatch(batch.batch_id)?.status === 'confirmed') {
-        // No submission was attempted. Keep approval and allow a retry of this batch.
-        throw error;
+    if (batch.status === 'publishing' || needsVerification.length > 0) {
+      const toVerify = needsVerification.length > 0
+        ? needsVerification
+        : items.filter(item => !isPublishItemTerminal(item)).map(item => item.draft_id);
+      let verifiedCleanly = false;
+      if (toVerify.length > 0) {
+        try {
+          const rawVerify = await web.verifyPublished({ ...baseInput, draftIds: toVerify });
+          const outcomes = normalizePublishReceipts(toVerify, rawVerify, 'verify');
+          store.applyPublishItemReceipts(job.job_id, batch.batch_id, batch.target_shop_id, outcomes);
+          verifiedCleanly = true;
+        } catch (error) {
+          detail = String(error);
+          store.markSubmittedItemsUnverified(
+            job.job_id,
+            batch.batch_id,
+            toVerify,
+            `核验失败，保持待核实：${detail}`,
+            'erp_verify_list',
+          );
+        }
+      } else {
+        verifiedCleanly = true;
       }
-      detail = String(error);
+
+      if (verifiedCleanly) {
+        items = store.listBatchPublishItemResults(batch.batch_id);
+        const retryIds = items
+          .filter(item => (item.status === 'pending' && item.retryable) || (item.status === 'failed' && item.retryable))
+          .map(item => item.draft_id);
+        if (retryIds.length > 0) {
+          try {
+            const rawSubmit = await web.publishDraftBatch({
+              ...baseInput,
+              draftIds: retryIds,
+              beforeSubmit: () =>
+                store.recordPublishSubmitCheckpoint(job.job_id, batch.batch_id, batch.target_shop_id, retryIds),
+            });
+            const outcomes = normalizePublishReceipts(retryIds, rawSubmit, 'submit');
+            store.applyPublishItemReceipts(job.job_id, batch.batch_id, batch.target_shop_id, outcomes);
+          } catch (error) {
+            detail = String(error);
+            store.markSubmittedItemsUnverified(
+              job.job_id,
+              batch.batch_id,
+              retryIds,
+              `重试提交未收到明确回执，等待核验：${detail}`,
+              'erp_submit_receipt',
+            );
+          }
+        }
+      }
+    } else if (eligibleToSubmit.length > 0) {
+      try {
+        const rawSubmit = await web.publishDraftBatch({
+          ...baseInput,
+          draftIds: eligibleToSubmit,
+          beforeSubmit: () =>
+            store.recordPublishSubmitCheckpoint(job.job_id, batch.batch_id, batch.target_shop_id, eligibleToSubmit),
+        });
+        const outcomes = normalizePublishReceipts(eligibleToSubmit, rawSubmit, 'submit');
+        store.applyPublishItemReceipts(job.job_id, batch.batch_id, batch.target_shop_id, outcomes);
+      } catch (error) {
+        if (store.getPublishBatch(batch.batch_id)?.status === 'confirmed') {
+          // No submission was attempted. Keep approval and allow a retry of this batch.
+          throw error;
+        }
+        detail = String(error);
+        store.markSubmittedItemsUnverified(
+          job.job_id,
+          batch.batch_id,
+          eligibleToSubmit,
+          `点击上架后未收到明确回执，等待核验：${detail}`,
+          'erp_submit_receipt',
+        );
+      }
     }
-    const verified = new Set(store.verifiedIds(batch.batch_id));
-    const missing = approvedDraftIds.filter(id => !verified.has(id));
-    if (missing.length) {
+
+    items = store.listBatchPublishItemResults(batch.batch_id);
+    const published = items.filter(item => item.status === 'published');
+    const terminalFailed = items.filter(item => item.status === 'failed' && !item.retryable);
+    const retryableFailed = items.filter(item => item.status === 'failed' && item.retryable);
+    const unverified = items.filter(item => item.status === 'unverified' || item.status === 'submitted');
+    const pending = items.filter(item => item.status === 'pending');
+
+    if (unverified.length > 0 || pending.length > 0 || retryableFailed.length > 0) {
+      store.refreshPublishReport(job.job_id);
+      const missingIds = [...unverified, ...pending, ...retryableFailed].map(item => item.draft_id);
       return {
         job_id: req.job_id,
         module: req.module,
         step_index: req.step_index,
         status: 'awaiting_reconciliation',
-        summary: { batch_id: batch.batch_id, missing_ids: missing },
-        error_msg: `批次 ${batch.batch_id} 已核验 ${approvedDraftIds.length - missing.length}/${approvedDraftIds.length} 款。待核对：${missing.join('、')}。${detail}`,
+        summary: {
+          batch_id: batch.batch_id,
+          published_count: published.length,
+          failed_count: terminalFailed.length + retryableFailed.length,
+          unverified_count: unverified.length,
+          missing_ids: missingIds,
+        },
+        error_msg: `批次 ${batch.batch_id} 已核验 ${published.length}/${approvedDraftIds.length} 款（明确失败 ${terminalFailed.length + retryableFailed.length} 款，待核实 ${unverified.length + pending.length} 款）。待核对：${missingIds.join('、')}。${detail}`,
       };
     }
-    store.updatePublishBatchStatus(batch.batch_id, 'published');
-    publishedProducts += approvedDraftIds.length;
+
+    store.updatePublishBatchStatus(
+      batch.batch_id,
+      published.length > 0 ? 'published' : 'failed',
+      published.length === 0 ? { error_msg: '批次商品全部明确失败' } : undefined,
+    );
+    publishedProducts += published.length;
   }
+
+  const report = store.refreshPublishReport(job.job_id);
   return {
     job_id: req.job_id,
     step_index: req.step_index,
@@ -267,6 +374,7 @@ export async function runM5bPublish(
       confirmed_by: job.owner_id,
       published_batches: validation.scopes.length,
       published_products: publishedProducts,
+      ...(report && { publish_report_status: report.status }),
     },
   };
 }

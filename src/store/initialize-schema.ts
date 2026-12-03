@@ -34,6 +34,9 @@ export function initializeSchema(db: DatabaseSync, schema: string): void {
     const hadPublishAuthorizations = Boolean(
       db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='publish_authorizations'").get(),
     );
+    const hadPublishItemResults = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='publish_item_results'").get(),
+    );
     db.exec(schema);
     if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='publish_policy'").get()) {
       db.exec("ALTER TABLE jobs ADD COLUMN publish_policy TEXT CHECK (publish_policy IN ('draft_only', 'manual_review'))");
@@ -111,6 +114,63 @@ export function initializeSchema(db: DatabaseSync, schema: string): void {
           row.confirmed_by ?? 'legacy',
           row.confirmed_at,
         );
+      }
+    }
+    if (!hadPublishItemResults) {
+      const legacyScopes = db.prepare(`
+        SELECT a.batch_id, a.job_id, a.target_shop_id, a.draft_ids_json, b.status AS batch_status
+        FROM publish_authorizations a
+        JOIN publish_batches b ON b.batch_id = a.batch_id
+        WHERE b.status <> 'cancelled'
+      `).all() as Array<{
+        batch_id: string;
+        job_id: string;
+        target_shop_id: string | null;
+        draft_ids_json: string;
+        batch_status: string;
+      }>;
+      const isVerifiedStmt = db.prepare('SELECT 1 FROM verified_publications WHERE batch_id = ? AND draft_id = ?');
+      const insertItem = db.prepare(`
+        INSERT OR IGNORE INTO publish_item_results (
+          batch_id, job_id, draft_id, target_shop_id, status, douyin_product_id,
+          retryable, evidence_source, evidence_detail
+        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+      `);
+      for (const scope of legacyScopes) {
+        let draftIds: string[] = [];
+        try {
+          const parsed = JSON.parse(scope.draft_ids_json);
+          if (Array.isArray(parsed)) {
+            draftIds = parsed.filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+          }
+        } catch {
+          draftIds = [];
+        }
+        for (const draftId of draftIds) {
+          const verified = scope.batch_status === 'published' || Boolean(isVerifiedStmt.get(scope.batch_id, draftId));
+          const status = verified ? 'published' : scope.batch_status === 'publishing' ? 'unverified' : 'pending';
+          const douyinProductId = verified ? draftId : null;
+          const evidenceSource = verified
+            ? 'legacy_verified'
+            : scope.batch_status === 'publishing'
+              ? 'pre_submit_checkpoint'
+              : null;
+          const evidenceDetail = verified
+            ? '历史已核验上架记录'
+            : scope.batch_status === 'publishing'
+              ? '历史提交中批次，待核验'
+              : null;
+          insertItem.run(
+            scope.batch_id,
+            scope.job_id,
+            draftId,
+            scope.target_shop_id,
+            status,
+            douyinProductId,
+            evidenceSource,
+            evidenceDetail,
+          );
+        }
       }
     }
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='stage_result_outbox'").get()) {

@@ -8,6 +8,21 @@ export type {
   PublishScopeGrant,
   ScopeDrift,
 } from './domain/publish-authorization.js';
+export type {
+  NormalizedPublishItemOutcome,
+  PublishBatchExecutionResult,
+  PublishCheckpointRecord,
+  PublishItemEvidenceSource,
+  PublishItemReceipt,
+  PublishItemRecord,
+  PublishItemStatus,
+  PublishReport,
+  PublishReportBatchSummary,
+  PublishReportCounts,
+  PublishReportItem,
+  PublishReportShopSummary,
+  VerifyPublishedResult,
+} from './domain/publish-verification.js';
 
 export type StageName =
   | 'M1_Discover'

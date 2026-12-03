@@ -432,6 +432,100 @@ function parseBatchScopeInfo(batch: Detail['batches'][number], data: Detail) {
   return { draftIds, targetShopId, shopName, itemLabels };
 }
 
+const evidenceSourceLabels: Record<string, string> = {
+  pre_submit_checkpoint: '提交检查点',
+  erp_submit_receipt: 'ERP 提交回执',
+  erp_verify_list: '抖店已上架列表',
+  erp_explicit_failure: '抖店明确失败回执',
+  manual_reconciliation: '看板人工对账',
+  legacy_verified: '历史核验记录',
+};
+
+function formatItemEvidence(item: Detail['publish_items'][number] | NonNullable<Detail['publish_report']>['items'][number]) {
+  const sourceLabel = item.evidence_source ? evidenceSourceLabels[item.evidence_source] ?? item.evidence_source : '';
+  const detail = item.evidence_detail ?? '';
+  const pieces = [sourceLabel, detail].filter(Boolean).map(text => e(text));
+  if (!pieces.length) return '—';
+  return pieces.join('：');
+}
+
+function publishReportPanel(data: Detail) {
+  const publishReport = data.publish_report;
+  if (!publishReport) return '';
+  const badgeHtml = publishReport.status === 'finalized'
+    ? '<span class="badge text-bg-success">已定稿</span>'
+    : '<span class="badge text-bg-warning">过程结果</span>';
+  const batchSummaryRows = publishReport.batches.map(batch => `<tr>
+    <td class="text-nowrap font-monospace">${e(batch.target_shop_id ?? '—')}</td>
+    <th scope="row" class="text-nowrap font-monospace">${e(batch.batch_id)}</th>
+    <td class="text-nowrap">${e(batch.supplier_shop_name)}</td>
+    <td class="text-nowrap">${e(batchStatuses[batch.status] ?? batch.status)}</td>
+    <td class="num">${batch.counts.total}</td>
+    <td class="num">${batch.counts.published}</td>
+    <td class="num">${batch.counts.failed}</td>
+    <td class="num">${batch.counts.unverified + batch.counts.pending}</td>
+  </tr>`);
+
+  const publishedItems = publishReport.items.filter(item => item.status === 'published');
+  const failedItems = publishReport.items.filter(item => item.status === 'failed');
+  const unverifiedItems = publishReport.items.filter(
+    item => item.status === 'unverified' || item.status === 'submitted' || item.status === 'pending',
+  );
+
+  const publishedRows = publishedItems.map(item => `<tr>
+    <th scope="row" class="text-nowrap font-monospace">${e(item.draft_id)}</th>
+    <td class="text-nowrap font-monospace">${e(item.target_shop_id ?? '—')}</td>
+    <td class="text-nowrap font-monospace">${e(item.batch_id)}</td>
+    <td class="text-nowrap font-monospace">${e(item.douyin_product_id ?? item.draft_id)}</td>
+    <td>${formatItemEvidence(item)}</td>
+  </tr>`);
+  const failedRows = failedItems.map(item => `<tr>
+    <th scope="row" class="text-nowrap font-monospace">${e(item.draft_id)}</th>
+    <td class="text-nowrap font-monospace">${e(item.target_shop_id ?? '—')}</td>
+    <td class="text-nowrap font-monospace">${e(item.batch_id)}</td>
+    <td>${e(item.failure_reason ?? '未知原因')}</td>
+    <td class="text-nowrap">${item.retryable ? '允许重试' : '不可重提'}</td>
+    <td>${formatItemEvidence(item)}</td>
+  </tr>`);
+  const pendingStatusLabels: Record<string, string> = {
+    pending: '待提交',
+    submitted: '已提交待核验',
+    unverified: '待核实',
+  };
+  const unverifiedRows = unverifiedItems.map(item => `<tr>
+    <th scope="row" class="text-nowrap font-monospace">${e(item.draft_id)}</th>
+    <td class="text-nowrap font-monospace">${e(item.target_shop_id ?? '—')}</td>
+    <td class="text-nowrap font-monospace">${e(item.batch_id)}</td>
+    <td class="text-nowrap">${e(pendingStatusLabels[item.status] ?? item.status)}</td>
+    <td>${formatItemEvidence(item)}</td>
+  </tr>`);
+
+  const groupSection = (title: string, headers: string[], rows: string[]) => rows.length
+    ? `<div class="mt-3"><h3 class="px-3 mb-2">${e(title)}</h3>${table(title, headers, rows)}</div>`
+    : '';
+
+  return `<section class="panel" aria-labelledby="publish-report-title">
+    <div class="panel-header">
+      <h2 id="publish-report-title">上架结果报表</h2>
+      ${badgeHtml}
+    </div>
+    <div class="px-3 pb-3">
+      <dl class="metadata mb-0">
+        <div><dt>授权商品总数</dt><dd class="num">${publishReport.counts.total}</dd></div>
+        <div><dt>已核实上架</dt><dd class="num">${publishReport.counts.published}</dd></div>
+        <div><dt>明确失败</dt><dd class="num">${publishReport.counts.failed}</dd></div>
+        <div><dt>待核实</dt><dd class="num">${publishReport.counts.unverified + publishReport.counts.pending}</dd></div>
+        ${publishReport.counts.pending > 0 ? `<div><dt>其中待提交</dt><dd class="num">${publishReport.counts.pending}</dd></div>` : ''}
+        ${publishReport.finalized_at ? `<div><dt>定稿时间</dt><dd>${time(publishReport.finalized_at)}</dd></div>` : ''}
+      </dl>
+    </div>
+    ${batchSummaryRows.length ? table('按目标店铺和铺货批次汇总', ['目标店铺', '铺货批次', '供货店铺', '批次状态', '授权总数', '已上架', '明确失败', '待核实'], batchSummaryRows) : ''}
+    ${groupSection(`已核实上架（${publishedItems.length} 件）`, ['草稿商品 ID', '目标店铺', '铺货批次', '实际抖店商品 ID', '核验依据'], publishedRows)}
+    ${groupSection(`明确失败（${failedItems.length} 件）`, ['草稿商品 ID', '目标店铺', '铺货批次', '未上架原因', '重提状态', '核验依据'], failedRows)}
+    ${groupSection(`待核实（${unverifiedItems.length} 件）`, ['草稿商品 ID', '目标店铺', '铺货批次', '当前状态', '核验依据'], unverifiedRows)}
+  </section>`;
+}
+
 function actionForm(job: JobRecord, action: string, label: string, params: Record<string, unknown> = {},
   { secondary = false, confirmation = '' } = {}) {
   return `<form method="post" action="${detailUrl(job.job_id)}/action" aria-label="${e(label)}" data-submit-lock>
@@ -780,6 +874,7 @@ export function detailPage(data: Detail, options: {
       ${table('逐商品复制回执', ['1688 商品 ID', '复制结果', '抖店商品 ID', '说明'], copyRows)}</section>` : ''}
     ${batchRows.length ? `<section class="panel" aria-labelledby="batch-title"><h2 class="section-title" id="batch-title">草稿与上架批次</h2>
       ${table('草稿与上架批次', ['铺货批次', '目标店铺', '供货店铺', '状态', '草稿商品', '已授权商品', '核验上架'], batchRows)}</section>` : ''}
+    ${publishReportPanel(data)}
     <section class="panel" aria-labelledby="logs-title"><h2 class="section-title" id="logs-title">阶段记录</h2>
       ${stageRows.length ? table('阶段记录', ['阶段', '状态', '时间', '执行用时', '设备等待', '记录'], stageRows)
         : '<p class="empty mb-0">任务启动后会在这里记录阶段结果与用时。</p>'}

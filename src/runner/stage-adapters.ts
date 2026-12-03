@@ -3,6 +3,7 @@ import type { PddPriceCandidate } from '../domain/floor-price.js';
 import type { Alibaba1688ShopCandidate } from '../domain/sourcing-1688.js';
 import type { StageName } from '../types.js';
 import type { OfferCopyReceipt } from '../domain/offer-copy.js';
+import type { PublishBatchExecutionResult, VerifyPublishedResult } from '../domain/publish-verification.js';
 
 export const ANDROID_SCREEN_ASLEEP_MESSAGE = 'Android 屏幕处于休眠，请唤醒并解锁设备后重试';
 export type ManualPauseReason = 'login_required' | 'security_verification' | 'android_unlock_required';
@@ -107,6 +108,6 @@ export interface WebAutomationAdapter {
     beforeSave: () => void;
   }): Promise<OfferCopyReceipt[]>;
 
-  publishDraftBatch(input: PublishInput & { beforeSubmit(): void }): Promise<{ published_ids: string[] }>;
-  verifyPublished(input: PublishInput): Promise<string[]>;
+  publishDraftBatch(input: PublishInput & { beforeSubmit(): void }): Promise<PublishBatchExecutionResult>;
+  verifyPublished(input: PublishInput): Promise<VerifyPublishedResult>;
 }

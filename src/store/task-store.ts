@@ -13,6 +13,16 @@ import {
   type PublishScopeGrant,
   type ScopeDrift,
 } from '../domain/publish-authorization.js';
+import {
+  buildPublishReport,
+  isPublishItemTerminal,
+  type NormalizedPublishItemOutcome,
+  type PublishCheckpointRecord,
+  type PublishItemEvidenceSource,
+  type PublishItemRecord,
+  type PublishItemStatus,
+  type PublishReport,
+} from '../domain/publish-verification.js';
 import { resolvePublishPolicy } from '../domain/publish-policy.js';
 import { stageDevice, type StageDevice } from '../domain/stage-device.js';
 import { DISCOVERY_TIMEOUT_MESSAGE, MAX_DISCOVERY_MINUTES, type DiscoveryEvent, type DiscoveryProgress } from '../domain/discovery-progress.js';
@@ -82,6 +92,7 @@ export class TaskStore {
         "SELECT 1 FROM jobs WHERE status NOT IN ('done','cancelled') LIMIT 1"
       ).get()) throw new Error(`数据库中仍有 ${previous.value} 模式的未结束或可重试任务，请使用对应模式或另一 DB_PATH`);
       store.db.prepare("INSERT OR REPLACE INTO worker_settings VALUES('execution_mode',?)").run(mode);
+      store.releaseInterruptedPublishExecutions();
       store.workerLock = lock;
       return store;
     } catch (error) {
@@ -174,6 +185,9 @@ export class TaskStore {
       job, items, batches,
       publish_authorizations: this.listJobPublishAuthorizations(jobId),
       publish_scope_drifts: this.detectPublishScopeDrifts(jobId),
+      publish_checkpoints: this.listJobPublishCheckpoints(jobId),
+      publish_items: this.listJobPublishItemResults(jobId),
+      publish_report: this.getPublishReport(jobId),
       draft_report: this.getDraftReport(jobId),
       pause: this.currentPauseDetails(job),
       failure_id: this.currentFailureId(job),
@@ -311,6 +325,382 @@ export class TaskStore {
       authorized_at: row.authorized_at,
       updated_at: row.updated_at,
     };
+  }
+
+  private mapPublishCheckpointRow(row: {
+    batch_id: string;
+    job_id: string;
+    target_shop_id: string | null;
+    draft_ids_json: string;
+    attempt_no: number;
+    created_at: string;
+    updated_at: string;
+  }): PublishCheckpointRecord {
+    return {
+      batch_id: row.batch_id,
+      job_id: row.job_id,
+      target_shop_id: row.target_shop_id,
+      draft_ids: JSON.parse(row.draft_ids_json) as string[],
+      attempt_no: Number(row.attempt_no),
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    };
+  }
+
+  listJobPublishCheckpoints(jobId: string): PublishCheckpointRecord[] {
+    const rows = this.db.prepare(
+      'SELECT * FROM publish_checkpoints WHERE job_id = ? ORDER BY rowid ASC',
+    ).all(jobId) as Array<{
+      batch_id: string;
+      job_id: string;
+      target_shop_id: string | null;
+      draft_ids_json: string;
+      attempt_no: number;
+      created_at: string;
+      updated_at: string;
+    }>;
+    return rows.map(row => this.mapPublishCheckpointRow(row));
+  }
+
+  getPublishCheckpoint(batchId: string): PublishCheckpointRecord | null {
+    const row = this.db.prepare('SELECT * FROM publish_checkpoints WHERE batch_id = ?').get(batchId) as {
+      batch_id: string;
+      job_id: string;
+      target_shop_id: string | null;
+      draft_ids_json: string;
+      attempt_no: number;
+      created_at: string;
+      updated_at: string;
+    } | undefined;
+    return row ? this.mapPublishCheckpointRow(row) : null;
+  }
+
+  private mapPublishItemRow(row: {
+    batch_id: string;
+    job_id: string;
+    draft_id: string;
+    target_shop_id: string | null;
+    status: PublishItemStatus;
+    douyin_product_id: string | null;
+    failure_reason: string | null;
+    retryable: number;
+    evidence_source: PublishItemEvidenceSource | null;
+    evidence_detail: string | null;
+    reconciled_by: string | null;
+    reconciled_at: string | null;
+    updated_at: string;
+  }): PublishItemRecord {
+    return {
+      batch_id: row.batch_id,
+      job_id: row.job_id,
+      draft_id: row.draft_id,
+      target_shop_id: row.target_shop_id,
+      status: row.status,
+      douyin_product_id: row.douyin_product_id,
+      failure_reason: row.failure_reason,
+      retryable: Boolean(row.retryable),
+      evidence_source: row.evidence_source,
+      evidence_detail: row.evidence_detail,
+      reconciled_by: row.reconciled_by,
+      reconciled_at: row.reconciled_at,
+      updated_at: row.updated_at,
+    };
+  }
+
+  listJobPublishItemResults(jobId: string): PublishItemRecord[] {
+    const rows = this.db.prepare(
+      'SELECT * FROM publish_item_results WHERE job_id = ? ORDER BY rowid ASC',
+    ).all(jobId) as Array<{
+      batch_id: string;
+      job_id: string;
+      draft_id: string;
+      target_shop_id: string | null;
+      status: PublishItemStatus;
+      douyin_product_id: string | null;
+      failure_reason: string | null;
+      retryable: number;
+      evidence_source: PublishItemEvidenceSource | null;
+      evidence_detail: string | null;
+      reconciled_by: string | null;
+      reconciled_at: string | null;
+      updated_at: string;
+    }>;
+    return rows.map(row => this.mapPublishItemRow(row));
+  }
+
+  listBatchPublishItemResults(batchId: string): PublishItemRecord[] {
+    const rows = this.db.prepare(
+      'SELECT * FROM publish_item_results WHERE batch_id = ? ORDER BY rowid ASC',
+    ).all(batchId) as Array<{
+      batch_id: string;
+      job_id: string;
+      draft_id: string;
+      target_shop_id: string | null;
+      status: PublishItemStatus;
+      douyin_product_id: string | null;
+      failure_reason: string | null;
+      retryable: number;
+      evidence_source: PublishItemEvidenceSource | null;
+      evidence_detail: string | null;
+      reconciled_by: string | null;
+      reconciled_at: string | null;
+      updated_at: string;
+    }>;
+    return rows.map(row => this.mapPublishItemRow(row));
+  }
+
+  private ensurePublishItemRows(
+    jobId: string,
+    batchId: string,
+    targetShopId: string | null,
+    draftIds: readonly string[],
+  ): PublishItemRecord[] {
+    const verifiedSet = new Set(this.verifiedIds(batchId));
+    const existing = this.listBatchPublishItemResults(batchId);
+    const allowed = new Set(draftIds);
+    const deleteRemoved = this.db.prepare('DELETE FROM publish_item_results WHERE batch_id = ? AND draft_id = ?');
+    for (const row of existing) {
+      if (!allowed.has(row.draft_id)) {
+        deleteRemoved.run(batchId, row.draft_id);
+      }
+    }
+    this.db.prepare(`
+      UPDATE publish_item_results
+      SET target_shop_id = ?, updated_at = datetime('now')
+      WHERE batch_id = ? AND target_shop_id IS NOT ?
+    `).run(targetShopId, batchId, targetShopId);
+
+    const insertMissing = this.db.prepare(`
+      INSERT OR IGNORE INTO publish_item_results (
+        batch_id, job_id, draft_id, target_shop_id, status, douyin_product_id,
+        retryable, evidence_source, evidence_detail
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+    `);
+    const syncVerified = this.db.prepare(`
+      UPDATE publish_item_results
+      SET status = 'published',
+          douyin_product_id = COALESCE(douyin_product_id, ?),
+          failure_reason = NULL,
+          retryable = 0,
+          evidence_source = COALESCE(evidence_source, 'legacy_verified'),
+          evidence_detail = COALESCE(evidence_detail, '已核验上架记录'),
+          updated_at = datetime('now')
+      WHERE batch_id = ? AND draft_id = ? AND status IN ('pending', 'submitted', 'unverified')
+    `);
+    for (const draftId of draftIds) {
+      const isVerified = verifiedSet.has(draftId);
+      insertMissing.run(
+        batchId,
+        jobId,
+        draftId,
+        targetShopId,
+        isVerified ? 'published' : 'pending',
+        isVerified ? draftId : null,
+        isVerified ? 'legacy_verified' : null,
+        isVerified ? '已核验上架记录' : null,
+      );
+      if (isVerified) {
+        syncVerified.run(draftId, batchId, draftId);
+      }
+    }
+    return this.listBatchPublishItemResults(batchId);
+  }
+
+  ensurePublishItemResults(
+    jobId: string,
+    batchId: string,
+    targetShopId: string | null,
+    draftIds: readonly string[],
+  ): PublishItemRecord[] {
+    return this.withTransaction(() => {
+      const rows = this.ensurePublishItemRows(jobId, batchId, targetShopId, draftIds);
+      this.refreshPublishReportRow(jobId);
+      return rows;
+    });
+  }
+
+  recordPublishSubmitCheckpoint(
+    jobId: string,
+    batchId: string,
+    targetShopId: string | null,
+    draftIds: readonly string[],
+  ): void {
+    this.withTransaction(() => {
+      const auth = this.getPublishAuthorization(batchId);
+      this.ensurePublishItemRows(jobId, batchId, targetShopId, auth?.draft_ids ?? draftIds);
+      this.db.prepare(`
+        UPDATE publish_batches SET status = 'publishing', error_msg = NULL, updated_at = datetime('now')
+        WHERE batch_id = ?
+      `).run(batchId);
+      this.db.prepare(`
+        INSERT INTO publish_checkpoints (
+          batch_id, job_id, target_shop_id, draft_ids_json, attempt_no, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 1, datetime('now'), datetime('now'))
+        ON CONFLICT(batch_id) DO UPDATE SET
+          target_shop_id = excluded.target_shop_id,
+          draft_ids_json = excluded.draft_ids_json,
+          attempt_no = publish_checkpoints.attempt_no + 1,
+          updated_at = datetime('now')
+      `).run(batchId, jobId, targetShopId, JSON.stringify(draftIds));
+      const markSubmitted = this.db.prepare(`
+        UPDATE publish_item_results
+        SET status = 'submitted',
+            failure_reason = NULL,
+            retryable = 0,
+            evidence_source = 'pre_submit_checkpoint',
+            evidence_detail = '已在触发抖店提交前保存检查点，等待核验结果。',
+            updated_at = datetime('now')
+        WHERE batch_id = ? AND draft_id = ? AND status <> 'published'
+      `);
+      for (const draftId of draftIds) {
+        markSubmitted.run(batchId, draftId);
+      }
+      this.refreshPublishReportRow(jobId);
+    });
+  }
+
+  applyPublishItemReceipts(
+    jobId: string,
+    batchId: string,
+    targetShopId: string | null,
+    outcomes: readonly NormalizedPublishItemOutcome[],
+  ): void {
+    this.withTransaction(() => {
+      const upsert = this.db.prepare(`
+        INSERT INTO publish_item_results (
+          batch_id, job_id, draft_id, target_shop_id, status, douyin_product_id,
+          failure_reason, retryable, evidence_source, evidence_detail, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(batch_id, draft_id) DO UPDATE SET
+          target_shop_id = excluded.target_shop_id,
+          status = CASE WHEN publish_item_results.status = 'published' THEN 'published' ELSE excluded.status END,
+          douyin_product_id = CASE
+            WHEN publish_item_results.status = 'published' THEN COALESCE(publish_item_results.douyin_product_id, excluded.douyin_product_id)
+            ELSE excluded.douyin_product_id
+          END,
+          failure_reason = CASE WHEN publish_item_results.status = 'published' THEN NULL ELSE excluded.failure_reason END,
+          retryable = CASE WHEN publish_item_results.status = 'published' THEN 0 ELSE excluded.retryable END,
+          evidence_source = CASE
+            WHEN publish_item_results.status = 'published' THEN COALESCE(publish_item_results.evidence_source, excluded.evidence_source)
+            ELSE excluded.evidence_source
+          END,
+          evidence_detail = CASE
+            WHEN publish_item_results.status = 'published' THEN COALESCE(publish_item_results.evidence_detail, excluded.evidence_detail)
+            ELSE excluded.evidence_detail
+          END,
+          updated_at = datetime('now')
+      `);
+      const insertVerified = this.db.prepare('INSERT OR IGNORE INTO verified_publications VALUES(?, ?)');
+      for (const outcome of outcomes) {
+        upsert.run(
+          batchId,
+          jobId,
+          outcome.draft_id,
+          targetShopId,
+          outcome.status,
+          outcome.douyin_product_id,
+          outcome.failure_reason,
+          outcome.retryable ? 1 : 0,
+          outcome.evidence_source,
+          outcome.evidence_detail,
+        );
+        if (outcome.status === 'published') {
+          insertVerified.run(batchId, outcome.draft_id);
+        }
+      }
+      this.refreshPublishReportRow(jobId);
+    });
+  }
+
+  markSubmittedItemsUnverified(
+    jobId: string,
+    batchId: string,
+    draftIds: readonly string[],
+    detail: string,
+    source: PublishItemEvidenceSource,
+  ): void {
+    this.withTransaction(() => {
+      const stmt = this.db.prepare(`
+        UPDATE publish_item_results
+        SET status = 'unverified',
+            retryable = 0,
+            evidence_source = ?,
+            evidence_detail = ?,
+            updated_at = datetime('now')
+        WHERE batch_id = ? AND draft_id = ? AND status IN ('submitted', 'unverified', 'pending')
+      `);
+      for (const draftId of draftIds) {
+        stmt.run(source, detail, batchId, draftId);
+      }
+      this.refreshPublishReportRow(jobId);
+    });
+  }
+
+  private refreshPublishReportRow(jobId: string): PublishReport | null {
+    const authorizations = this.listJobPublishAuthorizations(jobId);
+    const authByBatch = new Map(authorizations.map(auth => [auth.batch_id, auth]));
+    const scopedBatches = this.listJobPublishBatches(jobId)
+      .filter(batch => batch.status !== 'cancelled' && authByBatch.has(batch.batch_id));
+    if (scopedBatches.length === 0) {
+      this.db.prepare('DELETE FROM publish_reports WHERE job_id = ?').run(jobId);
+      return null;
+    }
+    const existing = this.db.prepare('SELECT finalized_at FROM publish_reports WHERE job_id = ?').get(jobId) as {
+      finalized_at: string | null;
+    } | undefined;
+    const report = buildPublishReport({
+      job_id: jobId,
+      batches: scopedBatches.map(batch => ({
+        batch,
+        authorization: authByBatch.get(batch.batch_id)!,
+        supplier_shop_name: this.getSupplierShop(batch.supplier_shop_id)?.shop_name ?? batch.supplier_shop_id,
+        items: this.listBatchPublishItemResults(batch.batch_id),
+      })),
+      existingFinalizedAt: existing?.finalized_at ?? null,
+    });
+    this.db.prepare(`
+      INSERT INTO publish_reports (job_id, status, report_json, finalized_at, updated_at)
+      VALUES (?, ?, ?, ?, datetime('now'))
+      ON CONFLICT(job_id) DO UPDATE SET
+        status = excluded.status,
+        report_json = excluded.report_json,
+        finalized_at = excluded.finalized_at,
+        updated_at = datetime('now')
+    `).run(jobId, report.status, JSON.stringify(report), report.finalized_at);
+    return report;
+  }
+
+  refreshPublishReport(jobId: string): PublishReport | null {
+    return this.withTransaction(() => this.refreshPublishReportRow(jobId));
+  }
+
+  getPublishReport(jobId: string): PublishReport | null {
+    const authorizations = this.listJobPublishAuthorizations(jobId);
+    if (!authorizations.length) return null;
+    const row = this.db.prepare('SELECT report_json FROM publish_reports WHERE job_id = ?').get(jobId) as {
+      report_json: string;
+    } | undefined;
+    if (row) {
+      try {
+        return JSON.parse(row.report_json) as PublishReport;
+      } catch {
+        // Recompute corrupted snapshot cleanly.
+      }
+    }
+    return this.refreshPublishReport(jobId);
+  }
+
+  releaseInterruptedPublishExecutions(): number {
+    const res = this.db.prepare(`
+      UPDATE stage_executions
+      SET claimed_at = NULL
+      WHERE result_json IS NULL
+        AND claimed_at IS NOT NULL
+        AND execution_id IN (
+          SELECT id FROM job_step_logs WHERE module_name = 'M5b_Publish'
+        )
+    `).run();
+    return Number(res.changes ?? 0);
   }
 
   private batchSnapshot(batch: PublishBatchRecord): BatchDraftSnapshot | null {
@@ -493,10 +883,15 @@ export class TaskStore {
         WHERE batch_id = ? AND status IN ('drafted', 'confirmed')
       `);
       const deleteAuth = this.db.prepare('DELETE FROM publish_authorizations WHERE batch_id = ?');
+      const deleteItems = this.db.prepare('DELETE FROM publish_item_results WHERE batch_id = ?');
+      const deleteCheckpoint = this.db.prepare('DELETE FROM publish_checkpoints WHERE batch_id = ?');
       for (const batch of plan.eligible) {
         cancelBatch.run(batch.batch_id);
         deleteAuth.run(batch.batch_id);
+        deleteItems.run(batch.batch_id);
+        deleteCheckpoint.run(batch.batch_id);
       }
+      this.db.prepare('DELETE FROM publish_reports WHERE job_id = ?').run(jobId);
       this.updateJobStatus(jobId, 'done', { error_msg: null });
       return true;
     }
@@ -533,6 +928,8 @@ export class TaskStore {
         updated_at = datetime('now')
     `);
     const deleteAuth = this.db.prepare('DELETE FROM publish_authorizations WHERE batch_id = ?');
+    const deleteItems = this.db.prepare('DELETE FROM publish_item_results WHERE batch_id = ?');
+    const deleteCheckpoint = this.db.prepare('DELETE FROM publish_checkpoints WHERE batch_id = ?');
     for (const entry of plan.approved) {
       confirmBatch.run(operator, entry.batch.batch_id);
       upsertAuth.run(
@@ -548,7 +945,10 @@ export class TaskStore {
     for (const batch of plan.cancelled) {
       cancelBatch.run(batch.batch_id);
       deleteAuth.run(batch.batch_id);
+      deleteItems.run(batch.batch_id);
+      deleteCheckpoint.run(batch.batch_id);
     }
+    this.refreshPublishReportRow(jobId);
 
     const latestLog = this.db.prepare(
       'SELECT step_index, module_name, status FROM job_step_logs WHERE job_id = ? ORDER BY id DESC LIMIT 1',
@@ -618,12 +1018,29 @@ export class TaskStore {
             ? '设备忙碌，任务已排队。' : '继续执行暂停的阶段。';
           break;
         }
-        case 'reconcile_publish':
+        case 'reconcile_publish': {
           if (job.status !== 'awaiting_reconciliation' || job.current_step !== job.pipeline.length ||
               typeof args.review_id !== 'number' || this.latestLogId(job.job_id) !== args.review_id) return false;
+          const latest = this.db.prepare(
+            'SELECT step_index, module_name, status FROM job_step_logs WHERE job_id = ? ORDER BY id DESC LIMIT 1',
+          ).get(job.job_id) as { step_index: number; module_name: string; status: string } | undefined;
+          if (
+            this.executionAtStage(job.job_id, job.pipeline.length, 'M5b_Publish') ||
+            (latest?.step_index === job.pipeline.length &&
+              latest.module_name === 'M5b_Publish' &&
+              latest.status !== 'resumed')
+          ) {
+            this.appendStepLog({
+              job_id: job.job_id,
+              step_index: job.pipeline.length,
+              module_name: 'M5b_Publish',
+              status: 'resumed',
+            });
+          }
           this.enqueueOrStart(job.job_id);
           line = '重新核对 ERP 上架结果。';
           break;
+        }
         case 'confirm_publish':
         case 'keep_draft_only': {
           const ids = args.batch_ids;
@@ -901,7 +1318,23 @@ export class TaskStore {
   recordVerified(batchId: string, ids: string[]): void {
     this.withTransaction(() => {
       const insert = this.db.prepare('INSERT OR IGNORE INTO verified_publications VALUES(?,?)');
-      for (const id of ids) insert.run(batchId, id);
+      const syncItem = this.db.prepare(`
+        UPDATE publish_item_results
+        SET status = 'published',
+            douyin_product_id = COALESCE(douyin_product_id, ?),
+            failure_reason = NULL,
+            retryable = 0,
+            evidence_source = COALESCE(evidence_source, 'legacy_verified'),
+            evidence_detail = COALESCE(evidence_detail, '已核验上架记录'),
+            updated_at = datetime('now')
+        WHERE batch_id = ? AND draft_id = ? AND status <> 'published'
+      `);
+      for (const id of ids) {
+        insert.run(batchId, id);
+        syncItem.run(id, batchId, id);
+      }
+      const batch = this.getPublishBatch(batchId);
+      if (batch) this.refreshPublishReportRow(batch.job_id);
     });
   }
 
@@ -1246,9 +1679,26 @@ export class TaskStore {
       if (result.status === 'done' && result.module === 'M5b_Publish') {
         const activeBatches = this.listJobPublishBatches(job.job_id).filter(batch => batch.status !== 'cancelled');
         const authByBatch = new Map(this.listJobPublishAuthorizations(job.job_id).map(auth => [auth.batch_id, auth]));
-        if (!activeBatches.length || activeBatches.some(batch => batch.status !== 'published' || !authByBatch.has(batch.batch_id))) {
+        const isBatchFinalized = (batch: PublishBatchRecord) => {
+          const auth = authByBatch.get(batch.batch_id);
+          if (!auth) return false;
+          const itemRows = this.listBatchPublishItemResults(batch.batch_id);
+          if (batch.status === 'published') {
+            return itemRows.length === 0 || itemRows.every(isPublishItemTerminal);
+          }
+          if (batch.status === 'failed') {
+            return itemRows.length >= auth.draft_ids.length &&
+              auth.draft_ids.every(id => {
+                const row = itemRows.find(item => item.draft_id === id);
+                return Boolean(row && isPublishItemTerminal(row));
+              });
+          }
+          return false;
+        };
+        if (!activeBatches.length || activeBatches.some(batch => !isBatchFinalized(batch))) {
           throw new Error('存在未核验的发布批次');
         }
+        this.refreshPublishReportRow(job.job_id);
       }
       const logId = this.appendStepLog({
         job_id: result.job_id, step_index: result.step_index, module_name: result.module,

@@ -37,6 +37,7 @@ export function createApp(store: TaskStore, runner: DeviceRunner, options: Worke
   const token = Buffer.from(rawToken);
   const mock = options.mock ?? EXECUTION_MODE === 'mock';
   const publishEnabled = options.publishEnabled ?? true;
+  store.releaseInterruptedPublishExecutions();
   const dashboardEnabled = options.dashboardEnabled ?? process.env.DASHBOARD_ENABLED !== 'false';
   const agyBridgeEnabled = options.agyBridgeEnabled ?? process.env.AGY_BRIDGE_ENABLED !== 'false';
   const agyBridgeToken = options.agyBridgeToken ?? process.env.AGY_BRIDGE_TOKEN ?? options.token ?? process.env.INTERNAL_API_TOKEN ?? '';
