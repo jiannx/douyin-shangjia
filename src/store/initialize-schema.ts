@@ -24,11 +24,17 @@ export function initializeSchema(db: DatabaseSync, schema: string): void {
             sender_open_id, raw_prompt, pipeline_json, current_step, status, error_msg, created_at, updated_at FROM jobs ORDER BY rowid;
         `);
       } else {
-        db.exec('INSERT INTO jobs_migrated SELECT * FROM jobs ORDER BY rowid');
+        db.exec(`INSERT INTO jobs_migrated(job_id, source, owner_id, raw_prompt, pipeline_json, current_step, status,
+          error_msg, created_at, updated_at)
+          SELECT job_id, source, owner_id, raw_prompt, pipeline_json, current_step, status,
+            error_msg, created_at, updated_at FROM jobs ORDER BY rowid`);
       }
       db.exec('DROP TABLE jobs; ALTER TABLE jobs_migrated RENAME TO jobs');
     }
     db.exec(schema);
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='publish_policy'").get()) {
+      db.exec("ALTER TABLE jobs ADD COLUMN publish_policy TEXT CHECK (publish_policy IN ('draft_only', 'manual_review'))");
+    }
     if (!db.prepare("SELECT 1 FROM pragma_table_info('candidate_items') WHERE name='source_1688_offer_id'").get()) {
       db.exec('ALTER TABLE candidate_items ADD COLUMN source_1688_offer_id TEXT');
     }

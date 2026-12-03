@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { randomUUID } from 'node:crypto';
 import { requireInternalToken } from '../src/internal-token.js';
+import type { DraftReport } from '../src/types.js';
 
 const workerPort = process.env.WORKER_PORT ?? '3100';
 const n8nPort = process.env.N8N_HOST_PORT ?? '5678';
@@ -16,8 +17,10 @@ interface JobDetail {
     current_step: number;
     error_msg: string | null;
     pipeline: Array<{ module: string; params: Record<string, unknown> }>;
+    publish_policy: 'draft_only' | 'manual_review' | null;
   };
   steps: Array<{ module_name: string; status: string }>;
+  draft_report: DraftReport | null;
 }
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<{ status: number; data: T }> {
@@ -77,6 +80,8 @@ async function run() {
     '完整主调度流到达草稿审批',
   );
   assert(stagesRun(fullDetail).join() === 'M1_Discover,M2_PriceCheck,M3_Sourcing,M4_Enrich,M5a_Draft', '完整流按配置顺序各执行一次');
+  assert(fullDetail.job.publish_policy === 'manual_review', '完整流默认等待人工审批');
+  assert(fullDetail.draft_report?.draft_success_count === 30, '审批前可读取草稿汇总报告');
   console.log(`      ✓ 完整流通过 (job_id=${fullJobId}, status=${fullDetail.job.status})`);
 
   console.log('[E2E] 跳步组合流（M1 → M3 → M4）...');
@@ -102,27 +107,18 @@ async function run() {
   const dashboard = await fetch(`${WORKER_BASE_URL}/dashboard`);
   const cookie = dashboard.headers.get('set-cookie')?.split(';')[0];
   assert(dashboard.ok && cookie, '看板无法发起任务');
-  const boardRequest = await fetch(`${WORKER_BASE_URL}/dashboard/jobs`, {
-    method: 'POST',
-    redirect: 'manual',
-    headers: { Cookie: cookie },
-    body: new URLSearchParams({
-      request_id: randomUUID(),
-      keyword: 'E2E毛利零达标',
-      limit: '5',
-      sales_min: '10',
-      sales_max: '1000',
-      step_selection: 'yes',
-      sourcing: 'yes',
-      enrich: 'yes',
-      margin: '95',
-      draft: 'yes',
-    }),
-  });
-  const boardPath = boardRequest.headers.get('location');
-  assert(boardRequest.status === 303 && boardPath, `看板建单失败: HTTP ${boardRequest.status}`);
-  const boardUrl = new URL(boardPath, WORKER_BASE_URL);
-  const boardJobId = decodeURIComponent(boardUrl.pathname.split('/').at(-1) ?? '');
+  const startDashboardJob = async (keyword: string, margin: string) => {
+    const response = await fetch(`${WORKER_BASE_URL}/dashboard/jobs`, {
+      method: 'POST', redirect: 'manual', headers: { Cookie: cookie },
+      body: new URLSearchParams({ request_id: randomUUID(), keyword, limit: '5', sales_min: '10', sales_max: '1000',
+        step_selection: 'yes', sourcing: 'yes', enrich: 'yes', draft: 'yes', margin, publish_policy: 'draft_only' }),
+    });
+    const jobPath = response.headers.get('location');
+    assert(response.status === 303 && jobPath, `看板建单失败: HTTP ${response.status}`);
+    const url = new URL(jobPath, WORKER_BASE_URL);
+    return { url, jobId: decodeURIComponent(url.pathname.split('/').at(-1) ?? '') };
+  };
+  const { url: boardUrl, jobId: boardJobId } = await startDashboardJob('E2E毛利零达标', '95');
   const boardDetail = await pollJob(boardJobId, d => d.job.status === 'done', 'M4 零达标后任务结束');
   assert(stagesRun(boardDetail).join() === 'M1_Discover,M3_Sourcing,M4_Enrich', 'M4 零达标后不执行 M5a');
   assert(boardDetail.job.pipeline.at(-1)?.module === 'M5a_Draft', '看板保存了所选的草稿阶段');
@@ -132,6 +128,30 @@ async function run() {
   const boardPage = await fetch(boardUrl, { headers: { Cookie: cookie } });
   assert(boardPage.ok && (await boardPage.text()).includes(reason), '看板显示相同的 M4 零达标原因');
   console.log(`      ✓ 看板零达标提前结束 (job_id=${boardJobId})`);
+
+  console.log('[E2E] 从看板发起仅草稿任务...');
+  const { url: draftUrl, jobId: draftJobId } = await startDashboardJob('E2E仅草稿', '35');
+  const draft = await pollJob(draftJobId, d => d.job.status === 'done', '仅草稿任务完成');
+  assert(draft.job.publish_policy === 'draft_only', '保存看板选择的仅草稿策略');
+  assert(draft.draft_report?.draft_success_count === 5, '仅草稿任务保留草稿汇总报告');
+  assert(stagesRun(draft).join() === 'M1_Discover,M3_Sourcing,M4_Enrich,M5a_Draft', '仅草稿任务在草稿阶段结束');
+  const draftPage = await fetch(draftUrl, { headers: { Cookie: cookie } });
+  const draftHtml = await draftPage.text();
+  assert(draftPage.ok && draftHtml.includes('草稿汇总报告') && !draftHtml.includes('确认模拟上架'), '看板展示草稿汇总且无审批入口');
+  console.log(`      ✓ 看板仅草稿任务完成 (job_id=${draftJobId})`);
+
+  const scheduledJobId = process.env.E2E_SCHEDULED_JOB_ID;
+  if (scheduledJobId) {
+    console.log('[E2E] 检查定时预设的上架策略...');
+    const policy = process.env.E2E_SCHEDULED_POLICY ?? 'draft_only';
+    assert(policy === 'draft_only' || policy === 'manual_review', '定时验收策略无效');
+    const status = policy === 'draft_only' ? 'done' : 'awaiting_publish_confirm';
+    const scheduled = await pollJob(scheduledJobId, d => d.job.status === status, '定时任务到达预期状态');
+    assert(scheduled.job.publish_policy === policy, '定时任务保存预设的策略');
+    assert(scheduled.draft_report?.draft_success_count === 30, '可读取定时任务的草稿汇总报告');
+    assert(stagesRun(scheduled).join() === 'M1_Discover,M2_PriceCheck,M3_Sourcing,M4_Enrich,M5a_Draft', '定时任务在草稿阶段结束编排');
+    console.log(`      ✓ 定时任务达到 ${status} (job_id=${scheduledJobId})`);
+  }
 
   console.log('[E2E] 独立触发单阶段 Webhook（stage-m1-discover）...');
   const singleJobRes = await fetchJson<{ job_id: string }>(`${WORKER_BASE_URL}/api/jobs`, {
@@ -162,7 +182,7 @@ async function run() {
   const approvedDetail = await pollJob(fullJobId, d => d.job.status === 'done', '空草稿批次的模拟审批结束');
   console.log(`      ✓ 模拟草稿审批结束 (job_id=${approvedDetail.job.job_id})`);
 
-  console.log('\n[E2E] 全部 5 个 n8n + Mock Worker 编排场景通过！');
+  console.log('\n[E2E] 全部 n8n + Mock Worker 编排场景通过！');
 }
 
 run().catch(error => {

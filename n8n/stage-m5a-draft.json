@@ -113,7 +113,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const res = $input.first().json.body || $input.first().json;\nconst parent = $('Webhook stage-m5a-draft').first().json.body?.parent_resume_url || null;\nif (res.execution_id !== $('HTTP: 派发 Worker M5a_Draft').first().json.execution_id) {\n  throw new Error('阶段回调与本次执行不一致');\n}\nlet action = res.status === 'done' && res.has_next_stage ? 'continue' : res.status;\nif (res.status === 'awaiting_publish_confirm' && res.publish_after_review === false) {\n  action = 'done';\n}\nconst { step_index, module, execution_id } = res;\nconst transition = { step_index, module, execution_id, action };\nreturn [{ json: { ...res, transition, parent_resume_url: parent } }];"
+        "jsCode": "const res = $input.first().json.body || $input.first().json;\nconst parent = $('Webhook stage-m5a-draft').first().json.body?.parent_resume_url || null;\nif (res.execution_id !== $('HTTP: 派发 Worker M5a_Draft').first().json.execution_id) {\n  throw new Error('阶段回调与本次执行不一致');\n}\nlet action = res.status === 'done' && res.has_next_stage ? 'continue' : res.status;\nconst draftOnly = res.publish_policy === 'draft_only' || (res.publish_policy === undefined && res.publish_after_review === false);\nif (res.status === 'awaiting_publish_confirm' && draftOnly) {\n  action = 'done';\n}\nconst { step_index, module, execution_id } = res;\nconst transition = { step_index, module, execution_id, action };\nreturn [{ json: { ...res, transition, parent_resume_url: parent } }];"
       },
       "id": "m5a-format",
       "name": "Code: 整理 M5a 草稿报告",

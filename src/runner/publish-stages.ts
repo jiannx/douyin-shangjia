@@ -13,16 +13,6 @@ export async function runM5aDraft(
   const useMatchedOffers = req.params.copy_mode === 'matched_offers';
   const qualifiedShops = store.listQualifiedShopsForJob(req.job_id);
 
-  if (qualifiedShops.length === 0) {
-    return {
-      job_id: req.job_id,
-      step_index: req.step_index,
-      module: req.module,
-      status: 'done',
-      summary: { shop_count: 0, message: '本次任务无达标新店铺需要进入草稿箱' },
-    };
-  }
-
   const batchIds: string[] = [];
   const shopNames: string[] = [];
   const warnings: string[] = [];
@@ -159,6 +149,7 @@ export async function runM5aDraft(
       draft_success_count: totalSuccess,
       draft_failed_count: totalFailed,
       warnings,
+      ...(!qualifiedShops.length && { message: '本次任务无达标新店铺需要进入草稿箱' }),
       ...copyCounts,
       ...(useMatchedOffers && { copy_items: copyItems }),
     },

@@ -1,4 +1,5 @@
 import { is1688OfferId } from '../domain/sourcing-1688.js';
+import type { PublishPolicy } from '../domain/publish-policy.js';
 import type { PddPriceCandidate } from '../domain/floor-price.js';
 import { DEFAULT_DISCOVERY_MINUTES, MAX_DISCOVERY_MINUTES, type DiscoveryEvent } from '../domain/discovery-progress.js';
 import { douyinProductUrl, pddProductUrl } from '../domain/product-links.js';
@@ -30,6 +31,10 @@ const itemStatuses: Record<string, string> = {
 
 const batchStatuses: Record<string, string> = {
   drafted: '已入草稿箱', confirmed: '已审批', publishing: '发布中', published: '已上架', cancelled: '保留草稿', failed: '失败',
+};
+
+const publishPolicyLabels: Record<PublishPolicy, string> = {
+  draft_only: '仅保留草稿', manual_review: '人工审批后上架',
 };
 
 const summaryLabels: Record<string, string> = {
@@ -217,10 +222,12 @@ export function listPage(options: {
     ...(options.status && { status: options.status }), offset: String(offset),
   });
   const value = (key: string, fallback: string | number) => e(options.values?.[key] ?? fallback);
-  const checkbox = (name: string, label: string, disabled = false) => `<div class="form-check">
-    <input class="form-check-input" type="checkbox" id="${name}" name="${name}" value="yes"${options.values?.[name] === 'yes' ? ' checked' : ''}${disabled ? ' disabled' : ''}>
+  const checkbox = (name: string, label: string) => `<div class="form-check">
+    <input class="form-check-input" type="checkbox" id="${name}" name="${name}" value="yes"${options.values?.[name] === 'yes' ? ' checked' : ''}>
     <label class="form-check-label" for="${name}">${e(label)}</label>
   </div>`;
+  const chosenPolicy = options.publishEnabled && (options.values?.publish_policy === 'manual_review' || options.values?.publish === 'yes')
+    ? 'manual_review' : 'draft_only';
   const rows = options.jobs.map(job => {
     const targetLimit = job.pipeline.find(step => step.module === 'M1_Discover')?.params.limit;
     const shortId = job.job_id.startsWith('board_') ? job.job_id.slice(0, 14) : job.job_id;
@@ -316,8 +323,15 @@ export function listPage(options: {
             ${checkbox('sourcing', '1688 图搜')}
             ${checkbox('enrich', '核算毛利')}
             ${checkbox('draft', '复制到抖店草稿箱')}
-            ${checkbox('publish', options.mock ? '审批后模拟上架' : '审批后正式上架', !options.publishEnabled)}
-            <div class="form-text" id="step-help">毛利核算需要 1688 图搜，复制草稿需要毛利核算，上架需要草稿和单独审批。${options.publishEnabled ? '' : '当前环境仅支持保留草稿。'}</div>
+            <div class="form-text" id="step-help">毛利核算需要 1688 图搜，复制草稿需要毛利核算。</div>
+          </fieldset>
+          <fieldset class="mb-3" data-publish-policy>
+            <legend class="form-label">上架策略</legend>
+            ${Object.entries(publishPolicyLabels).map(([policy, label]) => `<div class="form-check">
+              <input class="form-check-input" type="radio" id="publish-${policy}" name="publish_policy" value="${policy}"${chosenPolicy === policy ? ' checked' : ''}${policy === 'manual_review' && !options.publishEnabled ? ' disabled' : ''}>
+              <label class="form-check-label" for="publish-${policy}">${e(policy === 'manual_review' && options.mock ? '人工审批后模拟上架' : label)}</label>
+            </div>`).join('')}
+            ${options.publishEnabled ? '' : '<div class="form-text">当前环境仅支持保留草稿。</div>'}
           </fieldset>
           <div class="field mb-3" data-margin-field>
             <label class="form-label" for="margin">最低预估毛利率</label>
@@ -484,7 +498,7 @@ function availableActions(
       const drafts = batches.filter(batch => batch.status === 'drafted');
       const params = { batch_ids: drafts.map(batch => batch.batch_id).join(' ') };
       return action('keep_draft_only', '保留草稿', params) +
-        (publishEnabled && (mock || drafts.length) ? `<details class="publish-form">
+        (job.publish_policy !== 'draft_only' && publishEnabled && (mock || drafts.length) ? `<details class="publish-form">
           <summary>${mock ? '模拟上架' : '正式上架'}</summary>
           ${actionForm(job, 'confirm_publish', mock ? '确认模拟上架' : '确认正式上架', params, {
             secondary: true, confirmation: mock ? '' : '我已核对草稿，确认将这些商品发布至店铺。',
@@ -512,7 +526,7 @@ export function detailPage(data: Detail, options: {
   sourcingBrowserOpened?: boolean;
   evidence?: ReadonlyMap<string, ItemEvidence[]>;
 }) {
-  const { job, steps, items, batches, shops } = data;
+  const { job, steps, items, batches, shops, draft_report: report } = data;
   const title = titleFor(job);
   const link = detailUrl(job.job_id);
   const sourcingBrowser = options.canOpen1688 ? `<form method="post" action="${link}/open-1688" aria-label="打开 1688 登录" data-submit-lock>
@@ -534,17 +548,17 @@ export function detailPage(data: Detail, options: {
     discovery.discovered_count < discovery.target_count
     ? describeDouyinDiscovery(discovery)
     : undefined;
-  const knownCopyCount = typeof copy.draft_success_count === 'number' || batches.length > 0;
-  const draftCount = copy.draft_success_count ?? batches.reduce((sum, batch) => sum + batch.draft_success_count, 0);
-  const copyWarnings = Array.isArray(copy.warnings)
+  const knownCopyCount = report || typeof copy.draft_success_count === 'number' || batches.length > 0;
+  const draftCount = report?.draft_success_count ?? copy.draft_success_count ?? batches.reduce((sum, batch) => sum + batch.draft_success_count, 0);
+  const copyWarnings = !report && Array.isArray(copy.warnings)
     ? copy.warnings.filter((w): w is string => typeof w === 'string' && w.trim().length > 0)
     : [];
   const targetLimit = discovery.target_count ?? job.pipeline.find(step => step.module === 'M1_Discover')?.params.limit;
   const firstRoundCount = items.length;
   const pipeline = [...job.pipeline];
-  const publishSelected = pipeline.some(step => step.module === 'M5a_Draft' && step.params.publish_after_review === true);
   const published = lastStep('M5b_Publish', 'done');
-  if (publishSelected || job.status === 'awaiting_publish_confirm' || batches.some(batch => batch.confirmed_at)) {
+  if (job.publish_policy !== 'draft_only' && (job.publish_policy === 'manual_review' ||
+      job.status === 'awaiting_publish_confirm' || batches.some(batch => batch.confirmed_at))) {
     pipeline.push({ module: 'M5b_Publish', params: {} });
   }
   const activeWorkflow = !['done', 'cancelled', 'failed'].includes(job.status);
@@ -627,6 +641,7 @@ export function detailPage(data: Detail, options: {
       ${alert(options.error)}
       <dl class="metadata">
         <div><dt>来源</dt><dd>${job.source === 'integration' ? '外部入口' : '看板'}</dd></div>
+        ${job.publish_policy ? `<div><dt>上架策略</dt><dd>${e(publishPolicyLabels[job.publish_policy])}</dd></div>` : ''}
         <div><dt>最近更新</dt><dd>${time(job.updated_at)}</dd></div>
         <div><dt>首轮筛选 / 目标</dt><dd class="num">${e(firstRoundCount)}${targetLimit !== undefined ? ' / ' + e(targetLimit) : ''}</dd></div>
         <div><dt>实际草稿</dt><dd class="num">${knownCopyCount ? e(draftCount) : '—'}</dd></div>
@@ -650,6 +665,16 @@ export function detailPage(data: Detail, options: {
     </section>
     ${discoveryPanel(data)}
     <div class="detail-records" data-auto-refresh="records">
+    ${report ? `<section class="panel" aria-labelledby="draft-report-title"><h2 class="section-title" id="draft-report-title">草稿汇总报告</h2>
+      <dl class="metadata">
+        <div><dt>供货店铺</dt><dd>${e(report.shop_names.join('、') || '—')}</dd></div>
+        <div><dt>草稿数</dt><dd class="num">${e(report.draft_success_count)}</dd></div>
+        <div><dt>未入草稿箱</dt><dd class="num">${e(report.draft_failed_count)}</dd></div>
+        <div><dt>价格带</dt><dd class="num">${e(report.price_range)}</dd></div>
+        <div><dt>平均预估毛利率</dt><dd class="num">${report.shop_count ? e(report.avg_margin_pct) + '%' : '—'}</dd></div>
+      </dl>
+      ${report.warnings.length ? `<ul class="mb-0">${report.warnings.map(warning => `<li>${e(warning)}</li>`).join('')}</ul>` : ''}
+    </section>` : ''}
     ${itemRows.length ? `<section class="panel" aria-labelledby="products-title"><h2 class="section-title" id="products-title">候选商品与 1688 货源</h2>
       ${table('候选商品与 1688 货源', ['抖音商品', '销量', '抖音售价', '1688 货源', '预估毛利', '筛选结果'], itemRows)}</section>` : ''}
     ${evidenceItems ? `<section class="panel" aria-labelledby="evidence-title"><h2 class="section-title" id="evidence-title">商品链接与截图</h2>

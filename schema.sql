@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     CHECK (status IN ('pending_confirm', 'queued', 'running', 'paused_captcha', 'awaiting_publish_confirm', 'awaiting_reconciliation', 'done', 'failed', 'cancelled')),
   error_msg TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  publish_policy TEXT CHECK (publish_policy IN ('draft_only', 'manual_review'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs (status, created_at);

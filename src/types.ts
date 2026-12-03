@@ -1,3 +1,4 @@
+import type { PublishPolicy } from './domain/publish-policy.js';
 export type { BatchId, DraftId, JobId, OfferId, SupplierShopId } from './domain/ids.js';
 
 export type StageName =
@@ -47,6 +48,7 @@ export interface JobRecord {
   owner_id: string;
   raw_prompt: string;
   pipeline: PipelineStep[];
+  publish_policy: PublishPolicy | null;
   current_step: number;
   status: JobStatus;
   error_msg: string | null;
@@ -60,6 +62,7 @@ export interface CreateJobInput {
   owner_id: string;
   raw_prompt: string;
   pipeline: PipelineStep[];
+  publish_policy?: PublishPolicy;
 }
 
 export interface CandidateItemRecord {
@@ -162,6 +165,7 @@ export interface StageRunResult {
   screenshot_path?: string;
   pause_id?: number;
   draft_report?: DraftReport;
+  publish_policy?: PublishPolicy;
   error_msg?: string;
 }
 

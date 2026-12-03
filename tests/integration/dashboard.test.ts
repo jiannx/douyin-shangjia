@@ -206,6 +206,33 @@ describe('Dashboard and optional-Feishu worker control', () => {
     expect(attempts).toBe(3);
   });
 
+  it.each([
+    ['draft_only', '已完成', '仅保留草稿'],
+    ['manual_review', '等待上架审批', '人工审批后上架'],
+  ])('shows the saved %s policy and the shared draft report', async (policy, status, label) => {
+    await startServer({ mock: true });
+    const list = await (await dashboardFetch(baseUrl + '/dashboard')).text();
+    expect(list).toContain(`name="publish_policy" value="${policy}"`);
+    const created = await postForm('/dashboard/jobs', {
+      request_id: extractRequestId(list), keyword: '夹克', limit: '5', sales_min: '10', sales_max: '1000', margin: '35',
+      step_selection: 'yes', sourcing: 'yes', enrich: 'yes', draft: 'yes', publish_policy: policy,
+    });
+    expect(created.status).toBe(303);
+    const read = async () => (await dashboardFetch(baseUrl + created.headers.get('location'))).text();
+    await expect.poll(read).toContain('草稿汇总报告');
+    const html = await read();
+    expect(html).toContain(status);
+    expect(html).toContain(`<dt>上架策略</dt><dd>${label}</dd>`);
+    expect(html).toContain('¥39 - ¥129');
+    expect(html).toContain('42%');
+    if (policy === 'draft_only') {
+      expect(html).not.toContain('确认模拟上架');
+      expect((await postForm(created.headers.get('location') + '/action', { action: 'confirm_publish' })).status).toBe(409);
+    } else {
+      expect(html).toContain('确认模拟上架');
+    }
+  });
+
   it('shows saved selection progress and a custom total limit before discovery ends', async () => {
     let release!: () => void;
     let report!: () => void;

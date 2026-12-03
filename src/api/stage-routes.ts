@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import express from 'express';
 import { isJobId, parseJobId } from '../domain/ids.js';
 import { normalizePipeline } from '../domain/pipeline.js';
+import { resolvePublishPolicy, type PublishPolicy } from '../domain/publish-policy.js';
 import type { DeviceRunner } from '../runner/device-runner.js';
 import { resolveCaptureImage } from '../store/capture-image.js';
 import type { TaskStore } from '../store/task-store.js';
@@ -72,7 +73,7 @@ export function createStageApiRouter(
    * 幂等建单：支持显式 job_id 或基于 event_id 生成确定性 job_id
    */
   router.post('/jobs', (req, res) => {
-    const { job_id, event_id, owner_id, raw_prompt, keyword, pipeline } = req.body ?? {};
+    const { job_id, event_id, owner_id, raw_prompt, keyword, pipeline, publish_policy } = req.body ?? {};
     const owner = typeof owner_id === 'string' && owner_id.trim() ? owner_id.trim() : 'n8n';
     const prompt =
       typeof raw_prompt === 'string' && raw_prompt.trim()
@@ -97,12 +98,14 @@ export function createStageApiRouter(
     }
 
     let plan: PipelineStep[];
+    let policy: PublishPolicy | null;
     try {
       const rawPipeline =
         pipeline !== undefined
           ? pipeline
           : defaultFullPipeline(typeof keyword === 'string' && keyword.trim() ? keyword.trim() : prompt);
       plan = normalizePipeline(rawPipeline);
+      policy = resolvePublishPolicy(plan, publish_policy);
     } catch (error) {
       return res.status(400).json({ error: (error as Error).message });
     }
@@ -112,6 +115,7 @@ export function createStageApiRouter(
       if (
         existing.owner_id !== owner ||
         existing.raw_prompt !== prompt ||
+        existing.publish_policy !== policy ||
         JSON.stringify(existing.pipeline) !== JSON.stringify(plan)
       ) {
         return res.status(409).json({ error: '相同 job_id 已存在但任务参数不一致' });
@@ -126,6 +130,7 @@ export function createStageApiRouter(
       owner_id: owner,
       raw_prompt: prompt,
       pipeline: plan,
+      publish_policy: policy ?? undefined,
     });
     return res.status(201).json(created);
   });
@@ -232,7 +237,10 @@ export function createStageApiRouter(
       ...(stageReq.execution_id !== undefined && {
         execution_id: stageReq.execution_id,
         has_next_stage: stageReq.step_index + 1 < job.pipeline.length,
-        ...(moduleName === 'M5a_Draft' && { publish_after_review: stageReq.params.publish_after_review }),
+        ...(moduleName === 'M5a_Draft' && {
+          ...(job.publish_policy && { publish_policy: job.publish_policy }),
+          publish_after_review: job.publish_policy === 'manual_review',
+        }),
       }),
     });
     const enqueueResult = (payload: ReturnType<typeof resultPayload>) => {
