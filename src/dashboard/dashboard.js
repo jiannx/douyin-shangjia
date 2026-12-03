@@ -71,13 +71,17 @@
 
   const createForm = document.querySelector('[data-create-job-form]');
   if (createForm) {
-    const steps = ['sourcing', 'enrich', 'draft', 'publish'].map(name => createForm.elements.namedItem(name));
+    const steps = ['sourcing', 'enrich', 'draft'].map(name => createForm.elements.namedItem(name));
     const margin = createForm.elements.namedItem('margin');
-    const syncMargin = () => {
+    const publishPolicy = createForm.querySelector('[data-publish-policy]');
+    const syncFields = () => {
       const enabled = createForm.elements.namedItem('enrich').checked;
       margin.disabled = !enabled;
       margin.required = enabled;
       margin.closest('[data-margin-field]').hidden = !enabled;
+      const draftSelected = createForm.elements.namedItem('draft').checked;
+      publishPolicy.hidden = !draftSelected;
+      publishPolicy.disabled = !draftSelected;
     };
     createForm.addEventListener('change', event => {
       const changed = steps.indexOf(event.target);
@@ -86,10 +90,10 @@
         if (event.target.checked && index < changed) step.checked = true;
         if (!event.target.checked && index > changed) step.checked = false;
       }
-      syncMargin();
+      syncFields();
     });
-    window.addEventListener('pageshow', syncMargin);
-    syncMargin();
+    window.addEventListener('pageshow', syncFields);
+    syncFields();
   }
 
   const validateSalesRange = (form) => {

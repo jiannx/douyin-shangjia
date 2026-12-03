@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import express, { type Request, type Response } from 'express';
 import { DEFAULT_DISCOVERY_MINUTES, MAX_DISCOVERY_MINUTES } from '../domain/discovery-progress.js';
 import { normalizePipeline } from '../domain/pipeline.js';
+import { resolvePublishPolicy } from '../domain/publish-policy.js';
 import type { TaskStore } from '../store/task-store.js';
 import { resolveCaptureImage } from '../store/capture-image.js';
 import { readItemEvidence, type ItemEvidence } from '../store/item-evidence.js';
@@ -62,7 +63,7 @@ function parseFieldNumber(raw: string, label: string, min: number, max: number, 
   return num;
 }
 
-function newPipeline(body: Record<string, unknown>, publishEnabled: boolean) {
+function newJobPlan(body: Record<string, unknown>, publishEnabled: boolean) {
   const keyword = field(body.keyword);
   if (!keyword || keyword.length > 100) throw new Error('请输入 1 至 100 个字符的商品关键词。');
   const limit = parseFieldNumber(field(body.limit), '首轮候选目标', 1, 100, true);
@@ -73,9 +74,11 @@ function newPipeline(body: Record<string, unknown>, publishEnabled: boolean) {
   const sourcing = legacy || body.sourcing === 'yes';
   const enrich = legacy || body.enrich === 'yes';
   const draft = legacy || body.draft === 'yes';
-  const publish = body.publish === 'yes';
-  if (publish && !publishEnabled) throw new Error('当前环境无法正式上架。');
-  if (publish && !draft) throw new Error('正式上架需要先选择「复制到抖店草稿箱」。');
+  const explicitReview = body.publish_policy === 'manual_review' || (body.publish_policy === undefined && body.publish === 'yes');
+  const requestedPolicy = body.publish_policy ??
+    (explicitReview || legacy ? 'manual_review' : 'draft_only');
+  if (explicitReview && !publishEnabled) throw new Error('当前环境无法正式上架。');
+  if (requestedPolicy === 'manual_review' && !draft) throw new Error('正式上架需要先选择「复制到抖店草稿箱」。');
   if (draft && !enrich) throw new Error('复制到抖店草稿箱需要先选择「核算毛利」。');
   if (enrich && !sourcing) throw new Error('核算毛利需要先选择「1688 图搜」。');
   const steps = [{ module: 'M1_Discover', params: {
@@ -83,7 +86,7 @@ function newPipeline(body: Record<string, unknown>, publishEnabled: boolean) {
     time_limit_minutes: body.time_limit_minutes === undefined ? DEFAULT_DISCOVERY_MINUTES
       : parseFieldNumber(field(body.time_limit_minutes), '抖音选品总时限', 1, MAX_DISCOVERY_MINUTES, true, '分钟'),
   } }];
-  return normalizePipeline([
+  const pipeline = normalizePipeline([
     ...steps,
     ...(body.price_check === 'yes' ? [{ module: 'M2_PriceCheck', params: {} }] : []),
     ...(sourcing ? [{ module: 'M3_Sourcing', params: {} }] : []),
@@ -92,9 +95,10 @@ function newPipeline(body: Record<string, unknown>, publishEnabled: boolean) {
     } }] : []),
     ...(draft ? [{ module: 'M5a_Draft', params: {
       erp: 'doudian', copy_mode: 'matched_offers', top_n: Math.min(limit, 30),
-      ...(!legacy && { publish_after_review: publish }),
     } }] : []),
   ]);
+  const policy = resolvePublishPolicy(pipeline, draft || requestedPolicy !== 'draft_only' ? requestedPolicy : undefined);
+  return { pipeline, publish_policy: policy ?? undefined };
 }
 
 export function createDashboard(store: TaskStore, options: DashboardOptions) {
@@ -184,24 +188,21 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
     const existing = store.getJob(jobId);
     const operator: string = res.locals.operator;
     if (existing) return ownsJob(existing, operator) ? res.redirect(303, jobUrl(existing)) : res.sendStatus(409);
-    let pipeline;
+    let plan: ReturnType<typeof newJobPlan>;
     try {
-      pipeline = newPipeline(body, options.publishEnabled);
+      plan = newJobPlan(body, options.publishEnabled);
     } catch (error) {
       return res.status(400).send(renderList(req, (error as Error).message));
     }
-    const rawPrompt = String(pipeline[0].params.keyword);
+    const rawPrompt = String(plan.pipeline[0].params.keyword);
     const job = store.createJob({
       job_id: jobId, source: 'dashboard', owner_id: operator,
-      raw_prompt: rawPrompt, pipeline,
+      raw_prompt: rawPrompt, ...plan,
     });
     try {
       await triggerN8n('start-pipeline', {
-        job_id: job.job_id,
-        source: 'dashboard',
-        owner_id: operator,
-        raw_prompt: rawPrompt,
-        pipeline,
+        job_id: job.job_id, source: job.source, owner_id: job.owner_id,
+        raw_prompt: job.raw_prompt, pipeline: job.pipeline, publish_policy: job.publish_policy ?? undefined,
       });
     } catch (error) {
       store.updateJobStatus(job.job_id, 'failed', {
@@ -290,6 +291,9 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
     };
     if (action === 'confirm_publish') {
       if (!options.publishEnabled) return fail('此环境停在草稿阶段。');
+      if (job.status !== 'awaiting_publish_confirm' || job.publish_policy === 'draft_only') {
+        return fail('当前任务状态或上架策略不支持审批正式上架。');
+      }
       if (!options.mock && body.ack !== 'yes') return fail('请核对草稿并勾选正式上架确认。');
       try {
         await triggerN8n('publish-approved', {

@@ -4,11 +4,13 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
 import { matchedDraftResult } from '../domain/offer-copy.js';
+import { resolvePublishPolicy } from '../domain/publish-policy.js';
 import { DISCOVERY_TIMEOUT_MESSAGE, MAX_DISCOVERY_MINUTES, type DiscoveryEvent, type DiscoveryProgress } from '../domain/discovery-progress.js';
 import { is1688OfferId } from '../domain/sourcing-1688.js';
 import type {
   CandidateItemRecord,
   CreateJobInput,
+  DraftReport,
   InsertCandidateItemInput,
   ItemFilterDecision,
   JobActionArgs,
@@ -35,6 +37,7 @@ interface JobRow {
   owner_id: string;
   raw_prompt: string;
   pipeline_json: string;
+  publish_policy: JobRecord['publish_policy'];
   current_step: number;
   status: JobStatus;
   error_msg: string | null;
@@ -107,8 +110,8 @@ export class TaskStore {
 
   createJob(input: CreateJobInput): JobRecord {
     const stmt = this.db.prepare(`
-      INSERT INTO jobs (job_id, source, owner_id, raw_prompt, pipeline_json)
-      VALUES (?, ?, ?, ?, ?)
+      INSERT INTO jobs (job_id, source, owner_id, raw_prompt, pipeline_json, publish_policy)
+      VALUES (?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
       input.job_id,
@@ -116,6 +119,7 @@ export class TaskStore {
       input.owner_id,
       input.raw_prompt,
       JSON.stringify(input.pipeline),
+      resolvePublishPolicy(input.pipeline, input.publish_policy),
     );
     const created = this.getJob(input.job_id);
     if (!created) {
@@ -155,6 +159,7 @@ export class TaskStore {
     const shopIds = new Set(items.flatMap(item => item.supplier_shop_id ? [item.supplier_shop_id] : []));
     return {
       job, items, batches,
+      draft_report: this.getDraftReport(jobId),
       failure_id: this.currentFailureId(job),
       retry_discovery: this.retryDiscoveryStep(job) !== undefined,
       discovery_progress: this.getDiscoveryProgress(jobId),
@@ -163,6 +168,16 @@ export class TaskStore {
       draft_attempts: this.db.prepare('SELECT * FROM draft_attempts WHERE job_id=? ORDER BY shop_id').all(jobId),
       verified_publications: batches.map(batch => ({ batch_id: batch.batch_id, draft_ids: this.verifiedIds(batch.batch_id) })),
     };
+  }
+
+  private getDraftReport(jobId: string): DraftReport | null {
+    const row = this.db.prepare(`
+      SELECT COALESCE(json_extract(l.summary_json, '$.draft_report'), json_extract(e.result_json, '$.draft_report')) AS report
+      FROM job_step_logs l LEFT JOIN stage_executions e ON e.execution_id = l.id
+      WHERE l.job_id = ? AND l.module_name = 'M5a_Draft' AND report IS NOT NULL
+      ORDER BY l.id DESC LIMIT 1
+    `).get(jobId);
+    return typeof row?.report === 'string' ? JSON.parse(row.report) as DraftReport : null;
   }
 
   updateJobStatus(
@@ -214,7 +229,7 @@ export class TaskStore {
   private resolveApproval(jobId: string, batchIds: string[], operator: string, publish: boolean): boolean {
     const job = this.getJob(jobId);
     if (job?.status !== 'awaiting_publish_confirm' || job.owner_id !== operator) return false;
-    if (publish && job.pipeline.some(step => step.module === 'M5a_Draft' && step.params.publish_after_review === false)) return false;
+    if (publish && job.publish_policy === 'draft_only') return false;
     const batches = this.listJobPublishBatches(jobId).filter((batch) => batch.status === 'drafted');
     if (batches.length !== batchIds.length || !batches.every((batch) => batchIds.includes(batch.batch_id))) return false;
     if (publish && batches.some((batch) => !this.getBatchDraft(batch))) return false;
@@ -822,7 +837,8 @@ export class TaskStore {
   private stageAtCurrentStep(job: JobRecord): StageRunRequest | null {
     const step = job.pipeline[job.current_step];
     if (step && step.module !== 'M5b_Publish') return { ...step, job_id: job.job_id, step_index: job.current_step };
-    if (job.current_step === job.pipeline.length && this.listJobPublishBatches(job.job_id).some(b => b.confirmed_at)) {
+    if (job.current_step === job.pipeline.length && job.publish_policy !== 'draft_only' &&
+        this.listJobPublishBatches(job.job_id).some(b => b.confirmed_at)) {
       return { job_id: job.job_id, step_index: job.current_step, module: 'M5b_Publish', params: {} };
     }
     return null;
@@ -861,7 +877,8 @@ export class TaskStore {
       if (this.latestLogId(job.job_id) !== attempt) throw new Error('阶段执行记录已失效');
       const managed = this.pendingExecution(job.job_id)?.execution_id === attempt;
       if (result.module === 'M1_Discover' && result.status !== 'paused_captcha') this.finishDiscoveryProgress(result.job_id);
-      if (!managed && result.module === 'M5a_Draft' && result.status === 'awaiting_publish_confirm' && stage.params.publish_after_review === false) {
+      if (result.module === 'M5a_Draft' && job.publish_policy) result.publish_policy = job.publish_policy;
+      if (!managed && result.module === 'M5a_Draft' && result.status === 'awaiting_publish_confirm' && job.publish_policy === 'draft_only') {
         result.status = 'done';
         result.summary = { ...result.summary, message: result.summary.mock ? '模拟草稿阶段已完成。' : '草稿已保存，任务已完成。' };
       }
@@ -872,7 +889,11 @@ export class TaskStore {
       const logId = this.appendStepLog({
         job_id: result.job_id, step_index: result.step_index, module_name: result.module,
         status: result.status === 'awaiting_publish_confirm' ? 'done' : result.status === 'awaiting_reconciliation' ? 'failed' : result.status,
-        summary: result.status === 'failed' && result.error_msg ? { ...result.summary, message: result.error_msg } : result.summary,
+        summary: {
+          ...result.summary,
+          ...(result.status === 'failed' && result.error_msg && { message: result.error_msg }),
+          ...(!managed && result.draft_report && { draft_report: result.draft_report }),
+        },
         screenshot_path: result.screenshot_path,
       });
       if (result.status === 'paused_captcha') {
@@ -972,7 +993,7 @@ export class TaskStore {
 
       const nextStep = stage.step_index + 1;
       const hasNext = nextStep < job.pipeline.length;
-      const draftOnly = stage.module === 'M5a_Draft' && stage.params.publish_after_review === false;
+      const draftOnly = stage.module === 'M5a_Draft' && job.publish_policy === 'draft_only';
       let currentStep = stage.step_index;
       let status: JobStatus;
       let errorMsg: string | null = null;
@@ -1029,6 +1050,10 @@ export class TaskStore {
       if (job.status === 'cancelled') throw new Error('任务已取消，无法执行阶段');
       const stepIndex = moduleName === 'M5b_Publish' ? job.pipeline.length : job.pipeline.findIndex(step => step.module === moduleName);
       if (stepIndex < 0) throw new Error(`任务计划中未包含阶段 ${moduleName}`);
+      if (moduleName === 'M5a_Draft' && overrideParams && Object.hasOwn(overrideParams, 'publish_after_review') &&
+          overrideParams.publish_after_review !== (job.publish_policy === 'manual_review')) {
+        throw new Error('任务开始后不能修改上架策略。');
+      }
       if (orchestration) {
         if (orchestration.stepIndex !== undefined && orchestration.stepIndex !== stepIndex) throw new Error('任务阶段已失效');
         const existing = this.executionAtStage(jobId, stepIndex, moduleName);
@@ -1050,7 +1075,7 @@ export class TaskStore {
 
       if (moduleName === 'M5b_Publish') {
         const batches = this.listJobPublishBatches(jobId);
-        if (!batches.some(b => b.confirmed_at)) {
+        if (job.publish_policy === 'draft_only' || !batches.some(b => b.confirmed_at)) {
           throw new Error('缺少已审批的草稿批次，无法执行正式上架');
         }
         if (orchestration && (stepIndex !== job.current_step || !['queued', 'running'].includes(job.status))) {
@@ -1153,12 +1178,14 @@ export class TaskStore {
   }
 
   private mapJobRow(row: JobRow): JobRecord {
+    const pipeline = JSON.parse(row.pipeline_json) as PipelineStep[];
     return {
       job_id: row.job_id,
       source: row.source,
       owner_id: row.owner_id,
       raw_prompt: row.raw_prompt,
-      pipeline: JSON.parse(row.pipeline_json) as PipelineStep[],
+      pipeline,
+      publish_policy: row.publish_policy ?? resolvePublishPolicy(pipeline),
       current_step: row.current_step,
       status: row.status,
       error_msg: row.error_msg,

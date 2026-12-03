@@ -119,6 +119,126 @@ describe('L1 & L2: Worker atomic API, callback retry, and Dashboard n8n triggers
     expect(conflict.status).toBe(409);
   });
 
+  it('stores draft-only as the job policy and includes it in the draft callback', async () => {
+    const ctx = await startServer();
+    cleanups.push(ctx.close);
+    const post = (url: string, body: unknown) => fetch(`${ctx.baseUrl}/api${url}`, {
+      method: 'POST', headers: jsonHeaders(), body: JSON.stringify(body),
+    });
+
+    const created = await post('/jobs', { keyword: '夹克', publish_policy: 'draft_only' });
+    expect(created.status).toBe(201);
+    const job = await created.json();
+    expect(job.publish_policy).toBe('draft_only');
+    const url = `/jobs/${job.job_id}`;
+    for (const [index, step] of job.pipeline.entries()) {
+      const draft = step.module === 'M5a_Draft';
+      if (draft) {
+        expect((await post(`/stages/${step.module}`, {
+          job_id: job.job_id, step_index: index, orchestrated: true, sync: true, params: { publish_after_review: true },
+        })).status).toBe(409);
+      }
+      const stage = await post(`/stages/${step.module}`, {
+        job_id: job.job_id, step_index: index, orchestrated: true, sync: true,
+      });
+      expect(stage.status).toBe(200);
+      const result = await stage.json();
+      if (draft) {
+        expect(result).toMatchObject({ publish_policy: 'draft_only', draft_report: { draft_success_count: 30 } });
+        expect((await post(`${url}/transition`, {
+          step_index: index, module: step.module, execution_id: result.execution_id, action: 'awaiting_publish_confirm',
+        })).status).toBe(409);
+      }
+      expect((await post(`${url}/transition`, {
+        step_index: index, module: step.module, execution_id: result.execution_id, action: draft ? 'done' : 'continue',
+      })).status).toBe(200);
+    }
+    const detail = await fetch(`${ctx.baseUrl}/api${url}`, { headers: jsonHeaders() });
+    expect(await detail.json()).toMatchObject({
+      job: { status: 'done', publish_policy: 'draft_only' },
+      draft_report: { draft_success_count: 30, price_range: '¥39 - ¥129', avg_margin_pct: 42 },
+    });
+    expect((await post(`/stages/M5b_Publish`, { job_id: job.job_id, sync: true })).status).toBe(409);
+  });
+
+  it('recovers a saved legacy draft-only result and preserves legacy pending approvals on restart', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shangjia-publish-policy-'));
+    cleanups.push(async () => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'worker.db');
+    const draftOnlyId = 'job_00000000-0000-4000-8000-000000000001';
+    const reviewId = 'job_00000000-0000-4000-8000-000000000002';
+    const db = new DatabaseSync(dbPath);
+    try {
+      const legacySchema = fs.readFileSync('schema.sql', 'utf8').replace(/,\n  publish_policy TEXT[^\n]+/, '');
+      db.exec(legacySchema);
+      const insertJob = db.prepare(`INSERT INTO jobs (job_id, owner_id, raw_prompt, pipeline_json, current_step, status)
+        VALUES (?, 'n8n', '夹克', ?, ?, ?)`);
+      insertJob.run(draftOnlyId, '[{"module":"M5a_Draft","params":{"publish_after_review":false}}]', 0, 'running');
+      insertJob.run(reviewId, '[{"module":"M5a_Draft","params":{}}]', 1, 'awaiting_publish_confirm');
+      const { lastInsertRowid } = db.prepare(`INSERT INTO job_step_logs (job_id, step_index, module_name, status)
+        VALUES (?, 0, 'M5a_Draft', 'started')`).run(draftOnlyId);
+      const draftReport = {
+        job_id: draftOnlyId, batch_ids: ['legacy-batch'], shop_count: 1, shop_names: ['旧供货店铺'],
+        draft_success_count: 2, draft_failed_count: 1, price_range: '¥40 - ¥60', avg_margin_pct: 38, warnings: [],
+      };
+      db.prepare('INSERT INTO stage_executions (execution_id, result_json) VALUES (?, ?)').run(lastInsertRowid,
+        JSON.stringify({ job_id: draftOnlyId, step_index: 0, module: 'M5a_Draft', status: 'awaiting_publish_confirm',
+          summary: {}, draft_report: draftReport }));
+    } finally {
+      db.close();
+    }
+
+    const first = await startServer(mockStageExecutor, { dbPath });
+    let newJobId: string;
+    try {
+      const created = await fetch(`${first.baseUrl}/api/jobs`, {
+        method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ keyword: '新夹克' }),
+      });
+      expect(created.status).toBe(201);
+      const job = await created.json();
+      expect(job.publish_policy).toBe('manual_review');
+      newJobId = job.job_id;
+    } finally {
+      await first.close();
+    }
+
+    const restarted = await startServer(mockStageExecutor, { dbPath });
+    cleanups.push(restarted.close);
+    const read = async (id: string) => (await fetch(`${restarted.baseUrl}/api/jobs/${id}`, { headers: jsonHeaders() })).json();
+    expect((await read(newJobId)).job.publish_policy).toBe('manual_review');
+    expect((await read(reviewId)).job).toMatchObject({ publish_policy: 'manual_review', status: 'awaiting_publish_confirm' });
+    const legacy = await read(draftOnlyId);
+    expect(legacy).toMatchObject({
+      job: { publish_policy: 'draft_only', status: 'running' },
+      draft_report: { draft_success_count: 2, price_range: '¥40 - ¥60' },
+    });
+    const recovery = async () => {
+      const res = await fetch(`${restarted.baseUrl}/api/stage-recovery`, { headers: jsonHeaders() });
+      expect(res.status).toBe(200);
+      return (await res.json()).stages;
+    };
+    expect(await recovery()).toEqual([{ job_id: draftOnlyId, module: 'M5a_Draft', step_index: 0 }]);
+    const replayedStage = await fetch(`${restarted.baseUrl}/api/stages/M5a_Draft`, {
+      method: 'POST', headers: jsonHeaders(), body: JSON.stringify({
+        job_id: draftOnlyId, step_index: 0, orchestrated: true, sync: true,
+      }),
+    });
+    expect(replayedStage.status).toBe(200);
+    expect(await replayedStage.json()).toMatchObject({
+      execution_id: legacy.steps[0].id,
+      publish_policy: 'draft_only',
+      draft_report: legacy.draft_report,
+    });
+    const committed = await fetch(`${restarted.baseUrl}/api/jobs/${draftOnlyId}/transition`, {
+      method: 'POST', headers: jsonHeaders(), body: JSON.stringify({
+        step_index: 0, module: 'M5a_Draft', execution_id: legacy.steps[0].id, action: 'done',
+      }),
+    });
+    expect(committed.status).toBe(200);
+    expect(await recovery()).toEqual([]);
+    expect(await read(draftOnlyId)).toMatchObject({ job: { status: 'done' }, draft_report: legacy.draft_report });
+  });
+
   it('returns 202 and delivers stage results to resume_url asynchronously', async () => {
     const delivered: Array<{ url: string; payload: Record<string, unknown> }> = [];
     const ctx = await startServer(mockStageExecutor, {

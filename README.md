@@ -25,11 +25,13 @@ EXECUTION_MODE=mock pnpm dev
 
 定时任务使用主调度流的 Schedule Trigger。给 n8n 配置 `N8N_PIPELINE_CRON`（例如每天 03:00 的 `0 3 * * *`）和 `N8N_PIPELINE_PRESET`（与 `start-pipeline` 请求体同格式的 JSON，例如 `{"keyword":"男士夹克","pipeline":[{"module":"M1_Discover","params":{"keyword":"男士夹克","limit":5}}]}`），然后重新发布主调度流。预设省略 `job_id` 和 `event_id` 时，每次触发都会创建新任务。
 
+包含草稿阶段的任务可在请求体或定时预设中保存 `publish_policy`。例如 `{"keyword":"男士夹克","publish_policy":"draft_only"}` 使用默认流水线，生成草稿汇总报告后结束。`manual_review` 会在草稿准备好后等待人工审批，含草稿阶段的请求省略策略时也采用该方式。历史 `M5a_Draft.params.publish_after_review: false` 仍按仅保留草稿处理。
+
 ## 本地任务看板
 
 Worker 默认开启内置任务看板（`DASHBOARD_ENABLED=true`，`http://localhost:3100/dashboard`，仅接受本机连接，可通过 `DASHBOARD_ENABLED=false` 关闭）。看板负责证据查看、人工回执核对与触发 n8n Webhook：
 
-- **发起任务**：填写关键词、首轮候选目标、销量范围和抖音选品总时限（默认 10 分钟），按需勾选比价、1688 图搜、毛利核算、复制草稿和审批上架。提交后由看板先落盘任务并触发 n8n `POST /webhook/start-pipeline`。
+- **发起任务**：填写关键词、首轮候选目标、销量范围和抖音选品总时限（默认 10 分钟），按需勾选比价、1688 图搜、毛利核算和复制草稿。复制草稿时可选择仅保留草稿或人工审批后上架。提交后由看板保存任务并触发 n8n `POST /webhook/start-pipeline`。
 - **监控与恢复**：按状态筛选与分页浏览，每 5 秒刷新抖音选品进度；遇到验证码暂停、阶段失败或选品超时时，处理现场后点击恢复/重试，看板将触发对应阶段的 n8n Webhook（`stage-m1-discover` 至 `stage-m5a-draft`）断点续跑。
 - **审批与对账**：查看抖音原截图、主图、拼多多/1688 图搜报价与候选证据；草稿完成后在详情页点击审批触发 `POST /webhook/publish-approved`；遇到 ERP 回执未明时支持逐件或整批核对回执并重新汇总报告。
 - **权限边界**：看板通过本机浏览器 Cookie 识别发起人，写操作需在同一浏览器与同一访问地址执行。
