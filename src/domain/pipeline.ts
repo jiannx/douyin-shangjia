@@ -49,6 +49,12 @@ export function normalizeParams(module: Module, params: Record<string, unknown>)
         }
         normalized.copy_mode = params.copy_mode;
       }
+      if (params.target_shop_id !== undefined) {
+        if (typeof params.target_shop_id !== 'string' || !params.target_shop_id.trim()) {
+          throw new Error('target_shop_id 必须是非空字符串');
+        }
+        normalized.target_shop_id = params.target_shop_id.trim();
+      }
       break;
     }
   }

@@ -213,3 +213,16 @@ CREATE TABLE IF NOT EXISTS callback_outbox (
 );
 
 CREATE INDEX IF NOT EXISTS idx_callback_outbox_due ON callback_outbox (next_retry_at, id);
+
+-- 11. 外部 Webhook 幂等去重记录（按经验证的调用方 + event_id 作用域防重与冲突检测）
+CREATE TABLE IF NOT EXISTS webhook_requests (
+  caller_id TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+  request_fingerprint TEXT NOT NULL,
+  publish_policy TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (caller_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_requests_job ON webhook_requests (job_id);

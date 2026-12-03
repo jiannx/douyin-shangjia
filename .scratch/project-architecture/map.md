@@ -38,3 +38,4 @@
 - **看板逐件对账与结果报表定稿已实现**。获授权本地操作人可在看板对账待核实商品并记录依据，处理期间展示三分组过程报表，全部商品明确后按目标店铺与批次定稿持久化最终报表（可含明确失败）并在重启后保持一致。[工单 07](issues/07-reconcile-and-finalize-publish-report.md)
 - **多批次继续上架与跨批次统一报表已实现**。同一任务中某批进入待对账且设备和目标店铺仍可操作时，其余就绪已授权批次继续提交且待对账批次无足够证据商品不重提；过程报表与逐批对账按批次和目标店铺隔离，全部授权商品明确后统一汇总定稿。[工单 08](issues/08-continue-and-report-publish-batches.md)
 - **看板与定时预设显式自动上架已实现**。`PublishPolicy` 与 SQLite 升级支持 `auto`；开启正式上架时，看板新建任务与 n8n 定时预设在核验草稿后自动持久化 `authorization_source: 'auto'` 授权并进入 `M5b_Publish`（复用范围漂移重确认、逐件核验、对账与定稿报表），关闭环境开关后阻断提交且恢复/重试完整保留原策略与授权范围。[工单 09](issues/09-enable-local-auto-publish.md)
+- **外部 Webhook 自动上架授权与去重已实现**。新增独立外部凭证配置与 `POST /api/external/jobs`、`GET /webhooks/jobs/:jobId` 及 n8n `/webhook/external/start-pipeline`；仅获权调用方在环境开启且提供 `event_id` 时可发起自动上架，并在 `webhook_requests (caller_id, event_id)` 事务级实现并发与重放去重、变更参数 `409` 冲突拦截及按调用方隔离的状态与逐件结果读取。[工单 10](issues/10-authorize-and-deduplicate-auto-publish-webhooks.md)

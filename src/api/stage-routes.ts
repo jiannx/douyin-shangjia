@@ -4,6 +4,11 @@ import { isJobId, parseJobId } from '../domain/ids.js';
 import { normalizePipeline } from '../domain/pipeline.js';
 import { parseScopeGrantInput } from '../domain/publish-authorization.js';
 import { resolvePublishPolicy, type PublishPolicy } from '../domain/publish-policy.js';
+import {
+  authenticateExternalWebhookCaller,
+  extractExternalWebhookToken,
+  type ExternalWebhookClient,
+} from '../domain/webhook-auth.js';
 import { stageDevice, stageDeviceLabel } from '../domain/stage-device.js';
 import type { DeviceRunner } from '../runner/device-runner.js';
 import { resolveCaptureImage } from '../store/capture-image.js';
@@ -26,6 +31,8 @@ export interface StageApiRouterOptions {
   captureDir: string;
   publishEnabled: boolean;
   onCallbackEnqueued?: () => void;
+  externalWebhookClients?: readonly ExternalWebhookClient[];
+  internalToken?: string;
 }
 
 function isHttpUrl(value: unknown): value is string {
@@ -136,6 +143,113 @@ export function createStageApiRouter(
       publish_policy: policy ?? undefined,
     });
     return res.status(201).json(created);
+  });
+
+  /**
+   * 外部 Webhook 建单：使用独立外部凭证识别调用方，强校验自动上架权限、环境开关与 (caller_id, event_id) 去重
+   */
+  router.post('/external/jobs', (req, res) => {
+    const suppliedToken = extractExternalWebhookToken({
+      webhookToken: req.get('X-External-Webhook-Token') ?? req.get('X-Webhook-Token'),
+      authorization: req.get('X-External-Authorization') ?? req.get('Authorization'),
+    });
+    const caller = authenticateExternalWebhookCaller(
+      options.externalWebhookClients ?? [],
+      suppliedToken,
+      options.internalToken,
+    );
+    if (!caller) {
+      return res.status(401).json({ error: '外部 Webhook 凭证无效或未配置' });
+    }
+
+    const { event_id, raw_prompt, keyword, pipeline, publish_policy, target_shop_id } = req.body ?? {};
+    const prompt =
+      typeof raw_prompt === 'string' && raw_prompt.trim()
+        ? raw_prompt.trim()
+        : typeof keyword === 'string' && keyword.trim()
+          ? keyword.trim()
+          : '';
+    if (!prompt) {
+      return res.status(400).json({ error: '缺少 raw_prompt 或 keyword' });
+    }
+
+    let cleanEventId: string | undefined;
+    if (event_id !== undefined) {
+      if (typeof event_id !== 'string' || !event_id.trim()) {
+        return res.status(400).json({ error: 'event_id 必须是非空字符串' });
+      }
+      cleanEventId = event_id.trim();
+    }
+
+    let topTarget: string | undefined;
+    if (target_shop_id !== undefined && target_shop_id !== null) {
+      if (typeof target_shop_id !== 'string' || !target_shop_id.trim()) {
+        return res.status(400).json({ error: 'target_shop_id 必须是非空字符串' });
+      }
+      topTarget = target_shop_id.trim();
+    }
+
+    let plan: PipelineStep[];
+    let policy: PublishPolicy | null;
+    try {
+      const rawPipeline =
+        pipeline !== undefined
+          ? pipeline
+          : defaultFullPipeline(typeof keyword === 'string' && keyword.trim() ? keyword.trim() : prompt);
+      plan = normalizePipeline(rawPipeline);
+      policy = resolvePublishPolicy(plan, publish_policy);
+    } catch (error) {
+      return res.status(400).json({ error: (error as Error).message });
+    }
+
+    const draftStep = plan.find(step => step.module === 'M5a_Draft');
+    const stepTarget = typeof draftStep?.params.target_shop_id === 'string' ? draftStep.params.target_shop_id : undefined;
+    if (topTarget !== undefined) {
+      if (!draftStep) {
+        return res.status(400).json({ error: '指定 target_shop_id 需要先选择草稿阶段' });
+      }
+      if (stepTarget && stepTarget !== topTarget) {
+        return res.status(400).json({ error: 'target_shop_id 与草稿阶段参数不一致' });
+      }
+      draftStep.params.target_shop_id = topTarget;
+    }
+
+    const effectiveTargetShopId = topTarget ?? stepTarget ?? null;
+    if (
+      effectiveTargetShopId &&
+      caller.allowed_target_shop_ids &&
+      !caller.allowed_target_shop_ids.includes(effectiveTargetShopId)
+    ) {
+      return res.status(403).json({ error: '当前外部调用方未获授权操作该目标店铺' });
+    }
+
+    if (policy === 'auto') {
+      if (!caller.allow_auto_publish) {
+        return res.status(403).json({ error: '当前外部调用方未获授权使用自动上架策略' });
+      }
+      if (!options.publishEnabled) {
+        return res.status(409).json({ error: '当前环境未开启正式上架，无法创建自动上架任务' });
+      }
+      if (!cleanEventId) {
+        return res.status(400).json({ error: '自动上架请求必须提供稳定的 event_id' });
+      }
+    }
+
+    const outcome = store.createOrDeduplicateWebhookJob({
+      caller_id: caller.caller_id,
+      event_id: cleanEventId,
+      raw_prompt: prompt,
+      pipeline: plan,
+      publish_policy: policy,
+      target_shop_id: effectiveTargetShopId,
+    });
+    if (outcome.status === 'conflict') {
+      return res.status(409).json({ error: outcome.error });
+    }
+    if (outcome.status === 'deduplicated') {
+      return res.status(200).json({ ...outcome.job, caller_id: caller.caller_id, deduplicated: true });
+    }
+    return res.status(201).json({ ...outcome.job, caller_id: caller.caller_id, deduplicated: false });
   });
 
   /**

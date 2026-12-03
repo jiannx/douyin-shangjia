@@ -54,7 +54,13 @@ export async function runM5aDraft(
       try {
         if (useMatchedOffers) {
           if (!web.matchedOfferTarget || !web.draftMatchedOffers) throw new Error('当前 ERP 未启用按商品链接复制');
+          const requestedTargetShop = typeof req.params.target_shop_id === 'string' && req.params.target_shop_id.trim()
+            ? req.params.target_shop_id.trim()
+            : undefined;
           const targetShopId = web.matchedOfferTarget();
+          if (requestedTargetShop && targetShopId !== requestedTargetShop) {
+            throw new Error(`当前 ERP 目标店铺（${targetShopId}）与任务授权目标店铺（${requestedTargetShop}）不一致`);
+          }
           const offers = [...new Set(store.listQualifiedOfferIds(req.job_id, shop.shop_id))];
           const available = offers.filter(id => !store.isOfferCopyBlocked(targetShopId, id));
           const sourceIds = available.slice(0, topN);

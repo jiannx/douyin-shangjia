@@ -7,6 +7,7 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { lintN8nWorkflows } from '../../scripts/lint-n8n.js';
 import { createCallbackDispatcher } from '../../src/api/callback-dispatcher.js';
+import type { ExternalWebhookClient } from '../../src/domain/webhook-auth.js';
 import { DeviceRunner, mockStageExecutor, type StageExecutor } from '../../src/runner/device-runner.js';
 import { createPipelineStageExecutor } from '../../src/runner/real-stage-executor.js';
 import { createApp } from '../../src/server.js';
@@ -25,6 +26,7 @@ async function startServer(
     publishEnabled?: boolean;
     callbackSend?: (url: string, body: string, headers: Record<string, string>) => Promise<void>;
     n8nTrigger?: (url: string, payload: unknown, headers: Record<string, string>) => Promise<void>;
+    externalWebhookClients?: ExternalWebhookClient[];
   } = {},
 ) {
   const store = new TaskStore(opts.dbPath ?? ':memory:');
@@ -40,6 +42,7 @@ async function startServer(
     agyBridgeEnabled: false,
     captureDir: opts.captureDir,
     callbackSend: opts.callbackSend,
+    externalWebhookClients: opts.externalWebhookClients,
   });
   const server = await new Promise<http.Server>(resolve => {
     const s = app.listen(0, 'localhost', () => resolve(s));
@@ -67,9 +70,10 @@ describe('L0: n8n workflow contract lint', () => {
   it('validates all workflow JSON files in n8n/ with zero errors', () => {
     const result = lintN8nWorkflows();
     expect(result.errors).toEqual([]);
-    expect(result.files).toBe(8);
+    expect(result.files).toBe(9);
     expect(result.webhooks).toEqual(
       expect.arrayContaining([
+        'external/start-pipeline',
         'start-pipeline',
         'publish-approved',
         'stage-m1-discover',
@@ -1921,5 +1925,251 @@ describe('L1 & L2: Worker atomic API, callback retry, and Dashboard n8n triggers
       status: 'finalized',
       counts: { total: 1, published: 1, failed: 0, unverified: 0, pending: 0 },
     });
+  });
+
+  it('authorizes external webhooks with independent tokens, deduplicates concurrent/replayed auto-publish requests, rejects conflicts, and isolates callers across restarts', async () => {
+    const clients: ExternalWebhookClient[] = [
+      {
+        caller_id: 'erp-alpha',
+        token: 'ext-alpha-secret',
+        allow_auto_publish: true,
+        allowed_target_shop_ids: ['shop-alpha'],
+      },
+      {
+        caller_id: 'erp-beta',
+        token: 'ext-beta-secret',
+        allow_auto_publish: true,
+        allowed_target_shop_ids: ['shop-beta'],
+      },
+      {
+        caller_id: 'erp-viewer',
+        token: 'ext-viewer-secret',
+        allow_auto_publish: false,
+      },
+    ];
+
+    const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'n8n-t10-webhook-'));
+    cleanups.push(async () => fs.rmSync(dbDir, { recursive: true, force: true }));
+    const dbPath = path.join(dbDir, 't10.db');
+
+    // 1. publishEnabled = false blocks external auto-publish creation with 409 without persisting a job.
+    const disabledCtx = await startServer(mockStageExecutor, {
+      dbPath,
+      publishEnabled: false,
+      externalWebhookClients: clients,
+    });
+    try {
+      const blocked = await fetch(`${disabledCtx.baseUrl}/api/external/jobs`, {
+        method: 'POST',
+        headers: { ...jsonHeaders(), 'X-External-Webhook-Token': 'ext-alpha-secret' },
+        body: JSON.stringify({ event_id: 'evt-disabled', keyword: '禁开自动', publish_policy: 'auto' }),
+      });
+      expect(blocked.status).toBe(409);
+      expect(disabledCtx.store.listJobs(undefined, 20, 0)).toEqual([]);
+    } finally {
+      await disabledCtx.close();
+    }
+
+    // 2. publishEnabled = true enforces credentials, caller allowlist, event_id, shop scope, concurrency dedup, conflict & restart persistence.
+    const submitCalls: Array<{ jobId: string; batchId: string; draftIds: string[] }> = [];
+    let ctx1Ref: Awaited<ReturnType<typeof startServer>> | undefined;
+    const ctx1 = await startServer(async req => {
+      return createPipelineStageExecutor({
+        store: ctx1Ref!.store,
+        mobile: {
+          discoverDouyinItems: vi.fn(async () => [
+            { title: 'Webhook夹克', price: 110, sales: 120, image_path: 'w.png' },
+          ]),
+          searchPddByImage: vi.fn(async () => []),
+        },
+        web: {
+          search1688ByImage: vi.fn(async () => [{
+            shopId: 'sup-alpha',
+            shopName: '外部供应商',
+            shopUrl: 'https://sup-alpha.1688.com',
+            supportsDropshipping: true,
+            repeatBuyerRate: 0.4,
+            ratingScore: 4.8,
+            unitPrice: 30,
+            offerId: '101610100001',
+          }]),
+          matchedOfferTarget: () => 'shop-alpha',
+          draftTopProducts: vi.fn(),
+          async draftMatchedOffers(input) {
+            input.beforeSave();
+            return [{ source_id: input.sourceIds[0], status: 'draft' as const, product_id: 'ext_d_1' }];
+          },
+          verifyPublished: vi.fn(async () => []),
+          async publishDraftBatch(input) {
+            input.beforeSubmit();
+            submitCalls.push({ jobId: input.jobId, batchId: input.batchId, draftIds: [...input.draftIds] });
+            return {
+              published_ids: input.draftIds,
+              items: [{ draft_id: 'ext_d_1', status: 'published' as const, douyin_product_id: 'dy-ext-1', evidence: '外部自动上架已核验' }],
+            };
+          },
+        },
+        publishEnabled: true,
+      })(req);
+    }, { dbPath, publishEnabled: true, externalWebhookClients: clients });
+    ctx1Ref = ctx1;
+
+    const extPost = (urlToken: string, body: unknown, extraHeaders: Record<string, string> = {}) =>
+      fetch(`${ctx1.baseUrl}/api/external/jobs`, {
+        method: 'POST',
+        headers: { ...jsonHeaders(), 'X-External-Webhook-Token': urlToken, ...extraHeaders },
+        body: JSON.stringify(body),
+      });
+
+    let alphaJobId: string;
+    let betaJobId: string;
+    try {
+      // Missing / wrong / internal token all rejected 401.
+      expect((await extPost('wrong-secret', { keyword: '夹克' })).status).toBe(401);
+      expect((await extPost(testAuth, { event_id: 'e1', keyword: '夹克', publish_policy: 'auto' })).status).toBe(401);
+
+      // Unauthorized caller rejected on auto, allowed on draft_only; owner_id ignores spoofing.
+      expect((await extPost('ext-viewer-secret', {
+        event_id: 'e-view', keyword: '夹克', publish_policy: 'auto',
+      })).status).toBe(403);
+      const viewerDraft = await extPost('ext-viewer-secret', {
+        keyword: '只读预览', owner_id: 'dashboard:spoof', source: 'dashboard', publish_policy: 'draft_only',
+      });
+      expect(viewerDraft.status).toBe(201);
+      expect(await viewerDraft.json()).toMatchObject({
+        source: 'integration',
+        owner_id: 'webhook:erp-viewer',
+        publish_policy: 'draft_only',
+      });
+
+      // Missing event_id on auto -> 400; disallowed shop scope -> 403.
+      expect((await extPost('ext-alpha-secret', { keyword: '缺ID', publish_policy: 'auto' })).status).toBe(400);
+      expect((await extPost('ext-alpha-secret', {
+        event_id: 'e-bad-shop', keyword: '越权店铺', publish_policy: 'auto', target_shop_id: 'shop-beta',
+      })).status).toBe(403);
+
+      // 5 concurrent identical requests for (erp-alpha, evt-same-1) -> 1 created (201) + 4 deduplicated (200), same job_id.
+      const basePipeline = [
+        { module: 'M1_Discover', params: { keyword: '并发夹克', limit: 1 } },
+        { module: 'M3_Sourcing', params: {} },
+        { module: 'M4_Enrich', params: { min_margin: 0.3 } },
+        { module: 'M5a_Draft', params: { erp: 'doudian', copy_mode: 'matched_offers' } },
+      ];
+      const concurrent = await Promise.all(
+        Array.from({ length: 5 }, () =>
+          extPost('ext-alpha-secret', {
+            event_id: 'evt-same-1',
+            keyword: '并发夹克',
+            target_shop_id: 'shop-alpha',
+            publish_policy: 'auto',
+            pipeline: basePipeline,
+          }),
+        ),
+      );
+      expect(concurrent.filter(r => r.status === 201)).toHaveLength(1);
+      expect(concurrent.filter(r => r.status === 200)).toHaveLength(4);
+      const concurrentBodies = await Promise.all(concurrent.map(r => r.json() as Promise<{ job_id: string }>));
+      const uniqueIds = new Set(concurrentBodies.map(b => b.job_id));
+      expect(uniqueIds.size).toBe(1);
+      alphaJobId = [...uniqueIds][0];
+
+      // Key-reordered sequential replay returns 200 with identical job_id.
+      const reorderedReplay = await extPost('ext-alpha-secret', {
+        publish_policy: 'auto',
+        target_shop_id: 'shop-alpha',
+        pipeline: [
+          { module: 'M1_Discover', params: { limit: 1, keyword: '并发夹克' } },
+          { module: 'M3_Sourcing', params: {} },
+          { module: 'M4_Enrich', params: { min_margin: 0.3 } },
+          { module: 'M5a_Draft', params: { copy_mode: 'matched_offers', erp: 'doudian' } },
+        ],
+        keyword: '并发夹克',
+        event_id: 'evt-same-1',
+      });
+      expect(reorderedReplay.status).toBe(200);
+      expect(await reorderedReplay.json()).toMatchObject({ job_id: alphaJobId, deduplicated: true });
+
+      // Mutating limit or policy on same (caller, event_id) -> 409 Conflict.
+      expect((await extPost('ext-alpha-secret', {
+        event_id: 'evt-same-1',
+        keyword: '并发夹克',
+        target_shop_id: 'shop-alpha',
+        publish_policy: 'manual_review',
+        pipeline: basePipeline,
+      })).status).toBe(409);
+      expect((await extPost('ext-alpha-secret', {
+        event_id: 'evt-same-1',
+        keyword: '并发夹克',
+        target_shop_id: 'shop-alpha',
+        publish_policy: 'auto',
+        pipeline: [
+          { module: 'M1_Discover', params: { keyword: '并发夹克', limit: 2 } },
+          ...basePipeline.slice(1),
+        ],
+      })).status).toBe(409);
+
+      // Different caller using same event_id gets an independent job_id!
+      const betaRes = await extPost('ext-beta-secret', {
+        event_id: 'evt-same-1',
+        keyword: '并发夹克',
+        target_shop_id: 'shop-beta',
+        publish_policy: 'auto',
+        pipeline: basePipeline,
+      });
+      expect(betaRes.status).toBe(201);
+      const betaBody = await betaRes.json() as { job_id: string };
+      betaJobId = betaBody.job_id;
+      expect(betaJobId).not.toBe(alphaJobId);
+
+      // Execute alpha's auto pipeline once -> device receives 1 submission.
+      const internalPost = (p: string, body: unknown) =>
+        fetch(`${ctx1.baseUrl}/api${p}`, { method: 'POST', headers: jsonHeaders(), body: JSON.stringify(body) });
+      for (const [idx, step] of basePipeline.entries()) {
+        const sRes = await (await internalPost(`/stages/${step.module}`, {
+          job_id: alphaJobId, step_index: idx, orchestrated: true, sync: true,
+        })).json();
+        expect((await internalPost(`/jobs/${alphaJobId}/transition`, {
+          step_index: idx, module: step.module, execution_id: sRes.execution_id, action: 'continue',
+        })).status).toBe(200);
+      }
+      const m5bRes = await (await internalPost('/stages/M5b_Publish', {
+        job_id: alphaJobId, step_index: basePipeline.length, orchestrated: true, sync: true,
+      })).json();
+      expect((await internalPost(`/jobs/${alphaJobId}/transition`, {
+        step_index: basePipeline.length, module: 'M5b_Publish', execution_id: m5bRes.execution_id, action: 'done',
+      })).status).toBe(200);
+      expect(submitCalls).toHaveLength(1);
+    } finally {
+      await ctx1.close();
+    }
+
+    // 3. Restart Worker -> verify persistence via caller-scoped GET /webhooks/jobs/:jobId.
+    const ctx2 = await startServer(mockStageExecutor, { dbPath, publishEnabled: true, externalWebhookClients: clients });
+    cleanups.push(ctx2.close);
+
+    // Internal token cannot read external webhook endpoint.
+    expect((await fetch(`${ctx2.baseUrl}/webhooks/jobs/${alphaJobId}`, {
+      headers: { 'X-Webhook-Token': testAuth },
+    })).status).toBe(401);
+
+    // Another caller cannot read alpha's job.
+    expect((await fetch(`${ctx2.baseUrl}/webhooks/jobs/${alphaJobId}`, {
+      headers: { Authorization: 'Bearer ext-beta-secret' },
+    })).status).toBe(404);
+
+    // Owner caller reads persisted status, policy, per-item results, and finalized report.
+    const alphaDetailRes = await fetch(`${ctx2.baseUrl}/webhooks/jobs/${alphaJobId}`, {
+      headers: { Authorization: 'Bearer ext-alpha-secret' },
+    });
+    expect(alphaDetailRes.status).toBe(200);
+    expect(await alphaDetailRes.json()).toMatchObject({
+      caller_id: 'erp-alpha',
+      job: { job_id: alphaJobId, status: 'done', publish_policy: 'auto' },
+      publish_report: { status: 'finalized', counts: { total: 1, published: 1, failed: 0, unverified: 0, pending: 0 } },
+      publish_items: [expect.objectContaining({ draft_id: 'ext_d_1', status: 'published', douyin_product_id: 'dy-ext-1' })],
+    });
+    expect((await fetch(`${ctx2.baseUrl}/webhooks/jobs/${betaJobId}`, {
+      headers: { 'X-Webhook-Token': 'ext-beta-secret' },
+    })).status).toBe(200);
   });
 });

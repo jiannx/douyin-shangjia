@@ -137,7 +137,11 @@ export function lintN8nWorkflows(dir = path.resolve('n8n')): { files: number; we
           errors.push(`${file}: 节点 "${node.name}" 仍指向已废弃的 3101 飞书网关（修复：改用 $env.WORKER_BASE_URL 指向 3100 Worker）`);
         }
 
-        const callsWorkerApi = url.includes('/api/jobs') || url.includes('/api/stages/') || url.includes('/api/stage-recovery');
+        const callsWorkerApi =
+          url.includes('/api/jobs') ||
+          url.includes('/api/external/jobs') ||
+          url.includes('/api/stages/') ||
+          url.includes('/api/stage-recovery');
         if (callsWorkerApi && !hasWorkerTokenHeader(node)) {
           errors.push(`${file}: 节点 "${node.name}" 调用 Worker API 但未携带 X-Worker-Token 请求头（修复：在 headerParameters 中加入 X-Worker-Token = $env.INTERNAL_API_TOKEN）`);
         }

@@ -5,6 +5,12 @@ import { createAgyOpenAiBridge } from './adapters/agy-openai-bridge.js';
 import { createCallbackDispatcher, type CallbackDispatcherOptions } from './api/callback-dispatcher.js';
 import { createStageApiRouter } from './api/stage-routes.js';
 import { createDashboard, type DashboardN8nOptions } from './dashboard/router.js';
+import {
+  authenticateExternalWebhookCaller,
+  extractExternalWebhookToken,
+  parseExternalWebhookClients,
+  type ExternalWebhookClient,
+} from './domain/webhook-auth.js';
 import { matchesInternalToken, requireInternalToken } from './internal-token.js';
 import { DeviceRunner, mockStageExecutor } from './runner/device-runner.js';
 import { createLiveRunner } from './runner/live-runner.js';
@@ -29,12 +35,15 @@ interface WorkerOptions {
   agyBin?: string;
   agyDefaultModel?: string;
   callbackSend?: CallbackDispatcherOptions['send'];
+  externalWebhookClients?: ExternalWebhookClient[];
 }
 
 export function createApp(store: TaskStore, runner: DeviceRunner, options: WorkerOptions = {}) {
   const app = express();
   const rawToken = options.token ?? process.env.INTERNAL_API_TOKEN ?? '';
   const token = Buffer.from(rawToken);
+  const externalWebhookClients = options.externalWebhookClients ??
+    parseExternalWebhookClients(process.env.EXTERNAL_WEBHOOK_CLIENTS_JSON, rawToken);
   const mock = options.mock ?? EXECUTION_MODE === 'mock';
   const publishEnabled = options.publishEnabled ?? true;
   store.releaseInterruptedPublishExecutions();
@@ -84,7 +93,28 @@ export function createApp(store: TaskStore, runner: DeviceRunner, options: Worke
     captureDir,
     publishEnabled,
     onCallbackEnqueued: () => { void callbackDispatcher.flush(); },
+    externalWebhookClients,
+    internalToken: rawToken,
   }));
+  app.get('/webhooks/jobs/:jobId', (req, res) => {
+    const supplied = extractExternalWebhookToken({
+      webhookToken: req.get('X-Webhook-Token'),
+      authorization: req.get('Authorization'),
+    });
+    const caller = authenticateExternalWebhookCaller(externalWebhookClients, supplied, rawToken);
+    if (!caller) {
+      return res.status(401).json({ error: '外部 Webhook 凭证无效或未配置' });
+    }
+    const details = store.describeJob(req.params.jobId);
+    if (!details || details.job.owner_id !== `webhook:${caller.caller_id}`) {
+      return res.status(404).json({ error: 'Job not found' });
+    }
+    return res.status(200).json({
+      ...details,
+      caller_id: caller.caller_id,
+      publish_enabled: publishEnabled,
+    });
+  });
   app.use('/internal', (req, res, next) => {
     if (!matchesInternalToken(token, req.get('X-Worker-Token'))) return res.sendStatus(401);
     next();

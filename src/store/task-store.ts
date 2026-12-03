@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { initializeSchema } from './initialize-schema.js';
 import { createRequire } from 'node:module';
@@ -24,7 +25,8 @@ import {
   type PublishReconciliationDecision,
   type PublishReport,
 } from '../domain/publish-verification.js';
-import { resolvePublishPolicy } from '../domain/publish-policy.js';
+import { resolvePublishPolicy, type PublishPolicy } from '../domain/publish-policy.js';
+import { canonicalWebhookFingerprint, deterministicWebhookJobId } from '../domain/webhook-auth.js';
 import { stageDevice, type StageDevice } from '../domain/stage-device.js';
 import { DISCOVERY_TIMEOUT_MESSAGE, MAX_DISCOVERY_MINUTES, type DiscoveryEvent, type DiscoveryProgress } from '../domain/discovery-progress.js';
 import { is1688OfferId } from '../domain/sourcing-1688.js';
@@ -158,6 +160,77 @@ export class TaskStore {
       this.createJob(input);
       this.enqueueOrStart(input.job_id);
       return this.getJob(input.job_id)!;
+    });
+  }
+
+  createOrDeduplicateWebhookJob(input: {
+    caller_id: string;
+    event_id?: string;
+    raw_prompt: string;
+    pipeline: PipelineStep[];
+    publish_policy: PublishPolicy | null;
+    target_shop_id?: string | null;
+  }):
+    | { status: 'created'; job: JobRecord }
+    | { status: 'deduplicated'; job: JobRecord }
+    | { status: 'conflict'; error: string } {
+    return this.withTransaction(() => {
+      const eventId = input.event_id?.trim() || undefined;
+      const fingerprint = canonicalWebhookFingerprint({
+        raw_prompt: input.raw_prompt,
+        pipeline: input.pipeline,
+        publish_policy: input.publish_policy,
+        target_shop_id: input.target_shop_id ?? null,
+      });
+
+      if (eventId) {
+        const existing = this.db
+          .prepare('SELECT job_id, request_fingerprint FROM webhook_requests WHERE caller_id = ? AND event_id = ?')
+          .get(input.caller_id, eventId) as { job_id: string; request_fingerprint: string } | undefined;
+        if (existing) {
+          if (existing.request_fingerprint !== fingerprint) {
+            return {
+              status: 'conflict' as const,
+              error: '相同 event_id 已存在但任务参数、上架策略或授权范围不一致',
+            };
+          }
+          const existingJob = this.getJob(existing.job_id);
+          if (!existingJob) {
+            throw new Error(`Missing deduplicated job: ${existing.job_id}`);
+          }
+          return { status: 'deduplicated' as const, job: existingJob };
+        }
+      }
+
+      const jobId = eventId
+        ? deterministicWebhookJobId(input.caller_id, eventId)
+        : `job_${randomUUID()}`;
+      const policy = resolvePublishPolicy(input.pipeline, input.publish_policy ?? undefined);
+      this.db
+        .prepare(`
+          INSERT INTO jobs (job_id, source, owner_id, raw_prompt, pipeline_json, publish_policy)
+          VALUES (?, 'integration', ?, ?, ?, ?)
+        `)
+        .run(
+          jobId,
+          `webhook:${input.caller_id}`,
+          input.raw_prompt,
+          JSON.stringify(input.pipeline),
+          policy,
+        );
+      if (eventId) {
+        this.db
+          .prepare(`
+            INSERT INTO webhook_requests (caller_id, event_id, job_id, request_fingerprint, publish_policy)
+            VALUES (?, ?, ?, ?, ?)
+          `)
+          .run(input.caller_id, eventId, jobId, fingerprint, policy);
+      }
+      const created = this.getJob(jobId);
+      if (!created) {
+        throw new Error(`Failed to load newly created webhook job: ${jobId}`);
+      }
+      return { status: 'created' as const, job: created };
     });
   }
 
