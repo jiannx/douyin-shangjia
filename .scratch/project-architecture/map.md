@@ -30,3 +30,5 @@
 - **Q17 Webhook 凭证**。外部 Webhook 使用独立凭证，通过配置指定允许选择自动上架的调用方。
 - **Q18 Webhook 重复请求**。自动上架请求需要稳定的 `event_id`。同一调用方以同一 ID 重发原请求时返回原任务，复用 ID 提交不同参数时拒绝。
 - **任务流转已实现**。n8n 提交流转，Worker 校验并持久化。Mock 端到端验证了 M4 零达标结束和完整流水线。[工单 01](issues/01-n8n-job-transitions.md)
+- **阶段结果恢复已实现**。阶段执行记录、待发回调与流转结果持久化并在重复派发/恢复时复用，定期恢复流覆盖主流水线与 M5b 派发补齐。[工单 02](issues/02-recover-job-transitions.md)
+- **任务级上架策略已实现**。`draft_only` 与默认 `manual_review` 随任务持久化并兼容历史 `publish_after_review: false`，共用 `M5a_Draft` 与草稿汇总报告。[工单 04](issues/04-persist-job-publish-policy.md)
