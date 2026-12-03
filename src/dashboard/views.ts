@@ -1,5 +1,6 @@
 import { is1688OfferId } from '../domain/sourcing-1688.js';
 import type { PublishPolicy } from '../domain/publish-policy.js';
+import { stageDeviceLabel } from '../domain/stage-device.js';
 import type { PddPriceCandidate } from '../domain/floor-price.js';
 import { DEFAULT_DISCOVERY_MINUTES, MAX_DISCOVERY_MINUTES, type DiscoveryEvent } from '../domain/discovery-progress.js';
 import { douyinProductUrl, pddProductUrl } from '../domain/product-links.js';
@@ -488,9 +489,11 @@ function availableActions(
         data.retry_discovery ? '继续补足选品' : job.error_msg === ANDROID_SCREEN_ASLEEP_MESSAGE ? '已解锁，继续执行' : '已处理，继续执行',
         { review_id: data.failure_id });
     case 'paused_captcha': {
-      if (latest?.status !== 'paused_captcha') return '';
-      const params = { step_index: job.current_step, pause_id: latest.id };
-      const label = parseRecord(latest.summary_json).reason === 'android_unlock_required' ? '已解锁，继续执行' : '已处理，继续执行';
+      const pause = data.pause;
+      if (!pause && latest?.status !== 'paused_captcha') return '';
+      const params = { step_index: pause?.step_index ?? job.current_step, pause_id: pause?.pause_id ?? latest!.id };
+      const reason = pause?.reason ?? parseRecord(latest?.summary_json).reason;
+      const label = reason === 'android_unlock_required' ? '已解锁，继续执行' : '已处理，继续执行';
       return action('resume_captcha', label, params) +
         (job.pipeline[job.current_step]?.module === 'M1_Discover' ? action('cancel_job', '取消任务', params, true) : '');
     }
@@ -571,10 +574,15 @@ export function detailPage(data: Detail, options: {
     return `<li${cls}${currentAttr}>${e(stageName(step.module))}</li>`;
   }).join('');
 
-  const pauseShot = job.status === 'paused_captcha' && typeof latest?.screenshot_path === 'string' && latest.screenshot_path
-    ? `<div class="mt-2"><a href="${link}/image/step/${e(latest.id)}" target="_blank" rel="noopener">
-        <img class="pause-shot" src="${link}/image/step/${e(latest.id)}" alt="现场截图">
-      </a></div>`
+  const pauseShot = job.status === 'paused_captcha'
+    ? (data.pause?.has_screenshot
+      ? `<div class="mt-2"><a href="${link}/image/step/${e(data.pause.pause_id)}" target="_blank" rel="noopener">
+          <img class="pause-shot" src="${link}/image/step/${e(data.pause.pause_id)}" alt="现场截图">
+        </a></div>`
+      : data.pause ? '<div class="small text-body-secondary mt-1">当前暂停未附带截图，请在对应设备查看现场。</div>' : '')
+    : '';
+  const pauseMeta = job.status === 'paused_captcha' && data.pause
+    ? `<div class="small mt-1">暂停阶段：${e(stageName(data.pause.module))} · 受影响设备：${e(data.pause.device ? stageDeviceLabel(data.pause.device) : '—')}</div>`
     : '';
 
   const stageRows = steps.map(step => {
@@ -650,7 +658,7 @@ export function detailPage(data: Detail, options: {
       </dl>
       <ol class="workflow" aria-label="执行流程">${workflowItems}</ol>
       ${discoveryNotice ? `<div class="discovery-note" role="status">${e(discoveryNotice)}</div>` : ''}
-      ${reason ? `<div class="alert ${job.status === 'failed' ? 'alert-danger' : 'alert-warning'}" role="status">${e(reason)}${pauseShot}</div>` : ''}
+      ${reason ? `<div class="alert ${job.status === 'failed' ? 'alert-danger' : 'alert-warning'}" role="status">${e(reason)}${pauseMeta}${pauseShot}</div>` : ''}
       ${copyWarnings.length ? `<div class="alert alert-warning" role="status"><strong>需人工留意</strong><ul class="mb-0 mt-1">${copyWarnings.map(w => `<li>${e(w)}</li>`).join('')}</ul></div>` : ''}
       ${job.status === 'awaiting_publish_confirm' && options.mock ? '<p class="text-body-secondary">模拟审批没有实际草稿商品。</p>' : ''}
       ${job.status === 'awaiting_publish_confirm' && !options.publishEnabled ? '<p class="text-body-secondary">本环境仅保留草稿。</p>' : ''}

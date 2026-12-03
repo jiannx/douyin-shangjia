@@ -3,6 +3,7 @@ import express from 'express';
 import { isJobId, parseJobId } from '../domain/ids.js';
 import { normalizePipeline } from '../domain/pipeline.js';
 import { resolvePublishPolicy, type PublishPolicy } from '../domain/publish-policy.js';
+import { stageDevice, stageDeviceLabel } from '../domain/stage-device.js';
 import type { DeviceRunner } from '../runner/device-runner.js';
 import { resolveCaptureImage } from '../store/capture-image.js';
 import type { TaskStore } from '../store/task-store.js';
@@ -55,6 +56,7 @@ function sanitizeStageResult(result: StageRunResult) {
   const { screenshot_path: _localPath, ...rest } = result;
   return {
     ...rest,
+    ...(result.status === 'paused_captcha' && { device: result.device ?? stageDevice(result.module) }),
     ...(result.status === 'paused_captcha' && result.pause_id !== undefined
       ? { pause_image_path: `/api/jobs/${encodeURIComponent(result.job_id)}/pause-image/${result.pause_id}` }
       : {}),
@@ -249,6 +251,23 @@ export function createStageApiRouter(
       }),
     });
     if (stageReq.saved_result) return res.json(resultPayload(stageReq.saved_result));
+    if (stageReq.blocked_by_device) {
+      if (sync) {
+        return res.status(409).json({
+          error: `${stageDeviceLabel(stageReq.blocked_by_device)}正处于验证码暂停，等待原任务解除后继续`,
+          blocked_by_device: stageReq.blocked_by_device,
+        });
+      }
+      return res.status(202).json({
+        accepted: true,
+        queued: true,
+        job_id,
+        step_index: stageReq.step_index,
+        module: moduleName,
+        callback_configured: false,
+        blocked_by_device: stageReq.blocked_by_device,
+      });
+    }
 
     const executionId = stageReq.execution_id;
     const callbackUrl = orchestrated ? stageReq.callback_url : resume_url;

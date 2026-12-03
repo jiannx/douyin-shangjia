@@ -5,10 +5,12 @@ import path from 'node:path';
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
 import { matchedDraftResult } from '../domain/offer-copy.js';
 import { resolvePublishPolicy } from '../domain/publish-policy.js';
+import { stageDevice, type StageDevice } from '../domain/stage-device.js';
 import { DISCOVERY_TIMEOUT_MESSAGE, MAX_DISCOVERY_MINUTES, type DiscoveryEvent, type DiscoveryProgress } from '../domain/discovery-progress.js';
 import { is1688OfferId } from '../domain/sourcing-1688.js';
 import type {
   CandidateItemRecord,
+  CaptchaPauseInfo,
   CreateJobInput,
   DraftReport,
   InsertCandidateItemInput,
@@ -21,6 +23,7 @@ import type {
   PublishBatchRecord,
   PublishBatchStatus,
   StageCallback,
+  StageName,
   StageRunResult,
   StageRunRequest,
   WorkerNotification,
@@ -49,6 +52,7 @@ interface StageDispatch extends StageRunRequest {
   claimed?: boolean;
   saved_result?: StageRunResult;
   callback_url?: string;
+  blocked_by_device?: StageDevice;
 }
 
 export class TaskStore {
@@ -160,6 +164,7 @@ export class TaskStore {
     return {
       job, items, batches,
       draft_report: this.getDraftReport(jobId),
+      pause: this.currentPauseDetails(job),
       failure_id: this.currentFailureId(job),
       retry_discovery: this.retryDiscoveryStep(job) !== undefined,
       discovery_progress: this.getDiscoveryProgress(jobId),
@@ -210,14 +215,33 @@ export class TaskStore {
     return this.withTransaction(() => this.enqueueOrStart(jobId));
   }
 
-  private enqueueOrStart(jobId: string): 'running' | 'queued' {
-    const busy = this.db
-      .prepare(`
-        SELECT job_id FROM jobs WHERE status IN ('running', 'paused_captcha', 'queued') AND job_id != ? LIMIT 1
-      `)
-      .get(jobId);
+  pausedDeviceJob(device: StageDevice, excludeJobId?: string): JobRecord | null {
+    const paused = this.db.prepare("SELECT * FROM jobs WHERE status = 'paused_captcha' ORDER BY rowid ASC")
+      .all() as unknown as JobRow[];
+    for (const row of paused) {
+      const job = this.mapJobRow(row);
+      if (job.job_id === excludeJobId) continue;
+      const stage = this.stageAtCurrentStep(job);
+      if (stage && stageDevice(stage.module) === device) return job;
+    }
+    return null;
+  }
 
-    const nextStatus = busy ? 'queued' : 'running';
+  private canRunStageNow(job: JobRecord, excludeJobId?: string): boolean {
+    const stage = this.stageAtCurrentStep(job);
+    if (!stage) return false;
+    const device = stageDevice(stage.module);
+    return !device || !this.pausedDeviceJob(device, excludeJobId ?? job.job_id);
+  }
+
+  private enqueueOrStart(jobId: string): 'running' | 'queued' {
+    const job = this.getJob(jobId);
+    const hasRunning = Boolean(this.db.prepare("SELECT job_id FROM jobs WHERE status = 'running' AND job_id != ? LIMIT 1").get(jobId));
+    const readyAhead = (this.db.prepare("SELECT * FROM jobs WHERE status = 'queued' AND job_id != ? ORDER BY created_at ASC, rowid ASC")
+      .all(jobId) as unknown as JobRow[]).some(row => this.canRunStageNow(this.mapJobRow(row)));
+    const readySelf = Boolean(job && this.canRunStageNow(job, jobId));
+
+    const nextStatus = hasRunning || readyAhead || !readySelf ? 'queued' : 'running';
     this.updateJobStatus(jobId, nextStatus, { error_msg: null });
     return nextStatus;
   }
@@ -269,7 +293,7 @@ export class TaskStore {
           if (job.status !== 'paused_captcha' || args.step_index !== job.current_step || typeof args.pause_id !== 'number' ||
               this.currentPauseId(job.job_id, job.current_step) !== args.pause_id) return false;
           this.appendStepLog({ job_id: job.job_id, step_index: job.current_step, module_name: job.pipeline[job.current_step]?.module ?? 'M5b_Publish', status: 'resumed' });
-          this.updateJobStatus(job.job_id, 'running');
+          this.updateJobStatus(job.job_id, 'running', { error_msg: null });
           line = '继续执行暂停的阶段。';
           break;
         case 'retry_failed':
@@ -328,20 +352,20 @@ export class TaskStore {
   dequeueNextJob(): JobRecord | null {
     const row = this.withTransaction((): JobRow | undefined => {
       const busy = this.db
-        .prepare(`SELECT job_id FROM jobs WHERE status IN ('running', 'paused_captcha') LIMIT 1`)
+        .prepare(`SELECT job_id FROM jobs WHERE status = 'running' LIMIT 1`)
         .get();
       if (busy) {
         return undefined;
       }
-      const next = this.db
+      const queued = this.db
         .prepare(`
           SELECT * FROM jobs
           WHERE status = 'queued'
           ORDER BY created_at ASC, rowid ASC
-          LIMIT 1
         `)
-        .get() as JobRow | undefined;
+        .all() as unknown as JobRow[];
 
+      const next = queued.find(candidate => this.canRunStageNow(this.mapJobRow(candidate)));
       if (!next) {
         return undefined;
       }
@@ -735,10 +759,44 @@ export class TaskStore {
     if (pause?.id === pauseId) return pause.screenshot_path;
   }
 
+  currentPauseDetails(job: JobRecord): CaptchaPauseInfo | null {
+    if (job.status !== 'paused_captcha') return null;
+    const pause = this.currentPause(job.job_id, job.current_step);
+    if (!pause) return null;
+    let summary: Record<string, unknown> = {};
+    try {
+      const parsed: unknown = pause.summary_json ? JSON.parse(pause.summary_json) : null;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) summary = parsed as Record<string, unknown>;
+    } catch {
+      summary = {};
+    }
+    const moduleName = pause.module_name as StageName;
+    const hasScreenshot = typeof pause.screenshot_path === 'string' && pause.screenshot_path.length > 0;
+    return {
+      pause_id: pause.id,
+      step_index: job.current_step,
+      module: moduleName,
+      device: stageDevice(moduleName),
+      reason: typeof summary.reason === 'string' ? summary.reason : undefined,
+      message: typeof summary.message === 'string' ? summary.message : (job.error_msg ?? undefined),
+      has_screenshot: hasScreenshot,
+      ...(hasScreenshot && { pause_image_path: `/api/jobs/${encodeURIComponent(job.job_id)}/pause-image/${pause.id}` }),
+      created_at: pause.created_at,
+    };
+  }
+
   private currentPause(jobId: string, stepIndex: number) {
     const row = this.db.prepare(`
-      SELECT id, status, screenshot_path FROM job_step_logs WHERE job_id = ? AND step_index = ? ORDER BY id DESC LIMIT 1
-    `).get(jobId, stepIndex) as { id: number; status: string; screenshot_path: string | null } | undefined;
+      SELECT id, module_name, status, summary_json, screenshot_path, created_at
+      FROM job_step_logs WHERE job_id = ? AND step_index = ? ORDER BY id DESC LIMIT 1
+    `).get(jobId, stepIndex) as {
+      id: number;
+      module_name: string;
+      status: string;
+      summary_json: string | null;
+      screenshot_path: string | null;
+      created_at: string;
+    } | undefined;
     if (row?.status === 'paused_captcha') return row;
   }
 
@@ -854,6 +912,10 @@ export class TaskStore {
   startStage(req: StageRunRequest): { stage: StageRunRequest; attempt: number } {
     return this.withTransaction(() => {
       const stage = this.requireStage(req);
+      const device = stageDevice(stage.module);
+      if (device && this.pausedDeviceJob(device, req.job_id)) {
+        throw new Error('设备处于验证码暂停，等待原任务解除');
+      }
       if (req.execution_id !== undefined) {
         const execution = this.pendingExecution(req.job_id);
         if (execution?.execution_id !== req.execution_id || execution.result_json !== null || this.latestLogId(req.job_id) !== req.execution_id) {
@@ -898,6 +960,7 @@ export class TaskStore {
       });
       if (result.status === 'paused_captcha') {
         result.pause_id = logId;
+        result.device = result.device ?? stageDevice(result.module);
       }
       if (callback) this.enqueueCallback(result.job_id, result.module, callback.url, callback.payload(result));
       if (managed) {
@@ -949,22 +1012,29 @@ export class TaskStore {
 
   listRecoverableStages(publishEnabled: boolean): Array<Pick<StageRunRequest, 'job_id' | 'module' | 'step_index'>> {
     const active = this.db.prepare("SELECT * FROM jobs WHERE status IN ('running', 'queued') ORDER BY rowid").all() as unknown as JobRow[];
+    const runningJobId = active.find(row => row.status === 'running')?.job_id;
     return active.flatMap(row => {
       const job = this.mapJobRow(row);
       const stage = this.stageAtCurrentStep(job);
       if (!stage || (!publishEnabled && stage.module === 'M5b_Publish')) return [];
       const { job_id, module, step_index } = stage;
       const candidate = { job_id, module, step_index };
+      const device = stageDevice(module);
+      const blockedByPausedDevice = Boolean(device && this.pausedDeviceJob(device, job_id));
       const execution = this.executionAtStage(job_id, step_index, module);
       if (execution) {
-        return execution.transitioned_at === null && (execution.result_json !== null || execution.claimed_at === null)
-          ? [candidate] : [];
+        if (execution.transitioned_at !== null) return [];
+        if (execution.result_json !== null) return [candidate];
+        return execution.claimed_at === null && !blockedByPausedDevice ? [candidate] : [];
       }
+      if (blockedByPausedDevice) return [];
+      if (job.status === 'queued' && runningJobId && runningJobId !== job_id) return [];
       const latest = this.db.prepare(`
         SELECT step_index, status FROM job_step_logs WHERE job_id = ? ORDER BY id DESC LIMIT 1
       `).get(job_id);
       if (latest?.step_index === step_index) return latest.status === 'resumed' ? [candidate] : [];
       if (module === 'M5b_Publish') return [candidate];
+      if (step_index === 0 && !latest && job.status === 'queued') return [candidate];
       if (latest?.step_index !== step_index - 1 || latest.status !== 'done') return [];
       const previousModule = job.pipeline[step_index - 1].module;
       const previous = this.executionAtStage(job_id, step_index - 1, previousModule);
@@ -1078,14 +1148,32 @@ export class TaskStore {
         if (job.publish_policy === 'draft_only' || !batches.some(b => b.confirmed_at)) {
           throw new Error('缺少已审批的草稿批次，无法执行正式上架');
         }
-        if (orchestration && (stepIndex !== job.current_step || !['queued', 'running'].includes(job.status))) {
+        const resumingPublish = orchestration?.stepIndex === undefined && ['paused_captcha', 'failed'].includes(job.status);
+        if (orchestration && (stepIndex !== job.current_step || (!resumingPublish && !['queued', 'running'].includes(job.status)))) {
           throw new Error('任务阶段已失效');
+        }
+        const device = stageDevice('M5b_Publish');
+        if (device && this.pausedDeviceJob(device, jobId)) {
+          this.updateJobStatus(jobId, 'queued', { current_step: stepIndex });
+          return { job_id: jobId, step_index: stepIndex, module: 'M5b_Publish', params: {}, blocked_by_device: device };
+        }
+        if (job.status === 'paused_captcha' || job.status === 'failed') {
+          this.appendStepLog({ job_id: jobId, step_index: stepIndex, module_name: 'M5b_Publish', status: 'resumed' });
         }
         this.updateJobStatus(jobId, 'running', { current_step: stepIndex, error_msg: null });
         return this.reserveStage({ job_id: jobId, step_index: stepIndex, module: 'M5b_Publish', params: {} }, orchestration);
       }
 
       if (orchestration && stepIndex !== job.current_step) throw new Error('任务阶段已失效');
+
+      const device = stageDevice(moduleName);
+      if (device && this.pausedDeviceJob(device, jobId)) {
+        this.updateJobStatus(jobId, 'queued', { current_step: stepIndex });
+        return {
+          job_id: jobId, step_index: stepIndex, module: moduleName,
+          params: job.pipeline[stepIndex]?.params ?? {}, blocked_by_device: device,
+        };
+      }
 
       const nextPipeline = job.pipeline.map((step, idx) =>
         idx === stepIndex && overrideParams

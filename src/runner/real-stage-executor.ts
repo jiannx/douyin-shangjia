@@ -4,6 +4,7 @@ import { calculateFloorPrice } from '../domain/floor-price.js';
 import { runEnrichFilter } from '../domain/enrich-engine.js';
 import { is1688OfferId, selectBest1688Supplier } from '../domain/sourcing-1688.js';
 import { usesMatchedOfferCopy } from '../domain/pipeline.js';
+import { stageDevice } from '../domain/stage-device.js';
 import type { TaskStore } from '../store/task-store.js';
 import type { StageRunRequest, StageRunResult } from '../types.js';
 import type { StageExecutor } from './device-runner.js';
@@ -49,12 +50,18 @@ export function createPipelineStageExecutor(deps: PipelineExecutorDeps): StageEx
       }
     } catch (err) {
       if (err instanceof CaptchaDetectedError) {
+        const device = stageDevice(req.module);
         return {
           job_id: req.job_id,
           step_index: req.step_index,
           module: req.module,
           status: 'paused_captcha',
-          summary: { message: err.message, ...(err.reason && { reason: err.reason }) },
+          device,
+          summary: {
+            message: err.message,
+            ...(err.reason && { reason: err.reason }),
+            ...(device && { device }),
+          },
           screenshot_path: err.screenshotPath,
         };
       }

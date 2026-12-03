@@ -644,4 +644,194 @@ describe('L1 & L2: Worker atomic API, callback retry, and Dashboard n8n triggers
       payload: { job_id: jobId, publish: true },
     });
   });
+
+  it('isolates paused device scenes, runs ready stages on the other device, and resumes idempotently', async () => {
+    const captureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'n8n-device-pause-'));
+    cleanups.push(async () => fs.rmSync(captureDir, { recursive: true, force: true }));
+
+    const executed: string[] = [];
+    const triggered: Array<{ url: string; payload: Record<string, unknown> }> = [];
+    let pauseAndroidOnce = true;
+    let pauseChromeOnce = true;
+
+    const ctx = await startServer(async req => {
+      executed.push(`${req.job_id}:${req.module}`);
+      if (req.module === 'M1_Discover' && pauseAndroidOnce && req.job_id.endsWith('0001')) {
+        pauseAndroidOnce = false;
+        const dir = path.join(captureDir, req.job_id);
+        fs.mkdirSync(dir, { recursive: true });
+        const shot = path.join(dir, 'android-captcha.png');
+        fs.writeFileSync(shot, Buffer.from('android-png'));
+        return {
+          ...req,
+          status: 'paused_captcha',
+          device: 'android',
+          summary: { message: '抖音需要滑块验证', reason: 'security_verification', device: 'android' },
+          screenshot_path: shot,
+        };
+      }
+      if (req.module === 'M3_Sourcing' && pauseChromeOnce && req.job_id.endsWith('0004')) {
+        pauseChromeOnce = false;
+        return {
+          ...req,
+          status: 'paused_captcha',
+          device: 'chrome',
+          summary: { message: '1688 需要滑块验证', reason: 'security_verification', device: 'chrome' },
+        };
+      }
+      return mockStageExecutor(req);
+    }, {
+      captureDir,
+      dashboardEnabled: true,
+      n8nTrigger: async (url, payload) => {
+        triggered.push({ url, payload: payload as Record<string, unknown> });
+      },
+    });
+    cleanups.push(ctx.close);
+
+    const post = (route: string, body: unknown) => fetch(`${ctx.baseUrl}/api${route}`, {
+      method: 'POST', headers: jsonHeaders(), body: JSON.stringify(body),
+    });
+    const getJob = async (id: string) => (await fetch(`${ctx.baseUrl}/api/jobs/${id}`, { headers: jsonHeaders() })).json();
+    const recovery = async () => (await (await fetch(`${ctx.baseUrl}/api/stage-recovery`, { headers: jsonHeaders() })).json()).stages;
+
+    const home = await fetch(`${ctx.baseUrl}/dashboard`);
+    const cookie = home.headers.get('set-cookie')?.split(';')[0] ?? '';
+    const reqId = '11111111-1111-4111-8111-000000000001';
+    const createDash = await fetch(`${ctx.baseUrl}/dashboard/jobs`, {
+      method: 'POST', redirect: 'manual',
+      headers: { Cookie: cookie, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        request_id: reqId, keyword: '夹克', limit: '5', sales_min: '10', sales_max: '1000', margin: '35',
+        step_selection: 'yes', sourcing: 'yes',
+      }),
+    });
+    expect(createDash.status).toBe(303);
+    const jobA = `job_${reqId}`;
+
+    // Prepare Job B at step 1 (M3_Sourcing) before Job A pauses on Android.
+    const jobB = 'job_22222222-2222-4222-8222-000000000002';
+    const jobC = 'job_33333333-3333-4333-8333-000000000003';
+    const twoStage = [{ module: 'M1_Discover', params: {} }, { module: 'M3_Sourcing', params: {} }];
+    expect((await post('/jobs', { job_id: jobB, keyword: 'Chrome寻源', pipeline: twoStage })).status).toBe(201);
+    const jobBM1 = await (await post('/stages/M1_Discover', { job_id: jobB, step_index: 0, orchestrated: true, sync: true })).json();
+    expect((await post(`/jobs/${jobB}/transition`, {
+      step_index: 0, module: 'M1_Discover', execution_id: jobBM1.execution_id, action: 'continue',
+    })).status).toBe(200);
+
+    // 1. Job A pauses on Android M1_Discover.
+    const pauseStage = await (await post('/stages/M1_Discover', {
+      job_id: jobA, step_index: 0, orchestrated: true, sync: true,
+    })).json();
+    expect(pauseStage).toMatchObject({ status: 'paused_captcha', device: 'android' });
+    expect((await post(`/jobs/${jobA}/transition`, {
+      step_index: 0, module: 'M1_Discover', execution_id: pauseStage.execution_id, action: 'paused_captcha',
+    })).status).toBe(200);
+
+    const detailA = await getJob(jobA);
+    expect(detailA.pause).toMatchObject({
+      pause_id: pauseStage.pause_id,
+      step_index: 0,
+      module: 'M1_Discover',
+      device: 'android',
+      has_screenshot: true,
+      pause_image_path: `/api/jobs/${jobA}/pause-image/${pauseStage.pause_id}`,
+    });
+    const dashHtml = await (await fetch(`${ctx.baseUrl}/dashboard/jobs/${jobA}`, { headers: { Cookie: cookie } })).text();
+    expect(dashHtml).toContain('暂停阶段：抖音选品');
+    expect(dashHtml).toContain('受影响设备：Android 真机');
+    expect(dashHtml).toContain('class="pause-shot"');
+
+    // Re-dispatching paused stage before resume replays saved result without touching Android.
+    const beforeResumeReplay = await post('/stages/M1_Discover', {
+      job_id: jobA, step_index: 0, orchestrated: true, sync: true,
+    });
+    expect(beforeResumeReplay.status).toBe(200);
+    expect((await beforeResumeReplay.json()).execution_id).toBe(pauseStage.execution_id);
+    expect(executed.filter(entry => entry.startsWith(jobA))).toEqual([`${jobA}:M1_Discover`]);
+
+    // 2. While Android is paused, Chrome stage on Job B executes, while another Android job C stays queued.
+    expect((await post('/jobs', { job_id: jobC, keyword: 'Android排队', pipeline: [{ module: 'M1_Discover', params: {} }] })).status).toBe(201);
+
+    const chromeRun = await post('/stages/M3_Sourcing', { job_id: jobB, step_index: 1, orchestrated: true, sync: true });
+    expect(chromeRun.status).toBe(200);
+    const chromeRes = await chromeRun.json();
+    expect(chromeRes.status).toBe('done');
+    expect((await post(`/jobs/${jobB}/transition`, {
+      step_index: 1, module: 'M3_Sourcing', execution_id: chromeRes.execution_id, action: 'done',
+    })).status).toBe(200);
+
+    const androidBlocked = await post('/stages/M1_Discover', { job_id: jobC, step_index: 0, orchestrated: true });
+    expect(androidBlocked.status).toBe(202);
+    expect(await androidBlocked.json()).toMatchObject({
+      accepted: true, queued: true, callback_configured: false, blocked_by_device: 'android',
+    });
+    expect(await recovery()).toEqual([]);
+
+    // 3. Duplicate resume on Dashboard only succeeds once and creates one resumed execution.
+    const resumeForm = {
+      method: 'POST', redirect: 'manual' as const,
+      headers: { Cookie: cookie, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ action: 'resume_captcha', step_index: '0', pause_id: String(pauseStage.pause_id) }),
+    };
+    const [resume1, resume2] = await Promise.all([
+      fetch(`${ctx.baseUrl}/dashboard/jobs/${jobA}/action`, resumeForm),
+      fetch(`${ctx.baseUrl}/dashboard/jobs/${jobA}/action`, resumeForm),
+    ]);
+    expect([resume1.status, resume2.status].sort()).toEqual([303, 409]);
+    expect(triggered.filter(t => t.url.endsWith('/stage-m1-discover'))).toHaveLength(1);
+    expect((await getJob(jobA)).steps.filter((s: { status: string }) => s.status === 'resumed')).toHaveLength(1);
+
+    const resumedM1 = await (await post('/stages/M1_Discover', {
+      job_id: jobA, step_index: 0, orchestrated: true, sync: true,
+    })).json();
+    expect(resumedM1.status).toBe('done');
+    expect((await post(`/jobs/${jobA}/transition`, {
+      step_index: 0, module: 'M1_Discover', execution_id: resumedM1.execution_id, action: 'continue',
+    })).status).toBe(200);
+    const nextM3 = await (await post('/stages/M3_Sourcing', {
+      job_id: jobA, step_index: 1, orchestrated: true, sync: true,
+    })).json();
+    expect((await post(`/jobs/${jobA}/transition`, {
+      step_index: 1, module: 'M3_Sourcing', execution_id: nextM3.execution_id, action: 'done',
+    })).status).toBe(200);
+
+    // Once Job A leaves paused_captcha and finishes, Job C becomes recoverable.
+    expect(await recovery()).toEqual([{ job_id: jobC, module: 'M1_Discover', step_index: 0 }]);
+    const jobCRun = await (await post('/stages/M1_Discover', { job_id: jobC, step_index: 0, orchestrated: true, sync: true })).json();
+    expect((await post(`/jobs/${jobC}/transition`, {
+      step_index: 0, module: 'M1_Discover', execution_id: jobCRun.execution_id, action: 'done',
+    })).status).toBe(200);
+
+    // 4. Reverse direction: Chrome pause blocks Chrome while allowing Android ready stage.
+    const jobD = 'job_44444444-4444-4444-8444-000000000004';
+    const jobE = 'job_55555555-5555-4555-8555-000000000005';
+    const jobF = 'job_66666666-6666-4666-8666-000000000006';
+    expect((await post('/jobs', { job_id: jobD, keyword: 'Chrome暂停', pipeline: twoStage })).status).toBe(201);
+    expect((await post('/jobs', { job_id: jobE, keyword: 'Android可执行', pipeline: [{ module: 'M1_Discover', params: {} }] })).status).toBe(201);
+    expect((await post('/jobs', { job_id: jobF, keyword: 'Chrome排队', pipeline: twoStage })).status).toBe(201);
+
+    for (const id of [jobD, jobF]) {
+      const m1 = await (await post('/stages/M1_Discover', { job_id: id, step_index: 0, orchestrated: true, sync: true })).json();
+      expect((await post(`/jobs/${id}/transition`, {
+        step_index: 0, module: 'M1_Discover', execution_id: m1.execution_id, action: 'continue',
+      })).status).toBe(200);
+    }
+
+    const pauseChrome = await (await post('/stages/M3_Sourcing', { job_id: jobD, step_index: 1, orchestrated: true, sync: true })).json();
+    expect((await post(`/jobs/${jobD}/transition`, {
+      step_index: 1, module: 'M3_Sourcing', execution_id: pauseChrome.execution_id, action: 'paused_captcha',
+    })).status).toBe(200);
+    expect((await getJob(jobD)).pause).toMatchObject({ module: 'M3_Sourcing', device: 'chrome', has_screenshot: false });
+
+    const androidReady = await (await post('/stages/M1_Discover', { job_id: jobE, step_index: 0, orchestrated: true, sync: true })).json();
+    expect(androidReady.status).toBe('done');
+    expect((await post(`/jobs/${jobE}/transition`, {
+      step_index: 0, module: 'M1_Discover', execution_id: androidReady.execution_id, action: 'done',
+    })).status).toBe(200);
+
+    const chromeBlocked = await post('/stages/M3_Sourcing', { job_id: jobF, step_index: 1, orchestrated: true });
+    expect(chromeBlocked.status).toBe(202);
+    expect(await chromeBlocked.json()).toMatchObject({ queued: true, blocked_by_device: 'chrome' });
+  });
 });

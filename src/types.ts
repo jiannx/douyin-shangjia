@@ -1,5 +1,7 @@
 import type { PublishPolicy } from './domain/publish-policy.js';
+import type { StageDevice } from './domain/stage-device.js';
 export type { BatchId, DraftId, JobId, OfferId, SupplierShopId } from './domain/ids.js';
+export type { StageDevice } from './domain/stage-device.js';
 
 export type StageName =
   | 'M1_Discover'
@@ -156,6 +158,18 @@ export interface StageRunRequest {
   execution_id?: number;
 }
 
+export interface CaptchaPauseInfo {
+  pause_id: number;
+  step_index: number;
+  module: StageName;
+  device: StageDevice | null;
+  reason?: string;
+  message?: string;
+  has_screenshot: boolean;
+  pause_image_path?: string;
+  created_at: string;
+}
+
 export interface StageRunResult {
   job_id: string;
   step_index: number;
@@ -164,6 +178,7 @@ export interface StageRunResult {
   summary: Record<string, unknown>;
   screenshot_path?: string;
   pause_id?: number;
+  device?: StageDevice | null;
   draft_report?: DraftReport;
   publish_policy?: PublishPolicy;
   error_msg?: string;

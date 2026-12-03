@@ -38,6 +38,7 @@ const STAGE_WEBHOOK_PATH: Record<string, string> = {
   M3_Sourcing: 'stage-m3-sourcing',
   M4_Enrich: 'stage-m4-enrich',
   M5a_Draft: 'stage-m5a-draft',
+  M5b_Publish: 'stage-m5b-publish',
 };
 
 const ownsJob = (job: JobRecord, operator: string) => job.source === 'dashboard' && job.owner_id === operator;
@@ -317,10 +318,15 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
     if (['resume_captcha', 'retry_failed', 'extend_discovery'].includes(action)) {
       const updated = store.getJob(job.job_id) ?? job;
       const step = updated.pipeline[updated.current_step];
-      const webhookPath = step ? STAGE_WEBHOOK_PATH[step.module] : undefined;
+      const moduleName = step?.module ?? (updated.current_step === updated.pipeline.length ? 'M5b_Publish' : undefined);
+      const webhookPath = moduleName ? STAGE_WEBHOOK_PATH[moduleName] : undefined;
       if (webhookPath) {
         try {
-          await triggerN8n(webhookPath, { job_id: updated.job_id, params: step.params });
+          await triggerN8n(webhookPath, {
+            job_id: updated.job_id,
+            step_index: updated.current_step,
+            ...(step ? { params: step.params } : {}),
+          });
         } catch {
           return fail(`无法触发 n8n 阶段恢复流（${webhookPath}），请确认 n8n 已启动且工作流已激活。`, 502);
         }
