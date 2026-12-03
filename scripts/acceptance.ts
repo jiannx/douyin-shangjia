@@ -8,7 +8,7 @@ import { pipelineModules } from '../src/types.js';
 
 const tsx = ['--import', 'tsx'];
 const exec = promisify(execFile);
-const usage = 'pnpm test:acceptance <config|n8n-up|n8n-import|n8n-down|worker|bridge|chrome|check|evidence|verify> [job-id] [--env path] [--published]';
+const usage = 'pnpm test:acceptance <config|n8n-up|n8n-import|n8n-down|worker|chrome|check|evidence|verify> [job-id] [--env path] [--published]';
 
 function child(cmd: string, args: string[], env: NodeJS.ProcessEnv = process.env) {
   return new Promise<void>((resolve, reject) => {
@@ -56,7 +56,7 @@ async function main() {
   const needsJob = command === 'evidence' || command === 'verify';
   if (needsJob ? positionals.length !== 1 || !/^job_[a-f0-9-]{36}$/.test(jobId) : positionals.length > 0) throw new Error(usage);
 
-  const { env, stackDir, composeProject, workerUrl, gatewayUrl, n8nUrl, chromeUrl, chromePort } = await acceptanceEnv(values.env ?? defaultEnvFile);
+  const { env, stackDir, composeProject, workerUrl, n8nUrl, chromeUrl, chromePort } = await acceptanceEnv(values.env ?? defaultEnvFile);
   const compose = ['compose', '--env-file', env.STACK_ENV_FILE!, '-p', composeProject];
   await mkdir(stackDir, { recursive: true });
   switch (command) {
@@ -75,9 +75,6 @@ async function main() {
         required(env, 'MIDSCENE_MODEL_API_KEY');
       }
       return child(process.execPath, [...tsx, 'src/server.ts'], env);
-    case 'bridge':
-      for (const key of ['INTERNAL_API_TOKEN', 'FEISHU_APP_ID', 'FEISHU_APP_SECRET', 'FEISHU_ALLOWED_CHAT_IDS']) required(env, key);
-      return child(process.execPath, [...tsx, 'src/feishu/server.ts'], env);
     case 'chrome':
       return child(env.CHROME_BIN ?? (process.platform === 'darwin'
         ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome'), [
@@ -87,7 +84,6 @@ async function main() {
     case 'check': {
       const checks: Array<[string, () => Promise<unknown>]> = [
         ['Worker', () => get(workerUrl + '/health')],
-        ['飞书网关', () => get(gatewayUrl + '/health')],
         ['n8n', () => get(n8nUrl + '/healthz')],
       ];
       if (env.EXECUTION_MODE === 'live') {
@@ -129,12 +125,9 @@ async function main() {
           Array.isArray(approved) && approved.length === batch.draft_success_count &&
           verified?.length === approved.length && approved.every(id => verified.includes(id));
       });
-      const binding: { message_id?: string } = await get(gatewayUrl + '/internal/jobs/' + jobId + '/message', {
-        'X-Worker-Token': required(env, 'INTERNAL_API_TOKEN'),
-      });
-      if (!binding.message_id || !detail.items.some(item => item.pdd_floor_price !== null) || !hasDrafts || missing.length ||
+      if (!detail.items.some(item => item.pdd_floor_price !== null) || !hasDrafts || missing.length ||
           (values.published ? !published : !['awaiting_publish_confirm', 'done'].includes(detail.job.status))) {
-        throw new Error('全链路证据不完整，检查已完成阶段、飞书消息 ID、有效底价和 ERP 批次。' +
+        throw new Error('全链路证据不完整，检查已完成阶段、有效底价和 ERP 批次。' +
           (missing.length ? ' 缺少阶段 ' + missing.join('、') : ''));
       }
       console.log(values.published ? '真机闭环已核对至 ERP 上架' : '真机闭环已核对至草稿审批');

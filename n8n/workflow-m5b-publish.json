@@ -1,0 +1,228 @@
+{
+  "name": "douyin-shangjia · 审批后正式上架（M5b）",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "publish-approved",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "publish-webhook",
+      "name": "Webhook publish-approved",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [140, 300],
+      "webhookId": "2d5e8c20-6f7b-4f9a-a2d8-200000000001"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "verify-token",
+              "leftValue": "={{ Boolean($env.INTERNAL_API_TOKEN && $json.headers['x-worker-token'] === $env.INTERNAL_API_TOKEN) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "verify-token",
+      "name": "校验内部凭证",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [360, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"ok\":false,\"error\":\"Unauthorized\"}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "reject-unauth",
+      "name": "拒绝未授权请求",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [580, 140]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.WORKER_BASE_URL || 'http://host.docker.internal:3100') + '/api/jobs/' + encodeURIComponent($('Webhook publish-approved').first().json.body.job_id) + '/approve-publish' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Worker-Token",
+              "value": "={{ $env.INTERNAL_API_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ operator: $('Webhook publish-approved').first().json.body.operator, batch_ids: $('Webhook publish-approved').first().json.body.batch_ids, publish: $('Webhook publish-approved').first().json.body.publish !== false }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "approve-draft",
+      "name": "HTTP: 提交草稿审批结果",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [580, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, job_id: $json.job_id, publish: $json.publish, batch_ids: $json.batch_ids }) }}",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "id": "ack-approve",
+      "name": "返回 202 审批已受理",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [800, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "should-publish",
+              "leftValue": "={{ Boolean($('HTTP: 提交草稿审批结果').first().json.publish) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-publish",
+      "name": "确认正式上架",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1020, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.WORKER_BASE_URL || 'http://host.docker.internal:3100') + '/api/stages/M5b_Publish' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Worker-Token",
+              "value": "={{ $env.INTERNAL_API_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ job_id: $('HTTP: 提交草稿审批结果').first().json.job_id, resume_url: $execution.resumeUrl }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "dispatch-m5b",
+      "name": "HTTP: 派发 M5b 正式上架",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1260, 240]
+    },
+    {
+      "parameters": {
+        "resume": "webhook",
+        "options": {
+          "httpMethod": "POST"
+        }
+      },
+      "id": "wait-m5b",
+      "name": "Wait: 等待 M5b 上架回调",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [1480, 240],
+      "webhookId": "2d5e8c20-6f7b-4f9a-a2d8-200000000011"
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($env.WORKER_BASE_URL || 'http://host.docker.internal:3100') + '/api/jobs/' + encodeURIComponent($('HTTP: 提交草稿审批结果').first().json.job_id) }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Worker-Token",
+              "value": "={{ $env.INTERNAL_API_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "fetch-published",
+      "name": "HTTP: 读取最终上架状态",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1720, 240]
+    }
+  ],
+  "connections": {
+    "Webhook publish-approved": {
+      "main": [[{ "node": "校验内部凭证", "type": "main", "index": 0 }]]
+    },
+    "校验内部凭证": {
+      "main": [
+        [{ "node": "HTTP: 提交草稿审批结果", "type": "main", "index": 0 }],
+        [{ "node": "拒绝未授权请求", "type": "main", "index": 0 }]
+      ]
+    },
+    "HTTP: 提交草稿审批结果": {
+      "main": [[{ "node": "返回 202 审批已受理", "type": "main", "index": 0 }]]
+    },
+    "返回 202 审批已受理": {
+      "main": [[{ "node": "确认正式上架", "type": "main", "index": 0 }]]
+    },
+    "确认正式上架": {
+      "main": [
+        [{ "node": "HTTP: 派发 M5b 正式上架", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "HTTP: 派发 M5b 正式上架": {
+      "main": [[{ "node": "Wait: 等待 M5b 上架回调", "type": "main", "index": 0 }]]
+    },
+    "Wait: 等待 M5b 上架回调": {
+      "main": [[{ "node": "HTTP: 读取最终上架状态", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

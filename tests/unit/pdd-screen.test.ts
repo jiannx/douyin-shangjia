@@ -1,0 +1,74 @@
+import sharp from 'sharp';
+import { describe, expect, it } from 'vitest';
+import { findPddAlbumPhoto, matchesPddResultPhoto, readPddActivity, readPddOcrPrices, readPddScreen } from '../../src/adapters/pdd-screen.js';
+
+const packageName = 'com.xunmeng.pinduoduo';
+const node = (attributes: string, children = '') =>
+  `<node package="${packageName}" bounds="[0,0][100,100]" ${attributes}>${children}</node>`;
+const view = (...nodes: string[]) => `<?xml version="1.0"?><hierarchy>${nodes.join('\n')}</hierarchy>`;
+
+describe('拼多多本地图搜', () => {
+  it('点击可操作的相机入口，识别相机超时和安全验证', () => {
+    expect(readPddScreen(view(
+      node('content-desc="拍照搜索" clickable="false"'),
+      node('content-desc="拍照搜索" clickable="true"'),
+    ))).toEqual({ state: 'home', camera: { left: 0, top: 0, width: 100, height: 100 } });
+    expect(readPddScreen(view(node('text="请对准商品或码，保持手机稳定"'), node('text="取消"'))))
+      .toMatchObject({ state: 'camera_timeout' });
+    expect(readPddScreen(view(node('text="请拖动滑块完成验证"'), node('text="搜图片同款"'))))
+      .toEqual({ state: 'security_verification' });
+  });
+
+  it('读取同一商品卡片的完整标题和价格，无法识别的报价留给兜底', () => {
+    const card = (price: string) => node('', node(
+      '', node('class="android.widget.TextView" text="格子半身裙" content-desc="格子半身裙 &amp; 针织两件套"'),
+    ) + node('', node('', node('text="¥"') + node(`text="${price}"`) + node('text="已拼79件"'))));
+    const heading = node('text="搜图片同款"');
+    expect(readPddScreen(view(heading, card('35.08')))).toEqual({
+      state: 'results', items: [{ title: '格子半身裙 & 针织两件套', price: 35.08, salesText: '已拼79件' }],
+    });
+    expect(readPddScreen(view(heading, card('35.08'), card('待加载')))).toEqual({ state: 'results' });
+    expect(readPddScreen(view(heading, node('text="暂无相关商品"')))).toEqual({ state: 'results', items: [] });
+    expect(readPddScreen(view(heading, node('clickable="true"', card('35.08'))))).toMatchObject({
+      cards: [{ quote: { title: '格子半身裙 & 针织两件套', price: 35.08 }, tap: { left: 0, top: 0, width: 100, height: 100 } }],
+    });
+  });
+
+  it('只从当前商品详情读取商品 ID，舍弃分享和会话参数', () => {
+    const top = (instance: string, route: string) =>
+      `  ACTIVITY ${packageName}/.activity.NewPageActivity ${instance} pid=123\n    "url": "${route}",\n`;
+    const goods = top('ab123', 'goods.html?tracking=sample&goods_id=1025677109545');
+    const results = top('cd456', 'sjs_search_img.html');
+    expect(readPddActivity(results + goods)).toEqual({ state: 'goods', instance: 'ab123', goodsId: '1025677109545' });
+    expect(readPddActivity(goods + results)).toEqual({ state: 'results', instance: 'cd456' });
+    expect(readPddActivity(goods + '  ACTIVITY com.other/.Main 123abc pid=456\n')).toBeUndefined();
+    expect(readPddActivity(top('ab123', 'goods.html?goods_id=1025677109545&goods_id=1225677109545'))).toBeUndefined();
+  });
+
+  it('从 OCR 结果中关联同列标题与活动价，跳过装饰标签', () => {
+    const line = (text: string, top: number, left = 0, score = 0.99) =>
+      ({ text, score, left, right: left + 200, top, bottom: top + 28 });
+    const lines = [
+      line('搜图片同款', 100), line('针织套装秋冬穿搭', 700), line('法式立领长袖连衣裙', 700, 510),
+      line('先用后付', 750), line('¥35.08已拼79件', 778), line('快要抢光¥86.8本店已拼3877件', 778, 510),
+    ];
+    expect(readPddOcrPrices(lines, 1000)).toEqual([
+      { title: '针织套装秋冬穿搭', price: 35.08, salesText: '已拼79件' },
+      { title: '法式立领长袖连衣裙', price: 86.8, salesText: '本店已拼3877件' },
+    ]);
+    expect(readPddOcrPrices([...lines, line('¥89.9', 850, 510, 0.65)], 1000)).toBeUndefined();
+  });
+
+  it('相册首图属于其他商品时，只选和主图匹配的缩略图', async () => {
+    const image = (background: string) => sharp({ create: { width: 48, height: 48, channels: 3, background } })
+      .png().toBuffer();
+    const [source, other] = await Promise.all([image('#942611'), image('#213950')]);
+    const screenshot = await sharp({ create: { width: 96, height: 48, channels: 3, background: '#ffffff' } })
+      .composite([{ input: other, left: 0, top: 0 }, { input: source, left: 48, top: 0 }]).png().toBuffer();
+    const photos = [{ left: 0, top: 0, width: 48, height: 48 }, { left: 48, top: 0, width: 48, height: 48 }];
+    await expect(findPddAlbumPhoto(screenshot, source, photos)).resolves.toEqual(photos[1]);
+    await expect(findPddAlbumPhoto(screenshot, source, photos.slice(0, 1))).resolves.toBeUndefined();
+    await expect(matchesPddResultPhoto(screenshot, source, photos[0])).resolves.toBe(false);
+    await expect(matchesPddResultPhoto(screenshot, source, photos[1])).resolves.toBe(true);
+  });
+});

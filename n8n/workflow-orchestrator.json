@@ -1,0 +1,268 @@
+{
+  "name": "douyin-shangjia · 动态主调度流（Orchestrator）",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "start-pipeline",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "orch-webhook",
+      "name": "Webhook start-pipeline",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [120, 320],
+      "webhookId": "3a100000-0000-4000-8000-000000000001"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "verify-token",
+              "leftValue": "={{ Boolean($env.INTERNAL_API_TOKEN && $json.headers['x-worker-token'] === $env.INTERNAL_API_TOKEN) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "orch-verify",
+      "name": "校验内部凭证",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [340, 320]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"ok\":false,\"error\":\"Unauthorized\"}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "orch-reject",
+      "name": "拒绝未授权请求",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [560, 140]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.WORKER_BASE_URL || 'http://host.docker.internal:3100') + '/api/jobs' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Worker-Token",
+              "value": "={{ $env.INTERNAL_API_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($('Webhook start-pipeline').first().json.body || {}) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "orch-create-job",
+      "name": "HTTP: 幂等建单",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [560, 320]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, job_id: $json.job_id, pipeline: ($json.pipeline || []).map(s => s.module), status: 'accepted' }) }}",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "id": "orch-ack",
+      "name": "返回 202 已受理",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [780, 320]
+    },
+    {
+      "parameters": {
+        "jsCode": "const job = $('HTTP: 幂等建单').first().json;\nconst pathMap = {\n  M1_Discover: 'stage-m1-discover',\n  M2_PriceCheck: 'stage-m2-price-check',\n  M3_Sourcing: 'stage-m3-sourcing',\n  M4_Enrich: 'stage-m4-enrich',\n  M5a_Draft: 'stage-m5a-draft',\n};\nconst steps = (job.pipeline || []).map((step, index) => {\n  const webhook_path = pathMap[step.module];\n  if (!webhook_path) throw new Error('Unsupported pipeline module: ' + step.module);\n  return { json: { job_id: job.job_id, step_index: index, module: step.module, params: step.params || {}, webhook_path } };\n});\nreturn steps;"
+      },
+      "id": "orch-expand-steps",
+      "name": "Code: 展开动态阶段列表",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1000, 320]
+    },
+    {
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      },
+      "id": "orch-loop",
+      "name": "Loop: 逐阶段顺序执行",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [1220, 320]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.N8N_WEBHOOK_BASE_URL || 'http://localhost:5678/webhook') + '/' + $json.webhook_path }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Worker-Token",
+              "value": "={{ $env.INTERNAL_API_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ job_id: $json.job_id, params: $json.params, parent_resume_url: $execution.resumeUrl }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "orch-call-stage",
+      "name": "HTTP: 触发对应阶段工作流",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1460, 400]
+    },
+    {
+      "parameters": {
+        "resume": "webhook",
+        "options": {
+          "httpMethod": "POST"
+        }
+      },
+      "id": "orch-wait-stage",
+      "name": "Wait: 等待阶段工作流回调",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [1680, 400],
+      "webhookId": "3a100000-0000-4000-8000-000000000010"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "should-continue",
+              "leftValue": "={{ ($json.body?.continue !== undefined ? Boolean($json.body.continue) : ($json.body?.status || $json.status) === 'done') }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "orch-check-continue",
+      "name": "是否继续下一阶段",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1900, 400]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($env.WORKER_BASE_URL || 'http://host.docker.internal:3100') + '/api/jobs/' + encodeURIComponent($('HTTP: 幂等建单').first().json.job_id) }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Worker-Token",
+              "value": "={{ $env.INTERNAL_API_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "orch-fetch-final",
+      "name": "HTTP: 读取任务汇总报告",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1460, 180]
+    },
+    {
+      "parameters": {
+        "jsCode": "const payload = $input.first().json.body || $input.first().json;\nreturn [{ json: { halted: true, job_id: payload.job_id, module: payload.module, status: payload.status, error_msg: payload.error_msg || null, pause_id: payload.pause_id || null, pause_image_path: payload.pause_image_path || null, summary: payload.summary || {} } }];"
+      },
+      "id": "orch-halted",
+      "name": "Code: 记录暂停或早退状态（可接通知）",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2140, 500]
+    }
+  ],
+  "connections": {
+    "Webhook start-pipeline": {
+      "main": [[{ "node": "校验内部凭证", "type": "main", "index": 0 }]]
+    },
+    "校验内部凭证": {
+      "main": [
+        [{ "node": "HTTP: 幂等建单", "type": "main", "index": 0 }],
+        [{ "node": "拒绝未授权请求", "type": "main", "index": 0 }]
+      ]
+    },
+    "HTTP: 幂等建单": {
+      "main": [[{ "node": "返回 202 已受理", "type": "main", "index": 0 }]]
+    },
+    "返回 202 已受理": {
+      "main": [[{ "node": "Code: 展开动态阶段列表", "type": "main", "index": 0 }]]
+    },
+    "Code: 展开动态阶段列表": {
+      "main": [[{ "node": "Loop: 逐阶段顺序执行", "type": "main", "index": 0 }]]
+    },
+    "Loop: 逐阶段顺序执行": {
+      "main": [
+        [{ "node": "HTTP: 读取任务汇总报告", "type": "main", "index": 0 }],
+        [{ "node": "HTTP: 触发对应阶段工作流", "type": "main", "index": 0 }]
+      ]
+    },
+    "HTTP: 触发对应阶段工作流": {
+      "main": [[{ "node": "Wait: 等待阶段工作流回调", "type": "main", "index": 0 }]]
+    },
+    "Wait: 等待阶段工作流回调": {
+      "main": [[{ "node": "是否继续下一阶段", "type": "main", "index": 0 }]]
+    },
+    "是否继续下一阶段": {
+      "main": [
+        [{ "node": "Loop: 逐阶段顺序执行", "type": "main", "index": 0 }],
+        [{ "node": "Code: 记录暂停或早退状态（可接通知）", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

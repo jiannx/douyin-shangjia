@@ -17,13 +17,27 @@ const operatorCookie = 'shangjia_operator';
 const pageSize = 25;
 const faviconSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#126255"/><path d="M8 11h16v3H8zm0 7h10v3H8z" fill="#fff"/></svg>';
 
+export interface DashboardN8nOptions {
+  webhookBaseUrl: string;
+  token: string;
+  trigger?: (url: string, payload: unknown, headers: Record<string, string>) => Promise<void>;
+}
+
 interface DashboardOptions {
-  pump: () => void;
   mock: boolean;
   publishEnabled: boolean;
   captureDir?: string;
   openSourcingBrowser?: (jobId: string) => Promise<void>;
+  n8n: DashboardN8nOptions;
 }
+
+const STAGE_WEBHOOK_PATH: Record<string, string> = {
+  M1_Discover: 'stage-m1-discover',
+  M2_PriceCheck: 'stage-m2-price-check',
+  M3_Sourcing: 'stage-m3-sourcing',
+  M4_Enrich: 'stage-m4-enrich',
+  M5a_Draft: 'stage-m5a-draft',
+};
 
 const ownsJob = (job: JobRecord, operator: string) => job.source === 'dashboard' && job.owner_id === operator;
 const operatorId = (token: string) => 'dashboard:' + createHash('sha256').update(token).digest('hex');
@@ -55,7 +69,6 @@ function newPipeline(body: Record<string, unknown>, publishEnabled: boolean) {
   const salesMin = parseFieldNumber(field(body.sales_min), '最低销量', 0, Number.MAX_SAFE_INTEGER, true);
   const salesMax = parseFieldNumber(field(body.sales_max), '最高销量', 0, Number.MAX_SAFE_INTEGER, true);
   if (salesMax < salesMin) throw new Error('最高销量不能低于最低销量。');
-  // Forms loaded before the step selector was introduced still submit the original workflow.
   const legacy = body.step_selection !== 'yes';
   const sourcing = legacy || body.sourcing === 'yes';
   const enrich = legacy || body.enrich === 'yes';
@@ -89,6 +102,28 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
   const captureDir = path.resolve(options.captureDir ?? process.env.CAPTURE_DIR ?? 'data/captures');
   const canOpen1688 = (job: JobRecord, operator: string) => !options.mock && !!options.openSourcingBrowser && ownsJob(job, operator) &&
     job.pipeline.some(step => step.module === 'M3_Sourcing');
+
+  const triggerN8n = async (webhookPath: string, payload: unknown) => {
+    const n8n = options.n8n;
+    const url = `${n8n.webhookBaseUrl.replace(/\/$/, '')}/${webhookPath.replace(/^\//, '')}`;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(n8n.token ? { 'X-Worker-Token': n8n.token } : {}),
+    };
+    if (n8n.trigger) {
+      await n8n.trigger(url, payload, headers);
+      return;
+    }
+    const response = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) {
+      throw new Error(`n8n webhook ${webhookPath} HTTP ${response.status}`);
+    }
+  };
 
   router.use((req, res, next) => {
     res.set({
@@ -141,11 +176,11 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
   }
 
   router.get('/', (req, res) => res.send(renderList(req)));
-  router.post('/jobs', (req, res) => {
+  router.post('/jobs', async (req, res) => {
     const body = req.body ?? {};
     const requestId = field(body.request_id);
     if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(requestId)) return res.sendStatus(400);
-    const jobId = 'board_' + requestId;
+    const jobId = 'job_' + requestId;
     const existing = store.getJob(jobId);
     const operator: string = res.locals.operator;
     if (existing) return ownsJob(existing, operator) ? res.redirect(303, jobUrl(existing)) : res.sendStatus(409);
@@ -155,11 +190,25 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
     } catch (error) {
       return res.status(400).send(renderList(req, (error as Error).message));
     }
-    const job = store.createAndStartJob({
-      job_id: jobId, owner_id: operator,
-      raw_prompt: String(pipeline[0].params.keyword), pipeline,
+    const rawPrompt = String(pipeline[0].params.keyword);
+    const job = store.createJob({
+      job_id: jobId, source: 'dashboard', owner_id: operator,
+      raw_prompt: rawPrompt, pipeline,
     });
-    options.pump();
+    try {
+      await triggerN8n('start-pipeline', {
+        job_id: job.job_id,
+        source: 'dashboard',
+        owner_id: operator,
+        raw_prompt: rawPrompt,
+        pipeline,
+      });
+    } catch (error) {
+      store.updateJobStatus(job.job_id, 'failed', {
+        error_msg: `触发 n8n 主调度流失败：${error instanceof Error ? error.message : String(error)}`,
+      });
+      return res.status(502).send(renderList(req, '无法触发 n8n 编排流（start-pipeline），请确认 n8n 已启动且工作流已激活。'));
+    }
     return res.redirect(303, jobUrl(job));
   });
 
@@ -230,18 +279,29 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
         : res.sendStatus(404)).catch(next);
   });
 
-  router.post('/jobs/:id/action', (req, res, next) => {
+  router.post('/jobs/:id/action', async (req, res, next) => {
     const job = store.getJob(req.params.id);
     if (!job) return res.sendStatus(404);
     if (!ownsJob(job, res.locals.operator)) return res.sendStatus(403);
     const body = req.body;
     const action = field(body.action);
-    const fail = (message: string) => {
-      void renderDetail(job.job_id, res.locals.operator, { error: message }).then(html => res.status(409).send(html)).catch(next);
+    const fail = (message: string, status = 409) => {
+      void renderDetail(job.job_id, res.locals.operator, { error: message }).then(html => res.status(status).send(html)).catch(next);
     };
     if (action === 'confirm_publish') {
       if (!options.publishEnabled) return fail('此环境停在草稿阶段。');
       if (!options.mock && body.ack !== 'yes') return fail('请核对草稿并勾选正式上架确认。');
+      try {
+        await triggerN8n('publish-approved', {
+          job_id: job.job_id,
+          operator: res.locals.operator,
+          batch_ids: body.batch_ids !== undefined ? ids(body.batch_ids) : undefined,
+          publish: true,
+        });
+        return res.redirect(303, jobUrl(job));
+      } catch {
+        return fail('无法触发 n8n 正式上架流（publish-approved），请确认 n8n 已启动且工作流已激活。', 502);
+      }
     }
     if (!store.applyJobAction(job, action, {
       ...(body.step_index !== undefined && { step_index: Number(field(body.step_index)) }),
@@ -250,11 +310,22 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
       ...(body.extra_minutes !== undefined && { extra_minutes: Number(field(body.extra_minutes)) }),
       ...(body.batch_ids !== undefined && { batch_ids: ids(body.batch_ids) }),
     }, options.mock)) return fail('任务状态已变化，或当前操作不可用。请核对最新状态。');
-    options.pump();
+    if (['resume_captcha', 'retry_failed', 'extend_discovery'].includes(action)) {
+      const updated = store.getJob(job.job_id) ?? job;
+      const step = updated.pipeline[updated.current_step];
+      const webhookPath = step ? STAGE_WEBHOOK_PATH[step.module] : undefined;
+      if (webhookPath) {
+        try {
+          await triggerN8n(webhookPath, { job_id: updated.job_id, params: step.params });
+        } catch {
+          return fail(`无法触发 n8n 阶段恢复流（${webhookPath}），请确认 n8n 已启动且工作流已激活。`, 502);
+        }
+      }
+    }
     return res.redirect(303, jobUrl(job));
   });
 
-  router.post('/jobs/:id/reconcile-draft', (req, res, next) => {
+  router.post('/jobs/:id/reconcile-draft', async (req, res, next) => {
     const job = store.getJob(req.params.id);
     if (!job) return res.sendStatus(404);
     if (!ownsJob(job, res.locals.operator)) return res.sendStatus(403);
@@ -280,7 +351,14 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
       }).then(html => res.status(409).send(html)).catch(next);
       return;
     }
-    options.pump();
+    try {
+      await triggerN8n('stage-m5a-draft', { job_id: job.job_id });
+    } catch {
+      void renderDetail(job.job_id, res.locals.operator, {
+        error: '回执已保存，但触发 n8n 草稿汇总流（stage-m5a-draft）失败，请确认 n8n 已启动。',
+      }).then(html => res.status(502).send(html)).catch(next);
+      return;
+    }
     return res.redirect(303, jobUrl(job));
   });
   return router;

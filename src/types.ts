@@ -1,3 +1,5 @@
+export type { BatchId, DraftId, JobId, OfferId, SupplierShopId } from './domain/ids.js';
+
 export type StageName =
   | 'M1_Discover'
   | 'M2_PriceCheck'
@@ -178,13 +180,4 @@ export interface JobActionArgs {
   pause_id?: unknown;
   review_id?: unknown;
   extra_minutes?: unknown;
-}
-
-export interface IntegrationJobStatus {
-  job: JobRecord;
-  publish_enabled: boolean;
-  pause_id?: number;
-  failure_id?: number;
-  latest_log_id?: number;
-  discovery_summary?: Record<string, unknown>;
 }

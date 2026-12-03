@@ -129,3 +129,17 @@ CREATE TABLE IF NOT EXISTS worker_notifications (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   payload_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS callback_outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+  module_name TEXT NOT NULL,
+  callback_url TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_retry_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  last_error TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_callback_outbox_due ON callback_outbox (next_retry_at, id);

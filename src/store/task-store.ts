@@ -893,6 +893,111 @@ export class TaskStore {
     this.db.prepare('DELETE FROM worker_notifications WHERE id = ?').run(id);
   }
 
+  prepareAtomicStage(
+    jobId: string,
+    moduleName: StageRunRequest['module'],
+    overrideParams?: Record<string, unknown>,
+  ): StageRunRequest {
+    return this.withTransaction(() => {
+      const job = this.getJob(jobId);
+      if (!job) throw new Error(`Job not found: ${jobId}`);
+      if (job.status === 'cancelled') throw new Error('任务已取消，无法执行阶段');
+
+      if (moduleName === 'M5b_Publish') {
+        const batches = this.listJobPublishBatches(jobId);
+        if (!batches.some(b => b.confirmed_at)) {
+          throw new Error('缺少已审批的草稿批次，无法执行正式上架');
+        }
+        const stepIndex = job.pipeline.length;
+        this.updateJobStatus(jobId, 'running', { current_step: stepIndex, error_msg: null });
+        return { job_id: jobId, step_index: stepIndex, module: 'M5b_Publish', params: {} };
+      }
+
+      const stepIndex = job.pipeline.findIndex(step => step.module === moduleName);
+      if (stepIndex < 0) {
+        throw new Error(`任务计划中未包含阶段 ${moduleName}`);
+      }
+
+      const nextPipeline = job.pipeline.map((step, idx) =>
+        idx === stepIndex && overrideParams
+          ? { ...step, params: { ...step.params, ...overrideParams } }
+          : step,
+      );
+      if (overrideParams) {
+        this.db
+          .prepare(`UPDATE jobs SET pipeline_json = ?, updated_at = datetime('now') WHERE job_id = ?`)
+          .run(JSON.stringify(nextPipeline), jobId);
+      }
+
+      if (job.status === 'paused_captcha' || job.status === 'failed') {
+        this.appendStepLog({
+          job_id: jobId,
+          step_index: stepIndex,
+          module_name: moduleName,
+          status: 'resumed',
+        });
+      }
+
+      this.updateJobStatus(jobId, 'running', { current_step: stepIndex, error_msg: null });
+      return {
+        job_id: jobId,
+        step_index: stepIndex,
+        module: moduleName,
+        params: nextPipeline[stepIndex].params,
+      };
+    });
+  }
+
+  enqueueCallback(jobId: string, moduleName: string, callbackUrl: string, payload: unknown): number {
+    const res = this.db
+      .prepare(`
+        INSERT INTO callback_outbox (job_id, module_name, callback_url, payload_json)
+        VALUES (?, ?, ?, ?)
+      `)
+      .run(jobId, moduleName, callbackUrl, JSON.stringify(payload));
+    return Number(res.lastInsertRowid);
+  }
+
+  listDueCallbacks(limit = 10, nowSec = Math.floor(Date.now() / 1000)): Array<{
+    id: number;
+    job_id: string;
+    module_name: string;
+    callback_url: string;
+    payload_json: string;
+    attempts: number;
+  }> {
+    return this.db
+      .prepare(`
+        SELECT id, job_id, module_name, callback_url, payload_json, attempts
+        FROM callback_outbox
+        WHERE next_retry_at <= ?
+        ORDER BY id ASC
+        LIMIT ?
+      `)
+      .all(nowSec, limit) as unknown as Array<{
+      id: number;
+      job_id: string;
+      module_name: string;
+      callback_url: string;
+      payload_json: string;
+      attempts: number;
+    }>;
+  }
+
+  markCallbackRetry(id: number, attempts: number, nextRetryAtSec: number, lastError: string): void {
+    this.db
+      .prepare(`
+        UPDATE callback_outbox
+        SET attempts = ?, next_retry_at = ?, last_error = ?
+        WHERE id = ?
+      `)
+      .run(attempts, nextRetryAtSec, lastError, id);
+  }
+
+  deleteCallback(id: number): void {
+    this.db.prepare('DELETE FROM callback_outbox WHERE id = ?').run(id);
+  }
+
   private mapJobRow(row: JobRow): JobRecord {
     return {
       job_id: row.job_id,

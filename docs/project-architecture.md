@@ -1,161 +1,131 @@
 # 项目模块图与执行链路
 
-Worker 是独立的 Node.js 进程，承载任务看板、队列、选品、审批和 ERP 操作。飞书入口由独立网关和 n8n 容器提供。停掉网关和 n8n 后，仍能通过看板发起和运行任务。已进入人工验证或审批的外部任务需要由发起人从原入口继续。
+系统采用 **控制面（n8n）与执行面（本地 Worker）彻底分离** 的架构：
 
-阶段操作、售价口径及两轮真机比价见 [抖音选品到抖店上架流程](./douyin-selection-workflow.md)。启动见 [README](../README.md)。
+- **n8n（编排控制面）**负责任务入口、按 `pipeline` 动态循环调度、阶段间分支控制（无达标早退、暂停/异常汇合）与人工审批上架触发；
+- **Node.js Worker（原子执行面）**提供渠道无关的幂等阶段 API（`/api/stages/:module`）、单机硬件串行锁（`DeviceRunner`）、异步回调重试队列（`callback_outbox`）、本地证据管理与内置看板。
+
+业务选品口径与比价规则见 [抖音选品到抖店上架流程](./douyin-selection-workflow.md)，启动与测试命令见 [README](../README.md)。
 
 ## 模块图
 
 ```mermaid
 flowchart TD
-    Operator[操作人] --> Board[本机浏览器]
-    Operator --> Feishu[飞书群和原卡片]
-    subgraph Connector[可选的飞书入口]
-      Feishu --> WS[飞书长连接]
-      WS -->|消息事件| Gateway[飞书网关]
-      WS -->|卡片操作| N8N[n8n 容器]
-      Gateway -->|入站事件和待发通知| N8N
-      N8N -->|计划、卡片操作和渲染请求| Gateway
-      N8N -->|发卡和更新| Feishu
-      Gateway --> GatewayDB[(飞书收件箱和原卡片绑定)]
+    subgraph Triggers[触发入口]
+      Operator[操作人 / 外部渠道 / 定时任务] --> Board[本机任务看板 /dashboard]
+      Operator --> Hook[直接调用 n8n Webhook]
     end
-    subgraph Worker[Node.js Worker 进程]
-      Dashboard[看板路由和视图]
-      HTTP[通用任务 HTTP 接口]
-      Loop[WorkerLoop 领取任务]
-      Runner[DeviceRunner 串行执行和超时]
+
+    subgraph N8N[Docker n8n 编排控制面]
+      Orch[workflow-orchestrator<br/>POST /webhook/start-pipeline]
+      S1[stage-m1-discover]
+      S2[stage-m2-price-check]
+      S3[stage-m3-sourcing]
+      S4[stage-m4-enrich]
+      S5a[stage-m5a-draft]
+      M5b[workflow-m5b-publish<br/>POST /webhook/publish-approved]
+      Orch -->|按 pipeline 动态接力| S1 & S2 & S3 & S4 & S5a
+    end
+
+    subgraph Worker[Node.js Worker 进程 :3100]
+      Dashboard[看板路由与证据视图]
+      API[原子阶段路由 /api/*]
+      Outbox[CallbackDispatcher<br/>callback_outbox 指数退避重试]
+      Runner[DeviceRunner 硬件串行锁与时限]
       Stage[阶段执行器 M1 至 M5b]
-      Rules[业务规则]
-      Store[TaskStore 状态和事务]
+      Rules[业务规则 src/domain/*]
+      Store[TaskStore 事务与去重]
       Evidence[截图与报价清单]
       Mobile[Android 适配器]
       Web[Web 适配器]
-      Agy[Agy 模型桥接]
-      Board --> Dashboard
-      Dashboard -->|建单和操作| Store
-      HTTP -->|任务操作和待发通知| Store
-      Dashboard -->|任务状态改变| Loop
-      HTTP -->|任务状态改变| Loop
-      Loop -->|领任务| Store
-      Loop -->|校验和派发| Runner
-      Runner -->|阶段请求| Stage
-      Runner -->|阶段日志和状态| Store
-      Stage -->|阶段数据和提交记录| Store
-      Stage --> Rules
-      Dashboard -->|读取取证文件| Evidence
-      Stage -->|M1 和 M2| Mobile
-      Stage -->|M3 和 M5| Web
-      Mobile --> Evidence
-      Web --> Evidence
-    end
-    Gateway -->|任务操作、读取状态、结果和截图| HTTP
-    Store --> DB[(SQLite 业务库)]
-    Evidence --> Files[(本地截图和 JSON)]
-    Mobile -->|ADB| Android[Android 抖音和拼多多]
-    Mobile -->|配置后启用| OCR[RapidOCR Python 进程]
-    Web -->|CDP| Chrome[Chrome 1688 和 ERP]
-    Mobile -->|Midscene| Vision[配置的视觉模型接口]
-    Web -->|需要时用 Midscene| Vision
-    Vision -.->|选择本机桥接时| Agy
-    Agy --> CLI[agy CLI]
-    Acceptance[独立阶段验收] -.->|复用执行器，用独立库与上游样本| Runner
-```
+      Agy[Agy 模型桥接 /agy/v1]
 
-箭头表示调用、数据访问或事件方向。n8n 的四个模板分别处理飞书指令及参数解析、卡片按钮回调、结果通知转换和原卡片更新。网关使用通用任务接口调用 Worker。Worker 只记录外部入口任务的通知，网关拉取并投递成功后确认。设备视觉模型由 Worker 适配器调用，飞书文本指令解析由 n8n 调用。
+      Board --> Dashboard
+      Dashboard -->|建单 / 恢复 / 审批| N8N
+      Dashboard -->|只读证据与人工对账| Store
+      Dashboard -->|读取截图| Evidence
+      API -->|建单 / 准备阶段 / 审批| Store
+      API -->|入队执行| Runner
+      Runner --> Stage
+      Runner -->|阶段结果与日志| Store
+      Stage --> Rules
+      Stage -->|M1 / M2| Mobile
+      Stage -->|M3 / M5| Web
+      Mobile & Web --> Evidence
+      API -->|回调入队| Outbox
+      Outbox -->|POST resume_url| N8N
+    end
+
+    Hook --> Orch & M5b
+    S1 & S2 & S3 & S4 & S5a & M5b -->|HTTP + X-Worker-Token| API
+    Store --> DB[(SQLite shangjia.db)]
+    Evidence --> Files[(本地截图和 JSON)]
+    Mobile -->|ADB| Android[Android 抖音 / 拼多多]
+    Mobile -->|可选| OCR[RapidOCR Python]
+    Web -->|CDP| Chrome[Chrome 1688 / ERP]
+    Mobile & Web -->|Midscene| Vision[视觉模型接口]
+    Vision -.->|本机桥接时| Agy
+```
 
 ## 跨模块执行流程
 
 ```mermaid
 sequenceDiagram
-    actor U as 发起人
-    participant B as 本机看板
-    participant G as 飞书网关
-    participant N as n8n
-    participant W as Worker 与业务库
-    participant X as 阶段执行器与适配器
-    alt 看板任务
-        U->>B: 填写条件并提交
-        B->>W: 校验参数、建单并进入队列
-    else 飞书任务
-        U->>G: 长连接接收飞书消息
-        G->>G: 保存事件并按事件 ID 去重
-        G->>N: 转发指令
-        N->>G: 提交解析后的任务计划
-        G->>W: 使用预留任务 ID 幂等建单
-        W-->>G: 返回任务与归一化参数
-        G-->>N: 确认卡片与发卡去重标识
-        N-->>U: 在原群发送确认卡片
-        N->>G: 登记飞书消息 ID
-        U->>G: 点击原卡片确认
-        G->>N: 转发卡片回调
-        N->>G: 提交卡片操作
-        G->>W: 校验原卡片后请求确认任务
+    actor U as 发起人 / 外部触发器
+    participant B as 本地看板（可选）
+    participant O as n8n 主调度流 (Orchestrator)
+    participant S as n8n 独立阶段流 (stage-m1..m5a)
+    participant W as Worker API & DeviceRunner
+    participant DB as SQLite (TaskStore)
+
+    U->>B: 填写条件并选择阶段
+    B->>DB: 创建 pending_confirm 任务
+    B->>O: POST /webhook/start-pipeline
+    O->>W: POST /api/jobs（幂等建单）
+    O-->>B: 202 Accepted
+
+    loop 按 job.pipeline 逐阶段执行
+        O->>S: POST /webhook/stage-mX（附 parent_resume_url）
+        S->>W: POST /api/stages/MX（附 resume_url）
+        W-->>S: 202 Accepted
+        Note over W: DeviceRunner 串行锁执行并落盘结果
+        W->>DB: 保存业务数据、日志与 callback_outbox
+        W->>S: POST resume_url（失败指数退避重试）
+        S->>O: POST parent_resume_url（附 continue 标志）
     end
-    loop Worker 按所选步骤串行执行
-        W->>X: 执行 StageRunRequest
-        X->>W: 保存业务结果并返回阶段状态
-        W->>W: 同一事务记录阶段状态和外部任务待发通知
-    end
-    par 看板查询
-        B->>W: 查询最新进度和结果
-        B-->>U: 展示状态与证据
-    and 飞书通知交付
-        G->>W: 读取当前任务和待发通知
-        G->>N: 请求更新飞书原卡片
-        N->>G: 获取按最新状态生成的卡片
-        N-->>U: 更新原卡片
-        G->>W: 交付成功后确认通知
-    end
-    opt 待审批或需要人工处理
-        U->>W: 从看板操作或由飞书网关代理
-        W->>W: 校验当前状态并重新调度
+
+    Note over O: M5a 完成后主调度流正常结束，不长挂起
+
+    opt 人工审批正式上架
+        U->>B: 核对草稿并点击确认上架
+        B->>O: POST /webhook/publish-approved (workflow-m5b-publish)
+        O->>W: POST /api/jobs/:id/approve-publish
+        O->>W: POST /api/stages/M5b_Publish（附 resume_url）
+        W->>O: POST resume_url 返回核验结果
     end
 ```
 
-Worker 重启后根据业务库恢复当前阶段。已保存的报价和货源按阶段条件复用。`paused_captcha` 会占住任务队列，直到恢复、允许取消或 M1 到期。等待草稿审批和 ERP 回执核对的任务释放队列。M5b 在审批成功后由 Worker 生成并重新调度。
+## 模块职责与核心接口
 
-M5a 与 M5b 都先记录准备提交的 ID，再点击外部页面。草稿结果未明时以来源商品和 ERP 实际状态登记回执。发布结果未明时按已审批的草稿 ID 查询目标店铺的已上架列表。核验到的发布结果逐项保存，其余已获批批次按顺序继续。飞书网关投递通知失败时，Worker 中的待发记录保留。业务阶段按已持久化状态推进。
-
-## 模块职责与接口
-
-| 模块 | 归属职责 | 调用接口与约束 |
+| 模块 | 文件位置 | 职责与约束 |
 | --- | --- | --- |
-| 本机看板 | 展示表单、进度、商品、证据和回执，接收页面操作 | 向同进程的 `TaskStore` 查询及提交操作。使用浏览器 Cookie 校验发起人，本机套接字和本机 Host 限制访问 |
-| 飞书网关 | 接收长连接事件、保存收件箱和原卡片绑定、生成卡片并上传暂停截图 | 校验群、操作者和原消息，通过通用任务 HTTP 接口发起操作、读取通知和当前截图。独立运行和存储 |
-| n8n | 指令解析、发送确认卡片、转发卡片操作、更新飞书卡片 | 通过带 `X-Worker-Token` 的 HTTP 调用飞书网关。阶段调度由 WorkerLoop 执行 |
-| WorkerLoop、DeviceRunner | 调度、串行设备执行、M1 时限、递交阶段状态和通知 | 使用 `StageRunRequest` 和 `StageRunResult`。以 `job_id`、`step_index`、阶段名及本次执行记录校验结果 |
-| 阶段执行器 | 接收阶段请求，组合业务规则和适配器，把结果按任务及商品写回 | 调用 `MobileAutomationAdapter`、`WebAutomationAdapter` 和 `TaskStore`。各阶段通过已保存的数据交接 |
-| 业务规则 | 参数校验、拼多多底价、1688 排序、毛利与去重判定、链接和复制回执校验 | 接收业务数据，返回结果。M4 通过 `ShopHistoryLookup` 查询店铺历史 |
-| Android 适配器 | ADB、抖音详情取价与主图、拼多多照片图搜、手机截图与链接 | 返回入选商品或列表报价。封装临时相册图片、页面识别和人工验证异常 |
-| Web 适配器 | 已登录 Chrome、1688 图搜、ERP 复制和上架 | 返回候选、草稿回执或已核验商品 ID。提交前调用 `beforeSave` 或 `beforeSubmit` 持久化本次操作 |
-| OCR 与视觉模型 | 图片文字识别、界面识别与视觉判断 | RapidOCR 本地返回文本和坐标。Midscene 使用配置的视觉模型。任务状态和审批由 Worker 管理 |
-| TaskStore | 维护任务状态、历史店铺与提交去重、草稿批次和通知 | Worker 对业务 SQLite 独占写入。状态、审批、阶段进度和通知按事务管理 |
-| 证据文件 | 归档主图、取价原截图、图搜截图和报价清单 | 按任务与商品关联。看板用专用图片路由读取，数据库保存主图及原截图路径 |
-| 验收工具 | 隔离验证单阶段或完整流程 | `pnpm test:stage` 通过样本装载上游数据，复用生产执行器。正式任务、验收库及测试店铺各自配置 |
+| **n8n 动态主调度** | [n8n/workflow-orchestrator.json](../n8n/workflow-orchestrator.json) | 接收 `start-pipeline`，按 `job.pipeline` 动态循环调用对应阶段 Webhook；任一阶段暂停、失败或 M4 无达标店铺时立即早退 |
+| **n8n 独立阶段流** | `n8n/stage-m1-discover.json` ~ `stage-m5a-draft.json` | 各自独立可执行（支持验证码后单阶段断点重跑）；耗时阶段用 `HTTP + Wait` 接力，M4 采用 `sync: true` 同步返回 |
+| **n8n 审批上架流** | [n8n/workflow-m5b-publish.json](../n8n/workflow-m5b-publish.json) | 独立接收 `publish-approved`，调用审批落盘并派发 `M5b_Publish`，避免主流程长时间挂起 |
+| **Worker 原子 API** | [src/api/stage-routes.ts](../src/api/stage-routes.ts) | 提供 `POST /api/jobs`、`GET /api/jobs/:jobId`、`POST /api/stages/:module`、`POST /api/jobs/:jobId/approve-publish`、`GET /api/jobs/:jobId/pause-image/:pauseId`（统一 `X-Worker-Token` 鉴权） |
+| **异步回调重试器** | [src/api/callback-dispatcher.ts](../src/api/callback-dispatcher.ts) | 消费 SQLite `callback_outbox`，向 n8n `resume_url` 投递阶段结果，失败按指数退避最多重试 5 次 |
+| **设备执行锁** | [src/runner/device-runner.ts](../src/runner/device-runner.ts) | 维护单台 Android 真机与单份 Chrome 会话的串行执行链，并负责 M1 选品总时限保护 |
+| **阶段执行与规则** | [src/runner/real-stage-executor.ts](../src/runner/real-stage-executor.ts)、[src/runner/publish-stages.ts](../src/runner/publish-stages.ts)、`src/domain/*` | 组合移动/网页适配器与纯业务规则（底价清洗、1688 排序、毛利去重、ERP 提交前检查点），各阶段通过 SQLite 数据交接并天然支持断点续跑 |
+| **本地看板** | [src/dashboard/router.ts](../src/dashboard/router.ts) | 本机只读证据与对账工作台；创建任务、验证码恢复、回执核对与审批上架统一转发对应 n8n Webhook |
+| **SQLite 存储** | [src/store/task-store.ts](../src/store/task-store.ts)、[schema.sql](../schema.sql) | 单一 `shangjia.db`（WAL 模式）独占写入，维护任务、候选商品、历史店铺去重、ERP 检查点与回调重试队列 |
 
-入口见 [看板路由](../src/dashboard/router.ts)、[飞书网关](../src/feishu/gateway.ts)、[Worker 路由](../src/server.ts) 和 [n8n 工作流](../n8n)。执行和存储接口见 [阶段类型](../src/types.ts)、[适配器接口](../src/runner/stage-adapters.ts)、[阶段执行器](../src/runner/real-stage-executor.ts) 和 [TaskStore](../src/store/task-store.ts)。
+## 阶段之间的数据交接
 
-### 阶段之间的数据交接
-
-| 阶段 | 从哪里读 | 写入的数据及使用方 |
+| 阶段 | 读取输入 | 落盘产物与下游使用方 |
 | --- | --- | --- |
-| M1 抖音选品 | 关键词、销量范围、目标数量和时限 | 商品标题、普通售价、销量、商品 ID（取到时）、裁切主图和全屏原截图。M2、M3 用裁切主图，人工核价看原截图 |
-| M2 拼多多比价 | M1 主图和售价 | 原始列表报价和清洗后底价。M4 在 1688 成本缺失时可用其估算，采购核价可看截图和已验证链接 |
-| M3 1688 寻源 | M1 主图 | 供货店 ID、已选来源商品 ID（取到时）、列表单价和候选证据。M4 需要符合条件的供货店，M5a 按商品复制需要已核验来源 ID |
-| M4 毛利筛选 | M1 售价、M3 货源及价格、可选 M2 底价、历史处理记录 | 毛利、筛选决定和原因。M5a 读取达标货源 |
-| M5a 草稿复制 | 达标来源商品或供货店、目标店铺和复制模式 | 导入检查点、逐项回执、已核验草稿 ID 和批次。审批读取实际草稿批次 |
-| M5b 正式上架 | 已审批批次、ERP、目标店铺及草稿 ID | 按 ID 写入正式上架核验结果和批次状态 |
-
-数据库中，`jobs`、`job_step_logs` 和 `douyin_discovery_progress` 记录运行进度。`candidate_items`、`supplier_shops` 持久化阶段业务数据。`draft_attempts`、`publish_batches`、`verified_publications` 记录外部写入及核验。`feishu_inbox` 及卡片绑定属于独立网关库。`worker_notifications` 属于业务库，记录通用的待发通知。字段见 [SQLite 表结构](../schema.sql)。
-
-## 解耦位置与当前共享依赖
-
-| 当前代码接缝 | 变更影响与拆分要求 |
-| --- | --- |
-| 看板和外部入口共用任务状态机 | 看板用浏览器身份，飞书网关用群和卡片绑定。两者都由 Worker 校验操作适用的任务状态。看板直接调用本进程中的 `TaskStore`，网关只走 HTTP |
-| `TaskStore` 同时承担数据读取、状态转换和提交事务 | 阶段仍通过同一个具体存储类交接。若拆分读取和命令接口，保留审批、外部提交检查点及通知落盘的现有事务边界 |
-| 抖音和拼多多共用 `MobileAutomationAdapter`，1688 和 ERP 共用 `WebAutomationAdapter` | 平台选择器、页面兼容和本地识别留在对应适配器实现中。若要独立替换找货或 ERP，将平台能力接口分开，同时保留设备串行、登录会话和提交前落盘回调 |
-| 暂停取证和通知交付 | 阶段执行器保存暂停原因和截图。网关只读取当前暂停的图片并负责上传飞书，Worker 推进独立于通知成功与否 |
-| 看板与阶段共享证据文件和商品 ID 约定 | 报价清单及图片命名由存储模块维护。业务价格和截图复核依靠同一商品 ID 或任务内条目 ID 关联。独立验收证据有单独标记 |
-
-这些接缝可用样本测试替换设备或浏览器。阶段执行由 Worker 串行驱动，飞书网关和 n8n 作为独立进程运行。验收方法见 [分阶段与真机验收](./acceptance-testing.md)。
+| **M1 抖音选品** | 关键词、销量范围、目标数量和时限 | 标题、售价、销量、商品 ID、裁切主图与手机原截图；M2/M3 用主图，人工核价看原截图 |
+| **M2 拼多多比价** | M1 主图与售价 | 原始报价清单与清洗后有效底价（`FloorPrice`）；M4 可作成本参考，看板展示截图与直链 |
+| **M3 1688 寻源** | M1 主图 | 供货店铺 ID、来源商品 ID（`offerId`）、单价与图搜证据；M4 筛选与 M5a 按商品复制依赖该数据 |
+| **M4 毛利筛选** | M1 售价、M3 成本、可选 M2 底价与历史处理记录 | 预估毛利、筛选决定与达标店铺列表；无达标时 n8n 主调度流直接结束 |
+| **M5a 草稿复制** | 达标货源、目标店铺和复制模式 | 导入前检查点（`draft_attempts`）、逐件回执、草稿批次（`publish_batches`）与汇总报告 |
+| **M5b 正式上架** | 已审批草稿批次、ERP 与草稿 ID | 逐项核验已上架 ID（`verified_publications`）并更新批次与店铺状态 |
