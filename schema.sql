@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   error_msg TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-  publish_policy TEXT CHECK (publish_policy IN ('draft_only', 'manual_review'))
+  publish_policy TEXT CHECK (publish_policy IN ('draft_only', 'manual_review', 'auto'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs (status, created_at);

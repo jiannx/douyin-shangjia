@@ -40,8 +40,13 @@ export function createPipelineStageExecutor(deps: PipelineExecutorDeps): StageEx
           return await runM3Sourcing(req, store, web);
         case 'M4_Enrich':
           return await runM4Enrich(req, store);
-        case 'M5a_Draft':
-          return await runM5aDraft(req, store, web);
+        case 'M5a_Draft': {
+          const result = await runM5aDraft(req, store, web);
+          return {
+            ...result,
+            ...(deps.publishEnabled !== undefined && { publish_enabled: deps.publishEnabled }),
+          };
+        }
         case 'M5b_Publish':
           if (deps.publishEnabled === false) {
             return {

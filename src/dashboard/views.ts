@@ -35,7 +35,9 @@ const batchStatuses: Record<string, string> = {
 };
 
 const publishPolicyLabels: Record<PublishPolicy, string> = {
-  draft_only: '仅保留草稿', manual_review: '人工审批后上架',
+  draft_only: '仅保留草稿',
+  manual_review: '人工审批后上架',
+  auto: '自动上架',
 };
 
 const summaryLabels: Record<string, string> = {
@@ -227,8 +229,13 @@ export function listPage(options: {
     <input class="form-check-input" type="checkbox" id="${name}" name="${name}" value="yes"${options.values?.[name] === 'yes' ? ' checked' : ''}>
     <label class="form-check-label" for="${name}">${e(label)}</label>
   </div>`;
-  const chosenPolicy = options.publishEnabled && (options.values?.publish_policy === 'manual_review' || options.values?.publish === 'yes')
-    ? 'manual_review' : 'draft_only';
+  const chosenPolicy: PublishPolicy = !options.publishEnabled
+    ? 'draft_only'
+    : options.values?.publish_policy === 'auto'
+      ? 'auto'
+      : options.values?.publish_policy === 'manual_review' || options.values?.publish === 'yes'
+        ? 'manual_review'
+        : 'draft_only';
   const rows = options.jobs.map(job => {
     const targetLimit = job.pipeline.find(step => step.module === 'M1_Discover')?.params.limit;
     const shortId = job.job_id.startsWith('board_') ? job.job_id.slice(0, 14) : job.job_id;
@@ -329,8 +336,8 @@ export function listPage(options: {
           <fieldset class="mb-3" data-publish-policy>
             <legend class="form-label">上架策略</legend>
             ${Object.entries(publishPolicyLabels).map(([policy, label]) => `<div class="form-check">
-              <input class="form-check-input" type="radio" id="publish-${policy}" name="publish_policy" value="${policy}"${chosenPolicy === policy ? ' checked' : ''}${policy === 'manual_review' && !options.publishEnabled ? ' disabled' : ''}>
-              <label class="form-check-label" for="publish-${policy}">${e(policy === 'manual_review' && options.mock ? '人工审批后模拟上架' : label)}</label>
+              <input class="form-check-input" type="radio" id="publish-${policy}" name="publish_policy" value="${policy}"${chosenPolicy === policy ? ' checked' : ''}${policy !== 'draft_only' && !options.publishEnabled ? ' disabled' : ''}>
+              <label class="form-check-label" for="publish-${policy}">${e(policy === 'manual_review' && options.mock ? '人工审批后模拟上架' : policy === 'auto' && options.mock ? '自动模拟上架' : label)}</label>
             </div>`).join('')}
             ${options.publishEnabled ? '' : '<div class="form-text">当前环境仅支持保留草稿。</div>'}
           </fieldset>
@@ -803,7 +810,7 @@ export function detailPage(data: Detail, options: {
   const firstRoundCount = items.length;
   const pipeline = [...job.pipeline];
   const published = lastStep('M5b_Publish', 'done');
-  if (job.publish_policy !== 'draft_only' && (job.publish_policy === 'manual_review' ||
+  if (job.publish_policy !== 'draft_only' && (job.publish_policy === 'manual_review' || job.publish_policy === 'auto' ||
       job.status === 'awaiting_publish_confirm' || batches.some(batch => batch.confirmed_at))) {
     pipeline.push({ module: 'M5b_Publish', params: {} });
   }
@@ -880,7 +887,7 @@ export function detailPage(data: Detail, options: {
       ? `<div class="num">${batch.draft_success_count} 件草稿 / ${batch.draft_failed_count} 件未入草稿箱</div><div class="small font-monospace">${info.draftIds.map(id => e(id)).join('、')}</div>`
       : `<span class="num">${batch.draft_success_count} / ${batch.draft_failed_count}</span>`;
     const authCell = auth
-      ? `<div class="num">${auth.draft_ids.length} 件</div><div class="small font-monospace">${auth.draft_ids.map(id => e(id)).join('、')}</div>`
+      ? `<div class="num">${auth.authorization_source === 'auto' ? '自动授权' : '人工审批'} · ${auth.draft_ids.length} 件</div><div class="small font-monospace">${auth.draft_ids.map(id => e(id)).join('、')}</div>`
       : '—';
     return `<tr>
       <th scope="row" class="text-nowrap font-monospace">${e(batch.batch_id)}</th>

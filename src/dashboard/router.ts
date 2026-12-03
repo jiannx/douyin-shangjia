@@ -121,11 +121,16 @@ function newJobPlan(body: Record<string, unknown>, publishEnabled: boolean) {
   const sourcing = legacy || body.sourcing === 'yes';
   const enrich = legacy || body.enrich === 'yes';
   const draft = legacy || body.draft === 'yes';
-  const explicitReview = body.publish_policy === 'manual_review' || (body.publish_policy === undefined && body.publish === 'yes');
+  const explicitPublish =
+    body.publish_policy === 'manual_review' ||
+    body.publish_policy === 'auto' ||
+    (body.publish_policy === undefined && body.publish === 'yes');
   const requestedPolicy = body.publish_policy ??
-    (explicitReview || legacy ? 'manual_review' : 'draft_only');
-  if (explicitReview && !publishEnabled) throw new Error('当前环境无法正式上架。');
-  if (requestedPolicy === 'manual_review' && !draft) throw new Error('正式上架需要先选择「复制到抖店草稿箱」。');
+    (explicitPublish || legacy ? 'manual_review' : 'draft_only');
+  if (explicitPublish && !publishEnabled) throw new Error('当前环境无法正式上架。');
+  if ((requestedPolicy === 'manual_review' || requestedPolicy === 'auto') && !draft) {
+    throw new Error('正式上架需要先选择「复制到抖店草稿箱」。');
+  }
   if (draft && !enrich) throw new Error('复制到抖店草稿箱需要先选择「核算毛利」。');
   if (enrich && !sourcing) throw new Error('核算毛利需要先选择「1688 图搜」。');
   const steps = [{ module: 'M1_Discover', params: {

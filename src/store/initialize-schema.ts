@@ -2,8 +2,14 @@ import type { DatabaseSync } from 'node:sqlite';
 
 export function initializeSchema(db: DatabaseSync, schema: string): void {
   const table = db.prepare("SELECT sql FROM sqlite_master WHERE name='jobs' AND type='table'").get();
-  const upgrade = table && !String(table.sql).includes("'awaiting_reconciliation'");
-  const legacyOwner = table && !db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='owner_id'").get();
+  const tableSql = String(table?.sql ?? '');
+  const hasPublishPolicy = Boolean(table && db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='publish_policy'").get());
+  const upgrade = Boolean(
+    table &&
+      (!tableSql.includes("'awaiting_reconciliation'") ||
+        (hasPublishPolicy && !tableSql.includes("'auto'"))),
+  );
+  const legacyOwner = Boolean(table && !db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='owner_id'").get());
   if (upgrade || legacyOwner) db.exec('PRAGMA foreign_keys = OFF');
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -23,6 +29,11 @@ export function initializeSchema(db: DatabaseSync, schema: string): void {
           SELECT job_id, CASE WHEN feishu_chat_id = '' THEN 'dashboard' ELSE 'integration' END,
             sender_open_id, raw_prompt, pipeline_json, current_step, status, error_msg, created_at, updated_at FROM jobs ORDER BY rowid;
         `);
+      } else if (hasPublishPolicy) {
+        db.exec(`INSERT INTO jobs_migrated(job_id, source, owner_id, raw_prompt, pipeline_json, current_step, status,
+          error_msg, created_at, updated_at, publish_policy)
+          SELECT job_id, source, owner_id, raw_prompt, pipeline_json, current_step, status,
+            error_msg, created_at, updated_at, publish_policy FROM jobs ORDER BY rowid`);
       } else {
         db.exec(`INSERT INTO jobs_migrated(job_id, source, owner_id, raw_prompt, pipeline_json, current_step, status,
           error_msg, created_at, updated_at)
@@ -39,7 +50,7 @@ export function initializeSchema(db: DatabaseSync, schema: string): void {
     );
     db.exec(schema);
     if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='publish_policy'").get()) {
-      db.exec("ALTER TABLE jobs ADD COLUMN publish_policy TEXT CHECK (publish_policy IN ('draft_only', 'manual_review'))");
+      db.exec("ALTER TABLE jobs ADD COLUMN publish_policy TEXT CHECK (publish_policy IN ('draft_only', 'manual_review', 'auto'))");
     }
     if (!db.prepare("SELECT 1 FROM pragma_table_info('stage_executions') WHERE name='transition_json'").get()) {
       db.exec('ALTER TABLE stage_executions ADD COLUMN transition_json TEXT');

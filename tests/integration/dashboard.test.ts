@@ -217,6 +217,7 @@ describe('Dashboard and optional-Feishu worker control', () => {
   it.each([
     ['draft_only', '已完成', '仅保留草稿'],
     ['manual_review', '等待上架审批', '人工审批后上架'],
+    ['auto', '已完成', '自动上架'],
   ])('shows the saved %s policy and the shared draft report', async (policy, status, label) => {
     await startServer({ mock: true });
     const list = await (await dashboardFetch(baseUrl + '/dashboard')).text();
@@ -233,11 +234,11 @@ describe('Dashboard and optional-Feishu worker control', () => {
     expect(html).toContain(`<dt>上架策略</dt><dd>${label}</dd>`);
     expect(html).toContain('¥39 - ¥129');
     expect(html).toContain('42%');
-    if (policy === 'draft_only') {
+    if (policy === 'manual_review') {
+      expect(html).toContain('确认模拟上架');
+    } else {
       expect(html).not.toContain('确认模拟上架');
       expect((await postForm(created.headers.get('location') + '/action', { action: 'confirm_publish' })).status).toBe(409);
-    } else {
-      expect(html).toContain('确认模拟上架');
     }
   });
 
@@ -1431,5 +1432,125 @@ describe('Dashboard and optional-Feishu worker control', () => {
       status: 'finalized',
       counts: { total: 2, published: 2, failed: 0, unverified: 0, pending: 0 },
     });
+  });
+
+  it('disables auto-publish in dashboard when publishEnabled is false and rejects auto submissions with 400', async () => {
+    await startServer({ publishEnabled: false, mock: false });
+    const listHtml = await (await dashboardFetch(`${baseUrl}/dashboard`)).text();
+    expect(listHtml).toMatch(/id="publish-auto"[^>]*disabled/);
+    const res = await postForm('/dashboard/jobs', {
+      request_id: extractRequestId(listHtml),
+      keyword: '禁止自动上架',
+      limit: '5',
+      sales_min: '10',
+      sales_max: '1000',
+      margin: '35',
+      step_selection: 'yes',
+      sourcing: 'yes',
+      enrich: 'yes',
+      draft: 'yes',
+      publish_policy: 'auto',
+    });
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain('当前环境无法正式上架');
+  });
+
+  it('creates an auto-publish job in dashboard, persists auto authorization after M5a, and supports process/finalized reconciliation', async () => {
+    const targetShop = 'target-dash-auto-09';
+    const pngPath = path.join(captureDir, 'auto-item.png');
+    fs.mkdirSync(captureDir, { recursive: true });
+    fs.writeFileSync(pngPath, ONE_PIXEL_PNG);
+
+    const executor = createPipelineStageExecutor({
+      store,
+      mobile: {
+        discoverDouyinItems: async () => [
+          { title: '自动上架测试夹克', price: 120, sales: 150, image_path: pngPath },
+        ],
+        searchPddByImage: async () => [],
+      },
+      web: {
+        search1688ByImage: async () => [{
+          shopId: 'sup_auto_09',
+          shopName: '自动档口',
+          shopUrl: 'https://sup-auto-09.1688.com',
+          supportsDropshipping: true,
+          repeatBuyerRate: 0.35,
+          ratingScore: 4.8,
+          unitPrice: 40,
+          offerId: '101609330001',
+        }],
+        matchedOfferTarget: () => targetShop,
+        draftTopProducts: async () => ({ draft_success_count: 0, draft_failed_count: 0, warnings: [], draft_ids: [] }),
+        async draftMatchedOffers(input) {
+          input.beforeSave();
+          return [{ source_id: input.sourceIds[0], status: 'draft', product_id: 'auto_draft_1' }];
+        },
+        verifyPublished: async () => [],
+        publishDraftBatch: async input => {
+          input.beforeSubmit();
+          return {
+            published_ids: [],
+            items: [{ draft_id: 'auto_draft_1', status: 'unverified', evidence: '提交超时待人工核实' }],
+          };
+        },
+      },
+      publishEnabled: true,
+    });
+
+    await startServer({ executor, publishEnabled: true, mock: false });
+    const listHtml = await (await dashboardFetch(`${baseUrl}/dashboard`)).text();
+    const created = await postForm('/dashboard/jobs', {
+      request_id: extractRequestId(listHtml),
+      keyword: '自动上架夹克',
+      limit: '1',
+      sales_min: '10',
+      sales_max: '1000',
+      margin: '35',
+      step_selection: 'yes',
+      sourcing: 'yes',
+      enrich: 'yes',
+      draft: 'yes',
+      publish_policy: 'auto',
+    });
+    expect(created.status).toBe(303);
+    const jobUrlPath = created.headers.get('location')!;
+    const jobId = decodeURIComponent(jobUrlPath.split('/').pop()!);
+
+    await expect.poll(() => store.getJob(jobId)?.status).toBe('awaiting_reconciliation');
+    const auths = store.listJobPublishAuthorizations(jobId);
+    expect(auths).toEqual([
+      expect.objectContaining({
+        target_shop_id: targetShop,
+        draft_ids: ['auto_draft_1'],
+        authorization_source: 'auto',
+        authorized_by: browserOwner,
+      }),
+    ]);
+
+    const midHtml = await (await dashboardFetch(`${baseUrl}${jobUrlPath}`)).text();
+    expect(midHtml).toContain('<dt>上架策略</dt><dd>自动上架</dd>');
+    expect(midHtml).toContain('自动授权');
+    expect(midHtml).toContain('过程结果');
+    expect(midHtml).toContain('人工逐件对账');
+
+    const batchId = `${jobId}_shop_sup-auto-09`;
+    const recRes = await postForm(`/dashboard/jobs/${jobId}/reconcile-publish`, {
+      batch_id: batchId,
+      draft_id_0: 'auto_draft_1',
+      decision_0: 'published',
+      product_id_0: 'dy-auto-live-1',
+      evidence_0: '后台已查到商品 dy-auto-live-1',
+    });
+    expect(recRes.status).toBe(303);
+    expect(store.getJob(jobId)?.status).toBe('done');
+    expect(store.getPublishReport(jobId)).toMatchObject({
+      status: 'finalized',
+      counts: { total: 1, published: 1, failed: 0, unverified: 0, pending: 0 },
+    });
+
+    const finalHtml = await (await dashboardFetch(`${baseUrl}${jobUrlPath}`)).text();
+    expect(finalHtml).toContain('已定稿');
+    expect(finalHtml).toContain('dy-auto-live-1');
   });
 });

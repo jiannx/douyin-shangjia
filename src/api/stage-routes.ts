@@ -163,7 +163,11 @@ export function createStageApiRouter(
       return res.status(400).json({ error: '任务流转请求无效' });
     }
     if (!store.getJob(req.params.jobId)) return res.status(404).json({ error: 'Job not found' });
-    const job = store.commitJobTransition(req.params.jobId, { step_index, module, execution_id, action, reason });
+    const job = store.commitJobTransition(
+      req.params.jobId,
+      { step_index, module, execution_id, action, reason },
+      { publishEnabled: options.publishEnabled },
+    );
     if (!job) return res.status(409).json({ error: '流转与当前任务阶段、执行记录或结果不符' });
     return res.json({ job, action });
   });
@@ -260,6 +264,7 @@ export function createStageApiRouter(
         ...(moduleName === 'M5a_Draft' && {
           ...(job.publish_policy && { publish_policy: job.publish_policy }),
           publish_after_review: job.publish_policy === 'manual_review',
+          publish_enabled: options.publishEnabled,
         }),
       }),
     });

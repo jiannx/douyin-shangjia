@@ -932,6 +932,57 @@ export class TaskStore {
     return [];
   }
 
+  private authorizeAutoPublishLocked(jobId: string): boolean {
+    const job = this.getJob(jobId);
+    if (!job || job.publish_policy !== 'auto') return false;
+    const activeBatches = this.listJobPublishBatches(jobId).filter(batch => batch.status !== 'cancelled');
+    if (activeBatches.length === 0) return false;
+    const authByBatch = new Map(this.listJobPublishAuthorizations(jobId).map(auth => [auth.batch_id, auth]));
+
+    const pendingGrants: Array<{
+      batchId: string;
+      targetShopId: string | null;
+      draftIds: string[];
+    }> = [];
+    for (const batch of activeBatches) {
+      if (authByBatch.has(batch.batch_id) || batch.status !== 'drafted') continue;
+      const draft = this.getBatchDraft(batch);
+      if (!draft || draft.draftIds.length === 0) return false;
+      pendingGrants.push({
+        batchId: batch.batch_id,
+        targetShopId: draft.targetShopId ?? null,
+        draftIds: [...draft.draftIds],
+      });
+    }
+
+    const confirmBatch = this.db.prepare(`
+      UPDATE publish_batches
+      SET status = 'confirmed', confirmed_by = ?, confirmed_at = COALESCE(confirmed_at, datetime('now')),
+          error_msg = NULL, updated_at = datetime('now')
+      WHERE batch_id = ? AND status = 'drafted'
+    `);
+    const insertAuth = this.db.prepare(`
+      INSERT INTO publish_authorizations (
+        batch_id, job_id, target_shop_id, draft_ids_json, snapshot_draft_ids_json,
+        authorized_by, authorization_source, authorized_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'auto', datetime('now'), datetime('now'))
+    `);
+    for (const grant of pendingGrants) {
+      confirmBatch.run(job.owner_id, grant.batchId);
+      const encoded = JSON.stringify(grant.draftIds);
+      insertAuth.run(grant.batchId, jobId, grant.targetShopId, encoded, encoded, job.owner_id);
+      this.ensurePublishItemRows(jobId, grant.batchId, grant.targetShopId, grant.draftIds);
+    }
+
+    const updatedBatches = this.listJobPublishBatches(jobId).filter(batch => batch.status !== 'cancelled');
+    const updatedAuths = this.listJobPublishAuthorizations(jobId);
+    if (!updatedBatches.some(batch => Boolean(batch.confirmed_at)) || updatedAuths.length === 0) {
+      return false;
+    }
+    this.refreshPublishReportRow(jobId);
+    return true;
+  }
+
   validateApprovalRequest(
     jobId: string,
     batchIds: string[],
@@ -1104,6 +1155,18 @@ export class TaskStore {
         operator,
         authorizationSource,
       );
+      const existingRows = this.listBatchPublishItemResults(entry.batch.batch_id);
+      if (existingRows.length > 0) {
+        const approvedSet = new Set(entry.approvedDraftIds);
+        const prunePending = this.db.prepare(
+          "DELETE FROM publish_item_results WHERE batch_id = ? AND draft_id = ? AND status = 'pending'",
+        );
+        for (const row of existingRows) {
+          if (!approvedSet.has(row.draft_id)) {
+            prunePending.run(entry.batch.batch_id, row.draft_id);
+          }
+        }
+      }
     }
     for (const batch of plan.cancelled) {
       cancelBatch.run(batch.batch_id);
@@ -1835,9 +1898,23 @@ export class TaskStore {
       const managed = this.pendingExecution(job.job_id)?.execution_id === attempt;
       if (result.module === 'M1_Discover' && result.status !== 'paused_captcha') this.finishDiscoveryProgress(result.job_id);
       if (result.module === 'M5a_Draft' && job.publish_policy) result.publish_policy = job.publish_policy;
-      if (!managed && result.module === 'M5a_Draft' && result.status === 'awaiting_publish_confirm' && job.publish_policy === 'draft_only') {
-        result.status = 'done';
-        result.summary = { ...result.summary, message: result.summary.mock ? '模拟草稿阶段已完成。' : '草稿已保存，任务已完成。' };
+      let autoPublishAuthorized = false;
+      if (!managed && result.module === 'M5a_Draft' && result.status === 'awaiting_publish_confirm') {
+        if (job.publish_policy === 'draft_only') {
+          result.status = 'done';
+          result.summary = { ...result.summary, message: result.summary.mock ? '模拟草稿阶段已完成。' : '草稿已保存，任务已完成。' };
+        } else if (job.publish_policy === 'auto') {
+          if (result.publish_enabled === false) {
+            result.error_msg = result.error_msg ?? '当前环境未开启正式上架，自动上架任务已停在草稿核验阶段，未向抖店提交。';
+          } else if (result.summary.mock && this.listJobPublishBatches(job.job_id).length === 0) {
+            result.status = 'done';
+            result.summary = { ...result.summary, message: '模拟自动上架已完成。' };
+          } else if (this.authorizeAutoPublishLocked(job.job_id)) {
+            autoPublishAuthorized = true;
+            result.status = 'done';
+            result.summary = { ...result.summary, auto_publish_authorized: true };
+          }
+        }
       }
       if (result.status === 'done' && result.module === 'M5b_Publish') {
         const activeBatches = this.listJobPublishBatches(job.job_id).filter(batch => batch.status !== 'cancelled');
@@ -1886,6 +1963,11 @@ export class TaskStore {
       const nextStep = result.step_index + 1;
       if (result.status === 'paused_captcha') {
         this.updateJobStatus(result.job_id, 'paused_captcha');
+      } else if (autoPublishAuthorized) {
+        this.updateJobStatus(result.job_id, 'running', {
+          current_step: job.pipeline.length,
+          error_msg: null,
+        });
       } else if (result.status === 'awaiting_publish_confirm') {
         this.updateJobStatus(result.job_id, 'awaiting_publish_confirm', {
           current_step: job.pipeline.length,
@@ -1960,7 +2042,11 @@ export class TaskStore {
     });
   }
 
-  commitJobTransition(jobId: string, transition: JobTransition): JobRecord | null {
+  commitJobTransition(
+    jobId: string,
+    transition: JobTransition,
+    options?: { publishEnabled?: boolean },
+  ): JobRecord | null {
     return this.withTransaction(() => {
       const { action, reason } = transition;
       const previous = this.db.prepare(`
@@ -1979,18 +2065,30 @@ export class TaskStore {
       const result: StageRunResult = JSON.parse(execution.result_json);
       if (result.step_index !== stage.step_index || result.module !== stage.module) return null;
 
+      const publishEnabled = options?.publishEnabled ?? true;
       const nextStep = stage.step_index + 1;
       const hasNext = nextStep < job.pipeline.length;
       const draftOnly = stage.module === 'M5a_Draft' && job.publish_policy === 'draft_only';
+      const autoPublish = stage.module === 'M5a_Draft' && job.publish_policy === 'auto';
       let currentStep = stage.step_index;
       let status: JobStatus;
       let errorMsg: string | null = null;
       if (action === 'continue') {
-        if (result.status !== 'done' || !hasNext) return null;
+        const autoHandoff = autoPublish && result.status === 'awaiting_publish_confirm' && !hasNext;
+        if (!((result.status === 'done' && hasNext) || autoHandoff)) return null;
+        if (autoHandoff && (!publishEnabled || !this.authorizeAutoPublishLocked(jobId))) return null;
         status = 'running';
         currentStep = nextStep;
       } else if (action === 'done') {
-        if (result.status !== 'done' && !(draftOnly && result.status === 'awaiting_publish_confirm')) return null;
+        const mockAutoEmpty =
+          autoPublish &&
+          result.status === 'awaiting_publish_confirm' &&
+          Boolean(result.summary.mock) &&
+          this.listJobPublishBatches(jobId).length === 0 &&
+          publishEnabled;
+        if (result.status !== 'done' && !(draftOnly && result.status === 'awaiting_publish_confirm') && !mockAutoEmpty) {
+          return null;
+        }
         if (hasNext && !reason) return null;
         status = 'done';
         if (stage.module !== 'M5b_Publish') currentStep = nextStep;
@@ -2003,7 +2101,13 @@ export class TaskStore {
         }
         status = action;
         if (action === 'awaiting_publish_confirm') currentStep = job.pipeline.length;
-        errorMsg = result.error_msg ?? (action === 'failed' ? 'Unknown stage error' : null);
+        errorMsg =
+          result.error_msg ??
+          (action === 'awaiting_publish_confirm' && autoPublish && !publishEnabled
+            ? '当前环境未开启正式上架，自动上架任务已停在草稿核验阶段，未向抖店提交。'
+            : action === 'failed'
+              ? 'Unknown stage error'
+              : null);
       }
 
       this.updateJobStatus(jobId, status, { current_step: currentStep, error_msg: errorMsg });
@@ -2040,8 +2144,9 @@ export class TaskStore {
       if (job.status === 'cancelled') throw new Error('任务已取消，无法执行阶段');
       const stepIndex = moduleName === 'M5b_Publish' ? job.pipeline.length : job.pipeline.findIndex(step => step.module === moduleName);
       if (stepIndex < 0) throw new Error(`任务计划中未包含阶段 ${moduleName}`);
+      const expectedLegacy = job.publish_policy === 'manual_review' ? true : job.publish_policy === 'draft_only' ? false : null;
       if (moduleName === 'M5a_Draft' && overrideParams && Object.hasOwn(overrideParams, 'publish_after_review') &&
-          overrideParams.publish_after_review !== (job.publish_policy === 'manual_review')) {
+          overrideParams.publish_after_review !== expectedLegacy) {
         throw new Error('任务开始后不能修改上架策略。');
       }
       if (orchestration) {

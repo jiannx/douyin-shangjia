@@ -203,6 +203,7 @@ export interface StageRunResult {
   device?: StageDevice | null;
   draft_report?: DraftReport;
   publish_policy?: PublishPolicy;
+  publish_enabled?: boolean;
   error_msg?: string;
 }
 
