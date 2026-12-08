@@ -4,6 +4,7 @@ import { calculateFloorPrice } from '../domain/floor-price.js';
 import { runEnrichFilter } from '../domain/enrich-engine.js';
 import { is1688OfferId, selectBest1688Supplier } from '../domain/sourcing-1688.js';
 import { usesMatchedOfferCopy } from '../domain/pipeline.js';
+import { stageDevice } from '../domain/stage-device.js';
 import type { TaskStore } from '../store/task-store.js';
 import type { StageRunRequest, StageRunResult } from '../types.js';
 import type { StageExecutor } from './device-runner.js';
@@ -19,6 +20,7 @@ export interface PipelineExecutorDeps {
   store: TaskStore;
   mobile: MobileAutomationAdapter;
   web: WebAutomationAdapter;
+  publishEnabled?: boolean;
 }
 
 /**
@@ -38,9 +40,24 @@ export function createPipelineStageExecutor(deps: PipelineExecutorDeps): StageEx
           return await runM3Sourcing(req, store, web);
         case 'M4_Enrich':
           return await runM4Enrich(req, store);
-        case 'M5a_Draft':
-          return await runM5aDraft(req, store, web);
+        case 'M5a_Draft': {
+          const result = await runM5aDraft(req, store, web);
+          return {
+            ...result,
+            ...(deps.publishEnabled !== undefined && { publish_enabled: deps.publishEnabled }),
+          };
+        }
         case 'M5b_Publish':
+          if (deps.publishEnabled === false) {
+            return {
+              job_id: req.job_id,
+              step_index: req.step_index,
+              module: req.module,
+              status: 'awaiting_reconciliation',
+              summary: {},
+              error_msg: '当前环境未开启正式上架，已阻止向抖店提交。',
+            };
+          }
           return await runM5bPublish(req, store, web);
         default: {
           const exhaustive: never = req.module;
@@ -49,12 +66,18 @@ export function createPipelineStageExecutor(deps: PipelineExecutorDeps): StageEx
       }
     } catch (err) {
       if (err instanceof CaptchaDetectedError) {
+        const device = stageDevice(req.module);
         return {
           job_id: req.job_id,
           step_index: req.step_index,
           module: req.module,
           status: 'paused_captcha',
-          summary: { message: err.message, ...(err.reason && { reason: err.reason }) },
+          device,
+          summary: {
+            message: err.message,
+            ...(err.reason && { reason: err.reason }),
+            ...(device && { device }),
+          },
           screenshot_path: err.screenshotPath,
         };
       }

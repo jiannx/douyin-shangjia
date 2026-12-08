@@ -16,7 +16,7 @@ export function createLiveRunner(store: TaskStore, options: {
   const mobile = new MidsceneAndroidAdapter(captureDir, process.env.ANDROID_DEVICE_ID?.trim() || undefined, options.acceptance,
     ocrPython ? () => openRapidOcr(ocrPython) : undefined);
   const web = new MidsceneWebAdapter(captureDir, { verifyTestShop: options.acceptance, recordEvidence: options.acceptance });
-  const execute = createPipelineStageExecutor({ store, mobile, web });
+  const execute = createPipelineStageExecutor({ store, mobile, web, publishEnabled: options.publishEnabled });
   const runner = new DeviceRunner(store, async stage => {
     // Enforce the draft-only setting even for approved work recovered from SQLite.
     if (options.publishEnabled === false && stage.module === 'M5b_Publish') {

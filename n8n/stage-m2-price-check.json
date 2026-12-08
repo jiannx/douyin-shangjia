@@ -88,7 +88,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ job_id: $('Webhook stage-m2-price-check').first().json.body.job_id, params: $('Webhook stage-m2-price-check').first().json.body.params, resume_url: $execution.resumeUrl }) }}",
+        "jsonBody": "={{ JSON.stringify({ job_id: $('Webhook stage-m2-price-check').first().json.body.job_id, orchestrated: true, step_index: $('Webhook stage-m2-price-check').first().json.body.step_index, params: $('Webhook stage-m2-price-check').first().json.body.params, resume_url: $execution.resumeUrl }) }}",
         "options": {
           "timeout": 10000
         }
@@ -101,27 +101,45 @@
     },
     {
       "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 1 },
+          "conditions": [{
+            "id": "callback-configured",
+            "leftValue": "={{ $json.callback_configured === true }}",
+            "rightValue": true,
+            "operator": { "type": "boolean", "operation": "equals" }
+          }],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-callback-configured",
+      "name": "Worker 将发送回调",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1000, 300]
+    },
+    {
+      "parameters": {
         "resume": "webhook",
-        "options": {
-          "httpMethod": "POST"
-        }
+        "httpMethod": "POST"
       },
       "id": "m2-wait",
       "name": "Wait: 等待 Worker 回调",
       "type": "n8n-nodes-base.wait",
       "typeVersion": 1.1,
-      "position": [1000, 300],
+      "position": [1220, 300],
       "webhookId": "3a100002-0000-4000-8000-000000000010"
     },
     {
       "parameters": {
-        "jsCode": "const res = $input.first().json.body || $input.first().json;\nconst parent = $('Webhook stage-m2-price-check').first().json.body?.parent_resume_url || null;\nreturn [{ json: { ...res, continue: res.status === 'done', parent_resume_url: parent } }];"
+        "jsCode": "const res = $input.first().json.body || $input.first().json;\nif (!res.status) return [];\nconst parent = $('Webhook stage-m2-price-check').first().json.body?.parent_resume_url || null;\nif (res.execution_id !== $('HTTP: 派发 Worker M2_PriceCheck').first().json.execution_id) {\n  throw new Error('阶段回调与本次执行不一致');\n}\nconst action = res.status === 'done' && res.has_next_stage ? 'continue' : res.status;\nconst { step_index, module, execution_id } = res;\nconst transition = { step_index, module, execution_id, action };\nreturn [{ json: { ...res, transition, parent_resume_url: parent } }];"
       },
       "id": "m2-format",
       "name": "Code: 整理 M2 结果",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [1220, 300]
+      "position": [1440, 300]
     },
     {
       "parameters": {
@@ -151,7 +169,7 @@
       "name": "存在主调度回调地址",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
-      "position": [1440, 300]
+      "position": [1660, 300]
     },
     {
       "parameters": {
@@ -168,7 +186,73 @@
       "name": "HTTP: 回调主调度流",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [1680, 240]
+      "position": [1900, 240],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.WORKER_BASE_URL || 'http://host.docker.internal:3100') + '/api/jobs/' + encodeURIComponent($json.job_id) + '/transition' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Worker-Token",
+              "value": "={{ $env.INTERNAL_API_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.transition) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "m2-commit-transition",
+      "name": "HTTP: 提交独立阶段流转",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1900, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "const { job, action } = $input.first().json;\nif (action !== 'continue' || job?.status !== 'running') return [];\nconst next = job.pipeline?.[job.current_step];\nif (!next) return [];\nconst pathMap = {\n  M1_Discover: 'stage-m1-discover',\n  M2_PriceCheck: 'stage-m2-price-check',\n  M3_Sourcing: 'stage-m3-sourcing',\n  M4_Enrich: 'stage-m4-enrich',\n  M5a_Draft: 'stage-m5a-draft',\n};\nconst webhook_path = pathMap[next.module];\nif (!webhook_path) return [];\nreturn [{ json: { job_id: job.job_id, step_index: job.current_step, params: next.params || {}, webhook_path } }];"
+      },
+      "id": "m2-next-stage",
+      "name": "Code: 准备继续下一阶段",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2120, 400]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.N8N_WEBHOOK_BASE_URL || 'http://localhost:5678/webhook') + '/' + $json.webhook_path }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Worker-Token",
+              "value": "={{ $env.INTERNAL_API_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ job_id: $json.job_id, step_index: $json.step_index, params: $json.params }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "m2-dispatch-next",
+      "name": "HTTP: 派发下一阶段工作流",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "onError": "continueRegularOutput",
+      "position": [2340, 400]
     }
   ],
   "connections": {
@@ -185,7 +269,13 @@
       "main": [[{ "node": "HTTP: 派发 Worker M2_PriceCheck", "type": "main", "index": 0 }]]
     },
     "HTTP: 派发 Worker M2_PriceCheck": {
-      "main": [[{ "node": "Wait: 等待 Worker 回调", "type": "main", "index": 0 }]]
+      "main": [[{ "node": "Worker 将发送回调", "type": "main", "index": 0 }]]
+    },
+    "Worker 将发送回调": {
+      "main": [
+        [{ "node": "Wait: 等待 Worker 回调", "type": "main", "index": 0 }],
+        [{ "node": "Code: 整理 M2 结果", "type": "main", "index": 0 }]
+      ]
     },
     "Wait: 等待 Worker 回调": {
       "main": [[{ "node": "Code: 整理 M2 结果", "type": "main", "index": 0 }]]
@@ -196,8 +286,14 @@
     "存在主调度回调地址": {
       "main": [
         [{ "node": "HTTP: 回调主调度流", "type": "main", "index": 0 }],
-        []
+        [{ "node": "HTTP: 提交独立阶段流转", "type": "main", "index": 0 }]
       ]
+    },
+    "HTTP: 提交独立阶段流转": {
+      "main": [[{ "node": "Code: 准备继续下一阶段", "type": "main", "index": 0 }]]
+    },
+    "Code: 准备继续下一阶段": {
+      "main": [[{ "node": "HTTP: 派发下一阶段工作流", "type": "main", "index": 0 }]]
     }
   },
   "settings": {

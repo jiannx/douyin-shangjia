@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     CHECK (status IN ('pending_confirm', 'queued', 'running', 'paused_captcha', 'awaiting_publish_confirm', 'awaiting_reconciliation', 'done', 'failed', 'cancelled')),
   error_msg TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  publish_policy TEXT CHECK (publish_policy IN ('draft_only', 'manual_review', 'auto'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs (status, created_at);
@@ -78,6 +79,16 @@ CREATE TABLE IF NOT EXISTS job_step_logs (
 
 CREATE INDEX IF NOT EXISTS idx_job_step_logs_job ON job_step_logs (job_id, step_index);
 
+-- n8n commits the Job transition separately from the stage result.
+CREATE TABLE IF NOT EXISTS stage_executions (
+  execution_id INTEGER PRIMARY KEY REFERENCES job_step_logs(id) ON DELETE CASCADE,
+  claimed_at TEXT,
+  callback_url TEXT,
+  result_json TEXT,
+  transitioned_at TEXT,
+  transition_json TEXT
+);
+
 -- 6. 铺货批次表（PublishBatch，支撑 M5a 进草稿出报告 -> M5b 确认后异步正式上架）
 CREATE TABLE IF NOT EXISTS publish_batches (
   batch_id TEXT PRIMARY KEY,
@@ -125,6 +136,65 @@ CREATE TABLE IF NOT EXISTS verified_publications (
   PRIMARY KEY (batch_id, draft_id)
 );
 
+-- 7. 上架授权范围表（PublishAuthorization，绑定目标店铺、铺货批次与具体草稿商品 ID）
+CREATE TABLE IF NOT EXISTS publish_authorizations (
+  batch_id TEXT PRIMARY KEY REFERENCES publish_batches(batch_id) ON DELETE CASCADE,
+  job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+  target_shop_id TEXT,
+  draft_ids_json TEXT NOT NULL,
+  snapshot_draft_ids_json TEXT NOT NULL,
+  authorized_by TEXT NOT NULL,
+  authorization_source TEXT NOT NULL DEFAULT 'manual'
+    CHECK (authorization_source IN ('manual', 'auto')),
+  authorized_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_publish_authorizations_job ON publish_authorizations (job_id);
+
+-- 8. 正式上架提交前检查点表（点击上架前持久化，用于重启后先核验再决策）
+CREATE TABLE IF NOT EXISTS publish_checkpoints (
+  batch_id TEXT PRIMARY KEY REFERENCES publish_batches(batch_id) ON DELETE CASCADE,
+  job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+  target_shop_id TEXT,
+  draft_ids_json TEXT NOT NULL,
+  attempt_no INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_publish_checkpoints_job ON publish_checkpoints (job_id);
+
+-- 9. 正式上架逐件核验与对账结果表（覆盖授权范围内全部商品）
+CREATE TABLE IF NOT EXISTS publish_item_results (
+  batch_id TEXT NOT NULL REFERENCES publish_batches(batch_id) ON DELETE CASCADE,
+  job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+  draft_id TEXT NOT NULL,
+  target_shop_id TEXT,
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'submitted', 'published', 'failed', 'unverified')),
+  douyin_product_id TEXT,
+  failure_reason TEXT,
+  retryable INTEGER NOT NULL DEFAULT 0 CHECK (retryable IN (0, 1)),
+  evidence_source TEXT,
+  evidence_detail TEXT,
+  reconciled_by TEXT,
+  reconciled_at TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (batch_id, draft_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_publish_item_results_job ON publish_item_results (job_id, batch_id);
+
+-- 10. 正式上架结果报表快照表（支持过程结果与最终定稿持久查询）
+CREATE TABLE IF NOT EXISTS publish_reports (
+  job_id TEXT PRIMARY KEY REFERENCES jobs(job_id) ON DELETE CASCADE,
+  status TEXT NOT NULL CHECK (status IN ('in_progress', 'finalized')),
+  report_json TEXT NOT NULL,
+  finalized_at TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS worker_notifications (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   payload_json TEXT NOT NULL
@@ -143,3 +213,16 @@ CREATE TABLE IF NOT EXISTS callback_outbox (
 );
 
 CREATE INDEX IF NOT EXISTS idx_callback_outbox_due ON callback_outbox (next_retry_at, id);
+
+-- 11. 外部 Webhook 幂等去重记录（按经验证的调用方 + event_id 作用域防重与冲突检测）
+CREATE TABLE IF NOT EXISTS webhook_requests (
+  caller_id TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+  request_fingerprint TEXT NOT NULL,
+  publish_policy TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (caller_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_requests_job ON webhook_requests (job_id);

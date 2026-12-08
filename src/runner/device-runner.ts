@@ -1,5 +1,5 @@
 import { normalizeParams } from '../domain/pipeline.js';
-import type { StageRunRequest, StageRunResult } from '../types.js';
+import type { StageCallback, StageRunRequest, StageRunResult } from '../types.js';
 import type { TaskStore } from '../store/task-store.js';
 
 export type StageExecutor = (req: StageRunRequest) => Promise<StageRunResult>;
@@ -33,7 +33,13 @@ export const mockStageExecutor: StageExecutor = async (req) => {
     step_index: req.step_index,
     module: req.module,
     status: 'done',
-    summary: { mock: true, module: req.module },
+    summary: {
+      mock: true,
+      module: req.module,
+      ...(req.module === 'M4_Enrich' && {
+        qualified_shop_ids: Number(req.params.min_margin) <= 0.42 ? ['mock-qualified-shop'] : [],
+      }),
+    },
   };
 };
 
@@ -45,7 +51,10 @@ export class DeviceRunner {
     private readonly executor: StageExecutor = mockStageExecutor,
   ) {}
 
-  submitStage(req: StageRunRequest, notify = false): Promise<StageRunResult> {
+  submitStage(req: StageRunRequest, notify = false, options?: {
+    callback: StageCallback;
+    onCallbackEnqueued?: () => void;
+  }): Promise<StageRunResult> {
     const submittedAt = performance.now();
     const run = async (): Promise<StageRunResult> => {
       const startedAt = performance.now();
@@ -53,7 +62,8 @@ export class DeviceRunner {
       const complete = (result: StageRunResult) => {
         result.summary = { ...result.summary, device_queue_ms: Math.round(startedAt - submittedAt),
           stage_ms: Math.round(performance.now() - startedAt) };
-        this.store.completeStage(result, notify, attempt);
+        this.store.completeStage(result, notify, attempt, options?.callback);
+        options?.onCallbackEnqueued?.();
         return result;
       };
       let deadline: number | undefined;

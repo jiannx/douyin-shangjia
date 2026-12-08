@@ -15,7 +15,7 @@ pnpm n8n:up
 pnpm n8n:import
 ```
 
-在 `http://localhost:5678` 激活 `n8n/` 目录下的 7 条工作流（`workflow-orchestrator`、`stage-m1-discover` 至 `stage-m5a-draft`、`workflow-m5b-publish`），再启动本地 Worker：
+在 `http://localhost:5678` 激活 `n8n/` 目录下的 8 条工作流（`workflow-orchestrator`、`stage-m1-discover` 至 `stage-m5a-draft`、`workflow-m5b-publish`、`workflow-stage-recovery`），再启动本地 Worker：
 
 ```bash
 EXECUTION_MODE=mock pnpm dev
@@ -23,11 +23,15 @@ EXECUTION_MODE=mock pnpm dev
 
 默认以 `EXECUTION_MODE=mock` 启动，先跑通 n8n 编排与看板闭环，再切换 `EXECUTION_MODE=live` 接入真机和 Chrome。升级数据库时请保持 mock 与 live 使用各自的 `DB_PATH`。
 
+定时任务使用主调度流的 Schedule Trigger。给 n8n 配置 `N8N_PIPELINE_CRON`（例如每天 03:00 的 `0 3 * * *`）和 `N8N_PIPELINE_PRESET`（与 `start-pipeline` 请求体同格式的 JSON，例如 `{"keyword":"男士夹克","pipeline":[{"module":"M1_Discover","params":{"keyword":"男士夹克","limit":5}}]}`），然后重新发布主调度流。预设省略 `job_id` 和 `event_id` 时，每次触发都会创建新任务。
+
+包含草稿阶段的任务可在请求体或定时预设中保存 `publish_policy`。例如 `{"keyword":"男士夹克","publish_policy":"draft_only"}` 使用默认流水线，生成草稿汇总报告后结束。`manual_review` 会在草稿准备好后等待人工审批，含草稿阶段的请求省略策略时也采用该方式。历史 `M5a_Draft.params.publish_after_review: false` 仍按仅保留草稿处理。
+
 ## 本地任务看板
 
 Worker 默认开启内置任务看板（`DASHBOARD_ENABLED=true`，`http://localhost:3100/dashboard`，仅接受本机连接，可通过 `DASHBOARD_ENABLED=false` 关闭）。看板负责证据查看、人工回执核对与触发 n8n Webhook：
 
-- **发起任务**：填写关键词、首轮候选目标、销量范围和抖音选品总时限（默认 10 分钟），按需勾选比价、1688 图搜、毛利核算、复制草稿和审批上架。提交后由看板先落盘任务并触发 n8n `POST /webhook/start-pipeline`。
+- **发起任务**：填写关键词、首轮候选目标、销量范围和抖音选品总时限（默认 10 分钟），按需勾选比价、1688 图搜、毛利核算和复制草稿。复制草稿时可选择仅保留草稿或人工审批后上架。提交后由看板保存任务并触发 n8n `POST /webhook/start-pipeline`。
 - **监控与恢复**：按状态筛选与分页浏览，每 5 秒刷新抖音选品进度；遇到验证码暂停、阶段失败或选品超时时，处理现场后点击恢复/重试，看板将触发对应阶段的 n8n Webhook（`stage-m1-discover` 至 `stage-m5a-draft`）断点续跑。
 - **审批与对账**：查看抖音原截图、主图、拼多多/1688 图搜报价与候选证据；草稿完成后在详情页点击审批触发 `POST /webhook/publish-approved`；遇到 ERP 回执未明时支持逐件或整批核对回执并重新汇总报告。
 - **权限边界**：看板通过本机浏览器 Cookie 识别发起人，写操作需在同一浏览器与同一访问地址执行。
@@ -39,7 +43,7 @@ Worker 默认开启内置任务看板（`DASHBOARD_ENABLED=true`，`http://local
 | **L0 静态契约校验** | `pnpm typecheck` / `pnpm lint:n8n` | TypeScript 类型检查；n8n 工作流 JSON 语法、节点连线、Webhook 唯一性与阶段契约校验 |
 | **L1 领域与存储单测** | `pnpm test` | 底价清洗、1688 排序、毛利与全局去重、OCR/页面解析、ERP 日志、`TaskStore` 事务与 `callback_outbox` 退避重试 |
 | **L2 Worker Mock 集成** | `pnpm check`（合并 L0 + L1 + L2） | 内存 SQLite 真实 HTTP Worker：`/api/jobs` 幂等与鉴权、`/api/stages/:module` 202 + `resume_url` 异步回调、暂停截图脱敏、看板触发 n8n Webhook |
-| **L3 n8n 编排 Mock E2E** | `pnpm test:e2e:mock` | 真实 Docker n8n + Mock Worker（零真机依赖）：完整 `M1→M5a`、跳步子集（`M1→M3→M4`）、单阶段独立触发与 `M5b` 审批上架闭环 |
+| **L3 n8n 编排 Mock E2E** | `pnpm test:e2e:mock` | 真实 n8n + Mock Worker：完整 `M1→M5a`、跳步子集（`M1→M3→M4`）、看板发起并在 M4 零达标时结束、单阶段独立触发、模拟草稿审批 |
 | **L4 真机与 ERP 实跑** | `pnpm test:stage M1~M5b --live` / `pnpm test:acceptance` | 独立端口、数据库与测试店铺的真机单阶段与全链路验收，详见 [分阶段与真机验收](./docs/acceptance-testing.md) |
 
 ## 真机与 ERP 配置

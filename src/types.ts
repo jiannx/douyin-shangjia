@@ -1,4 +1,29 @@
+import type { PublishPolicy } from './domain/publish-policy.js';
+import type { StageDevice } from './domain/stage-device.js';
 export type { BatchId, DraftId, JobId, OfferId, SupplierShopId } from './domain/ids.js';
+export type { StageDevice } from './domain/stage-device.js';
+export type {
+  PublishAuthorizationRecord,
+  PublishAuthorizationSource,
+  PublishScopeGrant,
+  ScopeDrift,
+} from './domain/publish-authorization.js';
+export type {
+  NormalizedPublishItemOutcome,
+  PublishBatchExecutionResult,
+  PublishCheckpointRecord,
+  PublishItemEvidenceSource,
+  PublishItemReceipt,
+  PublishItemRecord,
+  PublishItemStatus,
+  PublishReconciliationDecision,
+  PublishReport,
+  PublishReportBatchSummary,
+  PublishReportCounts,
+  PublishReportItem,
+  PublishReportShopSummary,
+  VerifyPublishedResult,
+} from './domain/publish-verification.js';
 
 export type StageName =
   | 'M1_Discover'
@@ -47,6 +72,7 @@ export interface JobRecord {
   owner_id: string;
   raw_prompt: string;
   pipeline: PipelineStep[];
+  publish_policy: PublishPolicy | null;
   current_step: number;
   status: JobStatus;
   error_msg: string | null;
@@ -60,6 +86,7 @@ export interface CreateJobInput {
   owner_id: string;
   raw_prompt: string;
   pipeline: PipelineStep[];
+  publish_policy?: PublishPolicy;
 }
 
 export interface CandidateItemRecord {
@@ -150,6 +177,19 @@ export interface StageRunRequest {
   step_index: number;
   module: StageName;
   params: Record<string, unknown>;
+  execution_id?: number;
+}
+
+export interface CaptchaPauseInfo {
+  pause_id: number;
+  step_index: number;
+  module: StageName;
+  device: StageDevice | null;
+  reason?: string;
+  message?: string;
+  has_screenshot: boolean;
+  pause_image_path?: string;
+  created_at: string;
 }
 
 export interface StageRunResult {
@@ -160,8 +200,24 @@ export interface StageRunResult {
   summary: Record<string, unknown>;
   screenshot_path?: string;
   pause_id?: number;
+  device?: StageDevice | null;
   draft_report?: DraftReport;
+  publish_policy?: PublishPolicy;
+  publish_enabled?: boolean;
   error_msg?: string;
+}
+
+export interface StageCallback {
+  url: string;
+  payload: (result: StageRunResult) => unknown;
+}
+
+export interface JobTransition {
+  step_index: number;
+  module: StageName;
+  execution_id: number;
+  action: StageRunResult['status'] | 'continue';
+  reason?: string;
 }
 
 export interface ActionNotice {
