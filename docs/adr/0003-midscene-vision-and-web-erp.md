@@ -1,4 +1,4 @@
-# ADR-0003: 跨端执行采用 Midscene.js 视觉驱动，首期 M5 操作网页端进草稿箱
+# ADR-0003 · 跨端执行采用 Midscene.js，ERP 复制与正式上架分阶段
 
 - **状态**：已采纳
 - **日期**：2026-12-01
@@ -9,13 +9,11 @@
 
 ## 决策
 
-1. 跨端 UI 操作统一采用字节跳动开源的 [Midscene.js](https://www.midscenejs.com/zh/)（支持 [Android ADB](https://www.midscenejs.com/zh/platforms/android) 与 Web 浏览器），默认接入 Google Gemini API Key（或 OpenCode 兼容视觉模型，详见 [Midscene 模型配置文档](https://www.midscenejs.com/model-api-setup)）。
-2. 单台安卓真机由 `DeviceRunner` 内部串行队列管理，新任务自动排队，避免多任务抢占屏幕。
-3. 首期 M5 采用**两阶段异步上架**：
-   - **`M5a_Draft`（进草稿箱 + 输出报告）**：Midscene.js 操作妙手或抖店网页端，采集 `SupplierShop` 前 30 款默认推入草稿箱（`draft_only: true`），生成 `DraftReport` 并通过飞书互动卡片推送审批按钮；随后将 `Job` 标记为 `awaiting_publish_confirm` 并**正常结束本次工作流执行**（避免 n8n `Wait` 节点长时间挂起丢上下文）。
-   - **`M5b_Publish`（确认后异步上架）**：用户审阅报告并在飞书点击“确认上架”后，通过独立 Webhook 回调按 `job_id` / `batch_id` 唤醒 `M5b_Publish`，将草稿箱对应批次批量提交正式上架并更新为 `published`。
+1. 移动端通过 Android ADB、网页端通过 Chrome CDP 执行。使用 Midscene.js 提供视觉识别和操作，结合页面元素、Android 界面树和本地 OCR 读取可直接取得的数据。
+2. 单台 Android 真机由 `DeviceRunner` 排队管理，避免多任务抢占屏幕。
+3. ERP 通过网页操作，复制与正式上架分开。`M5a_Draft` 保存复制结果与汇总报告，`M5b_Publish` 再提交获得授权的商品。两阶段之间可以保留证据供操作人核对，人工审批可以在主调度结束后触发。上架策略、授权和核验见 [ADR-0005](0005-publish-policy-and-verification.md)。
 
 ## 取舍与后果
 
-- **收益**：极大降低选择器维护成本和初期 API 申请阻塞；“进草稿箱出报告 → 人工确认 → 一键正式上架”既守住店铺风控底线，又保留完整自动化闭环，且彻底规避长时间挂起 `Wait` 节点的稳定性风险。
-- **代价**：视觉模型调用会产生一定 Token 成本和单步延迟（约 1–3 秒/步）；进入详情页核验销量会比列表页略慢，但换来更高的数据准确度。后续单量放大后，可将 `M1` 切换为蝉妈妈导出、将 `M5` 升级为官方 API，不影响上下游模块。
+- 网页操作绕开了初期开放平台资质与类目映射的实施门槛。操作结果仍依赖页面状态和已登录的会话。
+- 视觉模型调用产生费用和延迟。能通过页面元素、界面树或 OCR 稳定识别的信息可直接读取。
