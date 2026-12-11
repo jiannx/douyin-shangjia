@@ -11,7 +11,7 @@ services:
       - GENERIC_TIMEZONE=Asia/Shanghai
       - N8N_SECURE_COOKIE=false
       - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
-      - WEBHOOK_URL=${N8N_PUBLIC_URL:-http://localhost:${N8N_HOST_PORT:-5678}/}
+      - N8N_WEBHOOK_URL=${N8N_PUBLIC_URL:-http://localhost:${N8N_HOST_PORT:-5678}/}
       - WORKER_BASE_URL=http://host.docker.internal:${WORKER_PORT:-3100}
       - N8N_WEBHOOK_BASE_URL=http://localhost:5678/webhook
     extra_hosts:
@@ -19,3 +19,9 @@ services:
     volumes:
       - ${N8N_DATA_DIR:-./data/n8n}:/home/node/.n8n
       - ./n8n:/workflows:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://127.0.0.1:5678/healthz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s

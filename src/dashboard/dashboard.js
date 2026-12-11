@@ -69,32 +69,129 @@
 
   document.querySelectorAll('input, select, textarea').forEach(el => syncAria(el));
 
-  const createForm = document.querySelector('[data-create-job-form]');
-  if (createForm) {
-    const steps = ['sourcing', 'enrich', 'draft'].map(name => createForm.elements.namedItem(name));
-    const margin = createForm.elements.namedItem('margin');
-    const publishPolicy = createForm.querySelector('[data-publish-policy]');
-    const syncFields = () => {
-      const enabled = createForm.elements.namedItem('enrich').checked;
+  const createPanel = document.getElementById('create-panel');
+  const authBox = document.querySelector('[data-browser-auth-box]');
+  if (createPanel && typeof HTMLDialogElement !== 'undefined') {
+    const drawer = document.createElement('dialog');
+    drawer.className = 'create-drawer';
+    drawer.setAttribute('aria-labelledby', 'create-title');
+    createPanel.before(drawer);
+    drawer.append(createPanel);
+    const opener = document.getElementById('open-create');
+    const closer = createPanel.querySelector('[data-close-create]');
+    opener.hidden = closer.hidden = false;
+    opener.addEventListener('click', () => drawer.showModal());
+    closer.addEventListener('click', () => drawer.close());
+    if (createPanel.hasAttribute('data-show-error')) drawer.showModal();
+  }
+
+  const syncCreateGate = () => {
+    if (!createPanel || !authBox) return;
+    const form = createPanel.querySelector('[data-create-job-form]');
+    const missing = [];
+    for (const [step, site, label] of [['sourcing', '1688', '1688'], ['draft', 'doudian', '抖店 / 店长搬家']]) {
+      if (!form.elements.namedItem(step).checked) continue;
+      const badge = authBox.querySelector(`[data-browser-auth-badge="${site}"]`);
+      if (authBox.dataset.browserConnected !== 'true' || badge?.dataset.loggedIn !== 'true') missing.push(label);
+    }
+    const gate = form.querySelector('[data-create-gate]');
+    gate.hidden = missing.length === 0;
+    form.querySelector('button[type="submit"]').disabled = missing.length > 0;
+    gate.querySelector('p').textContent = missing.length ? `创建前请先确认 ${missing.join('、')} 的登录状态。` : '';
+  };
+  createPanel?.querySelector('[data-check-login]').addEventListener('click', () => {
+    createPanel.closest('dialog')?.close();
+    authBox?.querySelector('[data-refresh-browser-auth]')?.focus();
+  });
+
+  const syncStepForm = (form) => {
+    if (!(form instanceof HTMLFormElement) || !form.matches('[data-create-job-form], [data-continue-job-form]')) return;
+    if (form.matches('[data-create-job-form]')) syncCreateGate();
+    const get = name => form.elements.namedItem(name);
+    const sourcing = get('sourcing');
+    const enrich = get('enrich');
+    const draft = get('draft');
+    const margin = get('margin');
+    const publishPolicy = form.querySelector('[data-publish-policy]');
+    const copySettings = form.querySelector('[data-copy-settings]');
+    const topNField = form.querySelector('[data-top-n-field]');
+    for (const settings of form.querySelectorAll('[data-step-settings]')) {
+      const enabled = get(settings.dataset.stepSettings).checked;
+      if (enabled && settings.hidden) settings.open = true;
+      settings.hidden = !enabled;
+    }
+    if (margin && enrich) {
+      const enabled = enrich.checked;
       margin.disabled = !enabled;
       margin.required = enabled;
       margin.closest('[data-margin-field]').hidden = !enabled;
-      const draftSelected = createForm.elements.namedItem('draft').checked;
-      publishPolicy.hidden = !draftSelected;
-      publishPolicy.disabled = !draftSelected;
-    };
-    createForm.addEventListener('change', event => {
-      const changed = steps.indexOf(event.target);
-      if (changed === -1) return;
-      for (const [index, step] of steps.entries()) {
-        if (event.target.checked && index < changed) step.checked = true;
-        if (!event.target.checked && index > changed) step.checked = false;
+    }
+    if (publishPolicy && draft) {
+      publishPolicy.hidden = !draft.checked;
+      publishPolicy.disabled = !draft.checked;
+    }
+    if (copySettings && draft) {
+      copySettings.hidden = !draft.checked;
+      copySettings.disabled = !draft.checked;
+    }
+    if (topNField && draft) {
+      topNField.hidden = !draft.checked;
+      const input = topNField.querySelector('input');
+      if (input) { input.disabled = !draft.checked; input.required = draft.checked; }
+    }
+  };
+
+  const syncStepForms = (root = document) => root.querySelectorAll('form[data-create-job-form], form[data-continue-job-form]').forEach(syncStepForm);
+  syncStepForms();
+  window.addEventListener('pageshow', () => syncStepForms());
+
+  const setChecked = (form, name, checked) => {
+    const input = form.elements.namedItem(name);
+    if (input instanceof HTMLInputElement && !input.disabled) input.checked = checked;
+  };
+
+  document.addEventListener('change', (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const form = target.closest('[data-create-job-form], [data-continue-job-form]');
+    if (form && target instanceof HTMLInputElement && target.type === 'checkbox') {
+      const name = target.name;
+      if (form.matches('[data-create-job-form]')) {
+        if (target.checked && (name === 'enrich' || name === 'draft')) {
+          setChecked(form, 'sourcing', true);
+        } else if (!target.checked && name === 'sourcing') {
+          setChecked(form, 'enrich', false);
+          setChecked(form, 'draft', false);
+        }
+      } else {
+        const price = form.elements.namedItem('price_check');
+        if (target.checked && (name === 'draft' || name === 'enrich')) {
+          setChecked(form, 'sourcing', true);
+        } else if (target.checked && name === 'price_check' && target.dataset.requiresEnrich === 'yes') {
+          setChecked(form, 'enrich', true);
+          setChecked(form, 'sourcing', true);
+        } else if (!target.checked && name === 'sourcing') {
+          setChecked(form, 'enrich', false);
+          setChecked(form, 'draft', false);
+          if (price?.dataset.requiresEnrich === 'yes') setChecked(form, 'price_check', false);
+        } else if (!target.checked && name === 'enrich') {
+          if (price?.dataset.requiresEnrich === 'yes') setChecked(form, 'price_check', false);
+        }
       }
-      syncFields();
-    });
-    window.addEventListener('pageshow', syncFields);
-    syncFields();
-  }
+      syncStepForm(form);
+    }
+    const region = target.closest(refreshSelector);
+    if (region && target.closest('form')) editedRegions.add(region);
+    const reconcileForm = target.closest('[data-reconcile-mode="matched"]');
+    if (reconcileForm && target.matches('[data-reconcile-status]')) {
+      const row = target.closest('[data-reconcile-row]');
+      const productEl = row?.querySelector('[data-reconcile-product]');
+      const detailEl = row?.querySelector('[data-reconcile-detail]');
+      productEl?.setCustomValidity('');
+      detailEl?.setCustomValidity('');
+    }
+    syncAria(target, true);
+  }, true);
 
   const validateSalesRange = (form) => {
     const minEl = form.querySelector('input[name="sales_min"]');
@@ -177,23 +274,11 @@
     if (target.hasAttribute('aria-invalid')) syncAria(target);
   });
 
-  document.addEventListener('change', (event) => {
-    const target = event.target;
-    if (!(target instanceof Element)) return;
-    const reconcileForm = target.closest('[data-reconcile-mode="matched"]');
-    if (reconcileForm && target.matches('[data-reconcile-status]')) {
-      const row = target.closest('[data-reconcile-row]');
-      const productEl = row?.querySelector('[data-reconcile-product]');
-      const detailEl = row?.querySelector('[data-reconcile-detail]');
-      productEl?.setCustomValidity('');
-      detailEl?.setCustomValidity('');
-    }
-    syncAria(target, true);
-  }, true);
-
   document.addEventListener('invalid', (event) => {
     const target = event.target;
     if (!(target instanceof Element)) return;
+    const settings = target.closest('details[data-step-settings]');
+    if (settings) settings.open = true;
     announced.add(target);
     syncAria(target);
   }, true);
@@ -201,7 +286,13 @@
   document.addEventListener('submit', (event) => {
     const form = event.target;
     if (!(form instanceof HTMLFormElement) || !form.matches('[data-submit-lock]')) return;
-    if (form.matches('[data-create-job-form]')) validateSalesRange(form);
+    if (form.matches('[data-create-job-form]')) {
+      if (!form.querySelector('[data-create-gate]').hidden) {
+        event.preventDefault();
+        return;
+      }
+      validateSalesRange(form);
+    }
     if (form.matches('[data-reconcile-mode="matched"]')) validateReconcileForm(form);
     if (!form.reportValidity()) {
       event.preventDefault();
@@ -215,11 +306,104 @@
   });
 
   window.addEventListener('pageshow', (event) => {
+    syncStepForms();
     if (!event.persisted) return;
     document.querySelectorAll('form[data-submit-lock] button[type="submit"]').forEach((btn) => {
       btn.disabled = false;
       btn.removeAttribute('aria-busy');
     });
+    syncCreateGate();
+  });
+
+  const showBrowserAuthError = (box, message) => {
+    if (!box) return;
+    let status = box.querySelector('[data-browser-auth-error]');
+    if (!status) {
+      status = document.createElement('p');
+      status.dataset.browserAuthError = '';
+      status.setAttribute('role', 'status');
+      status.className = 'small text-danger mb-0 mt-2';
+      box.append(status);
+    }
+    status.textContent = message;
+  };
+
+  const renderBrowserAuthStatus = (status) => {
+    for (const site of ['1688', 'doudian']) {
+      const entry = status?.sites?.[site];
+      if (!entry) continue;
+      for (const box of document.querySelectorAll('[data-browser-auth-box]')) {
+        const badge = box.querySelector(`[data-browser-auth-badge="${site}"]`);
+        const reason = box.querySelector(`[data-browser-auth-reason="${site}"]`);
+        if (badge) {
+          box.dataset.browserConnected = String(status.browserConnected);
+          badge.dataset.loggedIn = String(entry.loggedIn);
+          badge.textContent = entry.loggedIn ? '已登录' : '未登录';
+          badge.className = `badge text-bg-${entry.loggedIn ? 'success' : 'warning'}`;
+        }
+        if (reason) reason.textContent = entry.reason || '';
+      }
+    }
+  };
+
+  document.addEventListener('click', async (event) => {
+    const button = event.target instanceof Element ? event.target.closest('[data-refresh-browser-auth]') : null;
+    if (!button) return;
+    const box = button.closest('[data-browser-auth-box]');
+    const wasDisabled = button.disabled;
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+    try {
+      const response = await fetch('/dashboard/browser-auth', {
+        headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) {
+        const result = await response.json().catch(() => ({}));
+        throw new Error(result.error || '无法重新检测浏览器登录状态。');
+      }
+      renderBrowserAuthStatus(await response.json());
+      syncCreateGate();
+      box?.querySelector('[data-browser-auth-error]')?.remove();
+    } catch (error) {
+      box.dataset.browserConnected = 'false';
+      syncCreateGate();
+      showBrowserAuthError(box, error instanceof Error ? error.message : '无法重新检测浏览器登录状态。');
+    } finally {
+      button.disabled = wasDisabled;
+      button.removeAttribute('aria-busy');
+    }
+  });
+
+  document.addEventListener('submit', async (event) => {
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement) || !form.matches('form[data-open-browser-auth-form]')) return;
+    event.preventDefault();
+    const box = form.closest('[data-browser-auth-box]');
+    const button = form.querySelector('button[type="submit"]');
+    const wasDisabled = button?.disabled ?? false;
+    if (button) {
+      button.disabled = true;
+      button.setAttribute('aria-busy', 'true');
+    }
+    try {
+      const response = await fetch(form.action, {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams(new FormData(form)),
+      });
+      if (!response.ok) {
+        const result = await response.json().catch(() => ({}));
+        throw new Error(result.error || '无法在任务 Chrome 中打开登录页面。');
+      }
+      box?.querySelector('[data-browser-auth-error]')?.remove();
+    } catch (error) {
+      showBrowserAuthError(box, error instanceof Error ? error.message : '无法在任务 Chrome 中打开登录页面。');
+    } finally {
+      if (button) {
+        button.disabled = wasDisabled;
+        button.removeAttribute('aria-busy');
+      }
+    }
   });
 
   // POST responses can contain validation errors and unsaved form values.
@@ -247,6 +431,7 @@
         const current = regions.find(region => region.dataset.autoRefresh === next.dataset.autoRefresh);
         if (current && available(current) && current.innerHTML !== next.innerHTML) {
           current.replaceChildren(...next.childNodes);
+          syncStepForms(current);
         }
       }
     } catch {

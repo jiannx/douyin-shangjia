@@ -1,12 +1,18 @@
 import base64
 import json
+import os
 import sys
 
 from rapidocr import RapidOCR
 
 
+try:
+    threads = max(1, min(8, int(os.environ.get("DOUYIN_OCR_THREADS", "2"))))
+except ValueError:
+    threads = 2
+
 engine = RapidOCR(params={
-    "EngineConfig.onnxruntime.intra_op_num_threads": 2,
+    "EngineConfig.onnxruntime.intra_op_num_threads": threads,
     "EngineConfig.onnxruntime.inter_op_num_threads": 1,
 })
 

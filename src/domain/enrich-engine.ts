@@ -1,5 +1,5 @@
 import { computeEstimatedMargin } from './floor-price.js';
-import { is1688OfferId } from './sourcing-1688.js';
+import { is1688OfferId, type Ranked1688Shop } from './sourcing-1688.js';
 
 export type FilterDecision =
   | 'qualified'
@@ -16,6 +16,7 @@ export interface EnrichCandidate {
   source_1688_offer_id?: string | null;
   supplier_shop_name?: string | null;
   supplier_shop_url?: string | null;
+  sourcing_candidates?: Ranked1688Shop[];
 }
 
 export interface ShopHistoryLookup {
@@ -28,6 +29,8 @@ export interface EnrichOptions {
   /** 单次任务最多保留多少家达标店铺（不传则不限制） */
   maxShops?: number;
   useMatchedOffers?: boolean;
+  /** 跳过毛利核算直接复制草稿时启用：保留货源校验、候选替补与历史店铺去重，不做毛利门槛过滤 */
+  ignoreMargin?: boolean;
 }
 
 export interface EnrichItemDecision {
@@ -37,6 +40,11 @@ export interface EnrichItemDecision {
   estimated_margin: number | null;
   decision: FilterDecision;
   reason?: string;
+  selected_supplier?: {
+    shop_id: string; shop_name: string | null; shop_url: string; supports_dropshipping: boolean;
+    repeat_buyer_rate: number | null; rating_score: number | null; offer_id: string | null;
+    unit_price: number | null; promoted_from_pool: boolean;
+  };
 }
 
 export interface QualifiedShopSummary {
@@ -44,7 +52,7 @@ export interface QualifiedShopSummary {
   shop_name: string | null;
   shop_url: string | null;
   trigger_item_id: string;
-  estimated_margin: number;
+  estimated_margin: number | null;
 }
 
 export interface EnrichResult {
@@ -74,22 +82,43 @@ export function runEnrichFilter(
   const minMargin = options.minMargin ?? 0.35;
   const maxShops = options.maxShops ?? Number.POSITIVE_INFINITY;
 
-  // 预计算成本与毛利，按毛利降序排列以便同店去重时优先保留高毛利款
-  const prepared = items.map((item) => {
-    const costBasis =
-      item.source_1688_price !== null && item.source_1688_price > 0
-        ? item.source_1688_price
-        : item.pdd_floor_price !== null && item.pdd_floor_price > 0
-          ? item.pdd_floor_price
-          : null;
-
-    const estimatedMargin =
-      costBasis !== null ? computeEstimatedMargin(item.douyin_price, costBasis) : null;
-
-    return { item, costBasis, estimatedMargin };
+  const prepared = items.map(item => {
+    const rawOptions: Array<Ranked1688Shop> = item.sourcing_candidates?.length
+      ? [...item.sourcing_candidates]
+      : [{
+        shopId: item.supplier_shop_id ?? '', shopName: item.supplier_shop_name ?? '',
+        shopUrl: item.supplier_shop_url ?? '', supportsDropshipping: true,
+        repeatBuyerRate: null, ratingScore: null, unitPrice: item.source_1688_price,
+        offerId: item.source_1688_offer_id ?? undefined,
+      }];
+    if (item.sourcing_candidates?.length && item.supplier_shop_id &&
+      !rawOptions.some(option => option.shopId === item.supplier_shop_id &&
+        (option.offerId ?? null) === (item.source_1688_offer_id ?? null))) {
+      rawOptions.push({ shopId: item.supplier_shop_id, shopName: item.supplier_shop_name ?? '',
+        shopUrl: item.supplier_shop_url ?? '', supportsDropshipping: true, repeatBuyerRate: null,
+        ratingScore: null, unitPrice: item.source_1688_price, offerId: item.source_1688_offer_id ?? undefined });
+    }
+    const evaluated: Array<{ option: Ranked1688Shop; costBasis: number | null; estimatedMargin: number | null; valid: boolean }> = rawOptions.map(option => {
+      const costBasis = option.unitPrice != null && option.unitPrice > 0 ? option.unitPrice
+        : item.pdd_floor_price != null && item.pdd_floor_price > 0 ? item.pdd_floor_price : null;
+      const estimatedMargin = costBasis === null ? null : computeEstimatedMargin(item.douyin_price, costBasis);
+      const valid = !!option.shopId && (item.sourcing_candidates?.length ? option.supportsDropshipping === true : true) &&
+        (!options.useMatchedOffers || is1688OfferId(option.offerId));
+      return { option, costBasis, estimatedMargin, valid };
+    });
+    const feasibleOptions = evaluated.filter(option => option.valid &&
+      !shopHistory.isShopAlreadyPublishedOrDrafted(option.option.shopId) &&
+      (options.ignoreMargin || (option.costBasis !== null && option.estimatedMargin !== null && option.estimatedMargin >= minMargin)));
+    const uniqueFeasibleShopCount = new Set(feasibleOptions.map(option => option.option.shopId)).size;
+    return { item, evaluated, feasibleOptions, uniqueFeasibleShopCount,
+      bestFeasibleMargin: Math.max(...feasibleOptions.map(option => option.estimatedMargin ?? -Infinity), -Infinity) };
   });
 
-  prepared.sort((a, b) => (b.estimatedMargin ?? -Infinity) - (a.estimatedMargin ?? -Infinity));
+  // Give single-shop items first claim when pools overlap; legacy items are all
+  // single-choice, so their existing highest-margin ordering is unchanged.
+  prepared.sort((a, b) => Number(b.feasibleOptions.length > 0) - Number(a.feasibleOptions.length > 0) ||
+    Number(b.feasibleOptions.length > 0 && b.uniqueFeasibleShopCount === 1) - Number(a.feasibleOptions.length > 0 && a.uniqueFeasibleShopCount === 1) ||
+    b.bestFeasibleMargin - a.bestFeasibleMargin);
 
   const seenShopsInBatch = new Set<string>();
   const seenOffers = new Set<string>();
@@ -104,80 +133,67 @@ export function runEnrichFilter(
     failed: 0,
   };
 
-  for (const { item, costBasis, estimatedMargin } of prepared) {
-    const offerId = item.source_1688_offer_id;
-    const missingOffer = options.useMatchedOffers && !is1688OfferId(offerId);
-    if (!item.supplier_shop_id || missingOffer || costBasis === null || estimatedMargin === null || estimatedMargin < 0) {
-      stats.failed += 1;
-      decisions.push({
-        item_id: item.item_id,
-        supplier_shop_id: item.supplier_shop_id,
-        cost_basis: costBasis,
-        estimated_margin: estimatedMargin,
-        decision: 'failed',
-        reason: missingOffer ? '缺少已匹配的 1688 商品 ID' : 'Missing supplier_shop_id or valid cost price',
-      });
+  for (const entry of prepared) {
+    const { item, evaluated } = entry;
+    const optionsByQuality = entry.feasibleOptions;
+    const selected = optionsByQuality.find(({ option }) => {
+      const repeated = options.useMatchedOffers ? !!option.offerId && seenOffers.has(option.offerId) : seenShopsInBatch.has(option.shopId);
+      return !repeated && (seenShopsInBatch.has(option.shopId) || seenShopsInBatch.size < maxShops);
+    });
+    if (!selected) {
+      const eligible = options.ignoreMargin
+        ? evaluated.filter(option => option.valid)
+        : evaluated.filter(option => option.valid && option.estimatedMargin !== null && option.estimatedMargin >= minMargin);
+      const nonnegative = options.ignoreMargin
+        ? []
+        : evaluated.filter(option => option.valid && option.costBasis !== null && option.estimatedMargin !== null && option.estimatedMargin >= 0);
+      const best = (eligible.length ? eligible : nonnegative).sort((a,b) => (b.estimatedMargin ?? -Infinity) - (a.estimatedMargin ?? -Infinity))[0];
+      if (eligible.length) {
+        stats.rejected_duplicate_shop++;
+        decisions.push({ item_id: item.item_id, supplier_shop_id: best!.option.shopId,
+          cost_basis: best!.costBasis, estimated_margin: best!.estimatedMargin, decision: 'rejected_duplicate_shop',
+          reason: options.ignoreMargin
+            ? 'Valid supplier options are unavailable due to history or batch deduplication'
+            : 'Profitable supplier options are unavailable due to history or batch deduplication' });
+      } else if (nonnegative.length) {
+        stats.rejected_margin++;
+        decisions.push({ item_id: item.item_id, supplier_shop_id: best!.option.shopId,
+          cost_basis: best!.costBasis, estimated_margin: best!.estimatedMargin, decision: 'rejected_margin',
+          reason: `Margin ${best!.estimatedMargin} below threshold ${minMargin}` });
+      } else {
+        const bestAny = evaluated.sort((a,b) => (b.estimatedMargin ?? -Infinity) - (a.estimatedMargin ?? -Infinity))[0];
+        stats.failed++;
+        decisions.push({ item_id: item.item_id, supplier_shop_id: bestAny?.option.shopId || item.supplier_shop_id,
+          cost_basis: bestAny?.costBasis ?? null, estimated_margin: bestAny?.estimatedMargin ?? null, decision: 'failed',
+          reason: options.ignoreMargin
+            ? 'Missing valid supplier or matched offer'
+            : 'Missing valid supplier, matched offer, or cost price' });
+      }
       continue;
     }
-
-    if (estimatedMargin < minMargin) {
-      stats.rejected_margin += 1;
-      decisions.push({
-        item_id: item.item_id,
-        supplier_shop_id: item.supplier_shop_id,
-        cost_basis: costBasis,
-        estimated_margin: estimatedMargin,
-        decision: 'rejected_margin',
-        reason: `Margin ${estimatedMargin} below threshold ${minMargin}`,
-      });
-      continue;
-    }
-
-    const alreadyProcessed = shopHistory.isShopAlreadyPublishedOrDrafted(item.supplier_shop_id);
-    const repeatedInBatch = options.useMatchedOffers
-      ? !!offerId && seenOffers.has(offerId) : seenShopsInBatch.has(item.supplier_shop_id);
-    if (alreadyProcessed || repeatedInBatch) {
-      stats.rejected_duplicate_shop += 1;
-      decisions.push({
-        item_id: item.item_id,
-        supplier_shop_id: item.supplier_shop_id,
-        cost_basis: costBasis,
-        estimated_margin: estimatedMargin,
-        decision: 'rejected_duplicate_shop',
-        reason: alreadyProcessed ? '供货店铺已处理或有导入待核对'
-          : options.useMatchedOffers ? '同一来源商品已被本任务选中' : '供货店铺已被本任务选中',
-      });
-      continue;
-    }
-
-    if (!seenShopsInBatch.has(item.supplier_shop_id) && seenShopsInBatch.size >= maxShops) {
-      stats.rejected_duplicate_shop += 1;
-      decisions.push({
-        item_id: item.item_id,
-        supplier_shop_id: item.supplier_shop_id,
-        cost_basis: costBasis,
-        estimated_margin: estimatedMargin,
-        decision: 'rejected_duplicate_shop',
-        reason: `Exceeded maxShops cap (${maxShops})`,
-      });
-      continue;
-    }
-
-    const firstForShop = !seenShopsInBatch.has(item.supplier_shop_id);
-    seenShopsInBatch.add(item.supplier_shop_id);
-    if (offerId) seenOffers.add(offerId);
+    const { option, costBasis, estimatedMargin } = selected;
+    const firstForShop = !seenShopsInBatch.has(option.shopId);
+    seenShopsInBatch.add(option.shopId);
+    if (option.offerId) seenOffers.add(option.offerId);
+    const promoted = option.shopId !== item.supplier_shop_id ||
+      (option.offerId ?? null) !== (item.source_1688_offer_id ?? null) ||
+      (option.unitPrice ?? null) !== (item.source_1688_price ?? null);
     stats.qualified += 1;
     decisions.push({
       item_id: item.item_id,
-      supplier_shop_id: item.supplier_shop_id,
+      supplier_shop_id: option.shopId,
       cost_basis: costBasis,
       estimated_margin: estimatedMargin,
       decision: 'qualified',
+      ...(promoted && { selected_supplier: { shop_id: option.shopId, shop_name: option.shopName || null,
+        shop_url: option.shopUrl, supports_dropshipping: option.supportsDropshipping,
+        repeat_buyer_rate: option.repeatBuyerRate, rating_score: option.ratingScore,
+        offer_id: option.offerId ?? null, unit_price: option.unitPrice ?? null, promoted_from_pool: true } }),
     });
     if (firstForShop) qualifiedShops.push({
-      shop_id: item.supplier_shop_id,
-      shop_name: item.supplier_shop_name ?? null,
-      shop_url: item.supplier_shop_url ?? null,
+      shop_id: option.shopId,
+      shop_name: option.shopName || (option.shopId === item.supplier_shop_id ? item.supplier_shop_name ?? null : null),
+      shop_url: option.shopUrl || (option.shopId === item.supplier_shop_id ? item.supplier_shop_url ?? null : null),
       trigger_item_id: item.item_id,
       estimated_margin: estimatedMargin,
     });

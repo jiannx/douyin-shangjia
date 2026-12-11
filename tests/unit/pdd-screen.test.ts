@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import sharp from 'sharp';
 import { describe, expect, it } from 'vitest';
 import { findPddAlbumPhoto, matchesPddResultPhoto, readPddActivity, readPddOcrPrices, readPddScreen } from '../../src/adapters/pdd-screen.js';
@@ -6,6 +7,8 @@ const packageName = 'com.xunmeng.pinduoduo';
 const node = (attributes: string, children = '') =>
   `<node package="${packageName}" bounds="[0,0][100,100]" ${attributes}>${children}</node>`;
 const view = (...nodes: string[]) => `<?xml version="1.0"?><hierarchy>${nodes.join('\n')}</hierarchy>`;
+const realSamples = ['sweatshirt-11', 'hoodie-set-89', 'jacket-209'];
+const readSample = (name: string) => readFile(new URL(`../fixtures/real-samples/${name}.jpg`, import.meta.url));
 
 describe('拼多多本地图搜', () => {
   it('点击可操作的相机入口，识别相机超时和安全验证', () => {
@@ -70,5 +73,31 @@ describe('拼多多本地图搜', () => {
     await expect(findPddAlbumPhoto(screenshot, source, photos.slice(0, 1))).resolves.toBeUndefined();
     await expect(matchesPddResultPhoto(screenshot, source, photos[0])).resolves.toBe(false);
     await expect(matchesPddResultPhoto(screenshot, source, photos[1])).resolves.toBe(true);
+  });
+
+  it.each(realSamples)('结果页顶部主图 %s 只匹配同一商品', async (name) => {
+    const source = await readSample(name);
+    const { width, height } = await sharp(source).metadata();
+    const photo = { left: 0, top: 0, width: 175, height: 174 };
+    const screenshot = await sharp(source).extract({ left: 0, top: 0, width, height: height / 2 })
+      .resize(photo.width, photo.height, { fit: 'cover' }).png().toBuffer();
+    for (const candidate of realSamples) {
+      expect(await matchesPddResultPhoto(screenshot, await readSample(candidate), photo), candidate).toBe(candidate === name);
+    }
+  });
+
+  it.each(['centre', 'top'] as const)('相册支持 %s 裁切且只选同一商品', async (position) => {
+    const photos = realSamples.map((_, index) => ({ left: index * 96, top: 0, width: 96, height: 96 }));
+    const sources = await Promise.all(realSamples.map(readSample));
+    const tiles = await Promise.all(sources.map(async (source, index) => ({
+      input: await sharp(source).resize(96, 96, { fit: 'cover', position }).png().toBuffer(),
+      left: photos[index].left, top: 0,
+    })));
+    const screenshot = await sharp({ create: { width: 96 * tiles.length, height: 96, channels: 3, background: '#ffffff' } })
+      .composite(tiles).png().toBuffer();
+    for (const [index, source] of sources.entries()) {
+      await expect(findPddAlbumPhoto(screenshot, source, photos)).resolves.toEqual(photos[index]);
+      await expect(findPddAlbumPhoto(screenshot, source, photos.filter(photo => photo !== photos[index]))).resolves.toBeUndefined();
+    }
   });
 });

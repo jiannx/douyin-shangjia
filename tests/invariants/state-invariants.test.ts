@@ -38,6 +38,35 @@ describe('P0: Branded ID boundary parsers', () => {
 });
 
 describe('P0: State-machine invariants (seeded randomized property tests)', () => {
+  it.each([
+    ['M1_Discover', 'M3_Sourcing'],
+    ['M3_Sourcing', 'M1_Discover'],
+  ] as const)('admits %s independently of %s and serves each device in creation order', (module, otherModule) => {
+    const store = new TaskStore(':memory:');
+    try {
+      const create = (jobId: string, stage: typeof module | typeof otherModule | 'M4_Enrich') =>
+        store.createAndStartJob({ job_id: jobId, owner_id: 'test', raw_prompt: '', pipeline: [{ module: stage, params: {} }] });
+      expect(create('device-owner', module).status).toBe('running');
+      expect(create('other-owner', otherModule).status).toBe('running');
+      expect(create('first-waiting', module).status).toBe('queued');
+      expect(create('second-waiting', module).status).toBe('queued');
+      store.updateJobStatus('device-owner', 'paused_captcha');
+      expect(create('compute', 'M4_Enrich').status).toBe('running');
+      expect(store.dequeueNextJob()).toBeNull();
+      expect(store.listRecoverableStages(true).map(stage => stage.job_id)).toEqual(['other-owner', 'compute']);
+      store.updateJobStatus('device-owner', 'done');
+      expect(store.listRecoverableStages(true).map(stage => stage.job_id)).toEqual(['other-owner', 'first-waiting', 'compute']);
+      expect(store.prepareAtomicStage('second-waiting', module, undefined, { stepIndex: 0 }).blocked_by_device)
+        .toBeDefined();
+      expect(store.dequeueNextJob()?.job_id).toBe('first-waiting');
+      expect(store.getJob('second-waiting')?.status).toBe('queued');
+      store.updateJobStatus('first-waiting', 'done');
+      expect(store.dequeueNextJob()?.job_id).toBe('second-waiting');
+    } finally {
+      store.close();
+    }
+  });
+
   it('Invariant 1: never allows duplicate draft imports for an unresolved or already-drafted shop across randomized sequences', () => {
     for (let seed = 1; seed <= 40; seed += 1) {
       const rand = createRng(seed);

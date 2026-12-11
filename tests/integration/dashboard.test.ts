@@ -3,13 +3,14 @@ import { createHash } from 'node:crypto';
 import { get, type Server } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DeviceRunner, type StageExecutor } from '../../src/runner/device-runner.js';
 import { createPipelineStageExecutor } from '../../src/runner/real-stage-executor.js';
 import { CaptchaDetectedError } from '../../src/runner/stage-adapters.js';
 import { createApp } from '../../src/server.js';
 import { TaskStore } from '../../src/store/task-store.js';
 import { readItemEvidence, writeItemEvidence } from '../../src/store/item-evidence.js';
+import { normalizePipeline } from '../../src/domain/pipeline.js';
 
 const ONE_PIXEL_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
@@ -38,6 +39,8 @@ async function startServer(options: {
   mock?: boolean;
   token?: string;
   openSourcingBrowser?: (jobId: string) => Promise<void>;
+  checkBrowserAuth?: () => Promise<import('../../src/domain/browser-auth.js').BrowserAuthStatus>;
+  openBrowserLogin?: (site: '1688' | 'doudian', jobId?: string) => Promise<void>;
 } = {}) {
   const runner = new DeviceRunner(store, options.executor);
   const runFromCurrent = (jobId: string) => {
@@ -59,6 +62,8 @@ async function startServer(options: {
     mock: options.mock ?? false,
     captureDir,
     openSourcingBrowser: options.openSourcingBrowser,
+    checkBrowserAuth: options.checkBrowserAuth,
+    openBrowserLogin: options.openBrowserLogin,
     n8nTrigger: async (url, payload) => {
       const body = payload as {
         job_id?: string;
@@ -112,12 +117,160 @@ function postForm(urlPath: string, params: Record<string, string>, headers: Reco
 
 describe('Dashboard and optional-Feishu worker control', () => {
   beforeEach(() => {
+    // Live-mode dashboard integration flows use a representative configured ERP.
+    vi.stubEnv('DOUDIAN_TARGET_SHOP_NAME', '测试目标店铺');
+    vi.stubEnv('DOUDIAN_TARGET_SHOP_ID', '测试目标店铺');
+    vi.stubEnv('DOUDIAN_PUBLISHED_URL', 'https://fxg.jinritemai.com/ffa/g/list');
+    vi.stubEnv('DOUDIAN_PUBLISHED_ROW_SELECTOR', '.published-row');
+    vi.stubEnv('DOUDIAN_DRAFT_CHECKBOX_SELECTOR', 'input[type="checkbox"]');
+    vi.stubEnv('DOUDIAN_SELECTED_COUNT_SELECTOR', '.selected-count');
+    vi.stubEnv('DOUDIAN_PUBLISH_BUTTON_SELECTOR', '.publish-button');
+    for (const key of [
+      'ENTRY_URL', 'SOURCE_SHOP_INPUT_SELECTOR', 'SOURCE_SEARCH_BUTTON_SELECTOR', 'SOURCE_SALES_DESC_ROW_SELECTOR',
+      'SOURCE_ID_ATTRIBUTE', 'SOURCE_CHECKBOX_SELECTOR', 'SOURCE_SELECTED_COUNT_SELECTOR', 'SAVE_DRAFT_BUTTON_SELECTOR',
+      'DRAFT_RECEIPT_READY_SELECTOR', 'DRAFT_RECEIPT_ROW_SELECTOR', 'DRAFT_ID_ATTRIBUTE', 'DRAFT_URL',
+      'DRAFT_ROW_SELECTOR', 'DRAFT_CHECKBOX_SELECTOR', 'SELECTED_COUNT_SELECTOR', 'PUBLISH_BUTTON_SELECTOR',
+      'PUBLISHED_URL', 'PUBLISHED_ROW_SELECTOR',
+    ]) vi.stubEnv(`MIAOSHOU_${key}`, `.${key.toLowerCase()}`);
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shangjia-dash-'));
     captureDir = path.join(tmpDir, 'captures');
     outsideDir = path.join(tmpDir, 'outside');
     fs.mkdirSync(captureDir, { recursive: true });
     fs.mkdirSync(outsideDir, { recursive: true });
     store = new TaskStore(':memory:');
+  });
+
+  it('preflights required browser logins and exposes the login opener routes', async () => {
+    let loggedIn1688 = false;
+    const opened: string[] = [];
+    const authStatus = (): import('../../src/domain/browser-auth.js').BrowserAuthStatus => ({ browserConnected: true, sites: {
+      '1688': { site: '1688', label: '1688', loggedIn: loggedIn1688, ...(loggedIn1688 ? {} : { reason: '未检测到 1688 登录态' }) },
+      doudian: { site: 'doudian', label: '抖店 / 店长搬家', loggedIn: false, reason: '未检测到抖店后台与店长搬家登录态' },
+    } });
+    await startServer({ checkBrowserAuth: async () => authStatus(), openBrowserLogin: async site => { opened.push(site); } });
+    const list = await (await dashboardFetch(baseUrl + '/dashboard')).text();
+    const requestId = extractRequestId(list);
+    const common = { request_id: requestId, keyword: '登录测试', limit: '2', sales_min: '0', sales_max: '100', step_selection: 'yes' };
+    const m1 = await postForm('/dashboard/jobs', common);
+    expect(m1.status).toBe(303);
+    expect(store.getJob('job_' + requestId)?.pipeline.map(step => step.module)).toEqual(['M1_Discover']);
+    const invalidCreate = await postForm('/dashboard/jobs', { ...common, request_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', keyword: '' });
+    expect(invalidCreate.status).toBe(400);
+    expect(await invalidCreate.text()).toContain('浏览器登录检查');
+    const invalidContinue = await postForm(`${m1.headers.get('location')}/continue`, {});
+    expect(invalidContinue.status).toBe(400);
+    expect(await invalidContinue.text()).toContain('浏览器登录检查');
+
+    const blockedId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const blocked = await postForm('/dashboard/jobs', { ...common, request_id: blockedId, sourcing: 'yes' });
+    expect(blocked.status).toBe(409);
+    expect(await blocked.text()).toContain('1688');
+    expect(store.getJob('job_' + blockedId)).toBeNull();
+
+    const statusResponse = await dashboardFetch(baseUrl + '/dashboard/browser-auth');
+    expect(statusResponse.status).toBe(200);
+    expect(await statusResponse.json()).toMatchObject({ browserConnected: true, sites: { '1688': { loggedIn: false } } });
+    expect((await postForm('/dashboard/browser-auth/open', { site: 'bogus' })).status).toBe(400);
+    const openedResponse = await postForm('/dashboard/browser-auth/open', { site: '1688', return_to: '//evil.example' });
+    expect(openedResponse.status).toBe(303);
+    expect(openedResponse.headers.get('location')).toBe('/dashboard');
+    expect(opened).toEqual(['1688']);
+  });
+
+  it('checks browser auth before committing continuation steps', async () => {
+    let loggedIn1688 = false;
+    let loggedInDoudian = false;
+    const authStatus = (): import('../../src/domain/browser-auth.js').BrowserAuthStatus => ({ browserConnected: true, sites: {
+      '1688': { site: '1688', label: '1688', loggedIn: loggedIn1688 },
+      doudian: { site: 'doudian', label: '抖店 / 店长搬家', loggedIn: loggedInDoudian, ...(loggedInDoudian ? {} : { reason: '未检测到抖店后台与店长搬家登录态' }) },
+    } });
+    await startServer({ checkBrowserAuth: async () => authStatus() });
+    const sourcingJob = 'board_auth_continue_sourcing';
+    store.createJob({ job_id: sourcingJob, owner_id: browserOwner, raw_prompt: '货源任务', pipeline: normalizePipeline([
+      { module: 'M1_Discover', params: { keyword: '货源任务' } },
+    ]) });
+    store.insertCandidateItem({ job_id: sourcingJob, item_id: 'sourcing_auth_item', douyin_title: '测试商品', douyin_price: 100, douyin_sales: 50, image_path: 'item.png' });
+    store.updateJobStatus(sourcingJob, 'done', { current_step: 1 });
+    const sourcingValues = { sourcing: 'yes' };
+    const sourcingBlocked = await postForm(`/dashboard/jobs/${sourcingJob}/continue`, sourcingValues);
+    expect(sourcingBlocked.status).toBe(409);
+    expect(store.getJob(sourcingJob)?.pipeline).toHaveLength(1);
+    loggedIn1688 = true;
+    expect((await postForm(`/dashboard/jobs/${sourcingJob}/continue`, sourcingValues)).status).toBe(303);
+
+    const draftJob = 'board_auth_continue_draft';
+    const completed = normalizePipeline([
+      { module: 'M1_Discover', params: { keyword: '草稿任务' } },
+      { module: 'M3_Sourcing', params: {} },
+      { module: 'M4_Enrich', params: {} },
+    ]);
+    store.createJob({ job_id: draftJob, owner_id: browserOwner, raw_prompt: '草稿任务', pipeline: completed });
+    store.insertCandidateItem({ job_id: draftJob, item_id: 'draft_auth_item', douyin_title: '达标商品', douyin_price: 100, douyin_sales: 50, image_path: 'item.png' });
+    store.updateItemEnrichDecision('draft_auth_item', 'qualified', 0.4);
+    store.updateJobStatus(draftJob, 'done', { current_step: completed.length });
+    const draftValues = { draft: 'yes', publish_policy: 'draft_only' };
+    const draftBlocked = await postForm(`/dashboard/jobs/${draftJob}/continue`, draftValues);
+    expect(draftBlocked.status).toBe(409);
+    expect(store.getJob(draftJob)?.pipeline).toHaveLength(3);
+    loggedInDoudian = true;
+    expect((await postForm(`/dashboard/jobs/${draftJob}/continue`, draftValues)).status).toBe(303);
+  });
+
+  it('continues a completed M1 Job through appended M3, M4, and M5a stages', async () => {
+    await startServer({ mock: true });
+    const jobId = 'board_continue_pipeline';
+    store.createJob({ job_id: jobId, owner_id: browserOwner, raw_prompt: '续接测试', pipeline: normalizePipeline([
+      { module: 'M1_Discover', params: { keyword: '续接测试', limit: 1 } },
+    ]) });
+    store.insertCandidateItem({ job_id: jobId, item_id: 'continue_item', douyin_title: '测试商品', douyin_price: 100, douyin_sales: 50, image_path: 'item.png' });
+    store.updateJobStatus(jobId, 'done', { current_step: 1 });
+    const response = await postForm(`/dashboard/jobs/${jobId}/continue`, {
+      sourcing: 'yes', enrich: 'yes', draft: 'yes', margin: '35', publish_policy: 'draft_only',
+    });
+    expect(response.status).toBe(303);
+    expect(store.getJob(jobId)?.pipeline.map(step => step.module)).toEqual([
+      'M1_Discover', 'M3_Sourcing', 'M4_Enrich', 'M5a_Draft',
+    ]);
+    await expect.poll(() => store.getJob(jobId)?.status).toBe('done');
+    expect(store.describeJob(jobId)?.steps.filter(step => step.status === 'done').map(step => step.module_name))
+      .toEqual(['M3_Sourcing', 'M4_Enrich', 'M5a_Draft']);
+  });
+
+  it('renders continuation constraints and reports empty, unauthorized, and itemless continuation attempts once', async () => {
+    await startServer({ mock: true });
+    const enrichedPipeline = normalizePipeline([
+      { module: 'M1_Discover', params: { keyword: '已核算商品' } },
+      { module: 'M3_Sourcing', params: {} },
+      { module: 'M4_Enrich', params: {} },
+    ]);
+    store.createJob({ job_id: 'board_continue_constraints', owner_id: browserOwner, raw_prompt: '已核算商品', pipeline: enrichedPipeline });
+    store.insertCandidateItem({ job_id: 'board_continue_constraints', item_id: 'qualified_item', douyin_title: '达标商品', douyin_price: 100, douyin_sales: 50, image_path: 'item.png' });
+    store.updateItemEnrichDecision('qualified_item', 'qualified', 0.4);
+    store.updateJobStatus('board_continue_constraints', 'done', { current_step: enrichedPipeline.length });
+
+    const detail = await (await dashboardFetch(`${baseUrl}/dashboard/jobs/board_continue_constraints`)).text();
+    expect(detail).toMatch(/id="continue-price_check"[^>]*disabled/);
+    expect(detail).toContain('拼多多比价（已跳过）');
+    expect(detail).toMatch(/id="continue-draft"[^>]*>/);
+    expect(detail).not.toMatch(/id="continue-draft"[^>]*disabled/);
+    expect(detail).not.toContain('1688 图搜后的拼多多比价会与毛利核算一并执行。');
+
+    const empty = await postForm('/dashboard/jobs/board_continue_constraints/continue', {});
+    expect(empty.status).toBe(400);
+    expect(((await empty.text()).match(/role="alert"/g) ?? [])).toHaveLength(1);
+
+    const nonOwner = await postForm('/dashboard/jobs/board_continue_constraints/continue', { draft: 'yes', publish_policy: 'draft_only' }, {
+      Cookie: `shangjia_operator=${'cd'.repeat(32)}`,
+    });
+    expect(nonOwner.status).toBe(403);
+
+    store.createJob({ job_id: 'board_continue_without_items', owner_id: 'dashboard:another-browser', raw_prompt: '空任务', pipeline: normalizePipeline([
+      { module: 'M1_Discover', params: { keyword: '空任务' } },
+    ]) });
+    store.updateJobStatus('board_continue_without_items', 'done', { current_step: 1 });
+    const itemless = await (await dashboardFetch(`${baseUrl}/dashboard/jobs/board_continue_without_items`)).text();
+    expect(itemless).not.toContain('data-continue-job-form');
+    expect(itemless).not.toContain('请在发起此任务的浏览器中操作。');
   });
 
   afterEach(async () => {
@@ -127,6 +280,7 @@ describe('Dashboard and optional-Feishu worker control', () => {
     await expect.poll(() => store.getRunningJob()).toBeNull();
     store.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+    vi.unstubAllEnvs();
   });
 
   it('disables dashboard routes when dashboardEnabled is false', async () => {
@@ -333,6 +487,135 @@ describe('Dashboard and optional-Feishu worker control', () => {
     expect(sourced).toEqual([first.image_path, second.image_path]);
   });
 
+  it('lets an operator accept a partial M1 result and dispatch the remaining pipeline', async () => {
+    const jobId = 'board_partial_discovery';
+    const detail = `/dashboard/jobs/${jobId}`;
+    store.createJob({ job_id: jobId, owner_id: browserOwner, raw_prompt: '夹克', pipeline: normalizePipeline([
+      { module: 'M1_Discover', params: { keyword: '夹克', limit: 2 } }, { module: 'M3_Sourcing', params: {} },
+    ]) });
+    store.insertCandidateItem({ job_id: jobId, item_id: 'partial-item', douyin_title: '已选夹克', douyin_price: 100,
+      douyin_sales: 20, image_path: 'item.png' });
+    store.appendStepLog({ job_id: jobId, step_index: 0, module_name: 'M1_Discover', status: 'failed',
+      summary: { keyword: '夹克', target_count: 2, discovered_count: 1, stop_reason: 'time_limit_reached' } });
+    store.updateJobStatus(jobId, 'failed', { error_msg: '抖音选品超时' });
+    const reviewId = store.currentFailureId(store.getJob(jobId)!)!;
+    const sourced: string[] = [];
+    const unexpected = async () => { throw new Error('unexpected stage'); };
+    const executor = createPipelineStageExecutor({ store, mobile: {
+      discoverDouyinItems: unexpected, searchPddByImage: unexpected,
+    }, web: {
+      async search1688ByImage({ itemId }) { sourced.push(itemId); return []; },
+      draftTopProducts: unexpected, publishDraftBatch: unexpected, verifyPublished: unexpected,
+    } });
+    let loggedIn1688 = false;
+    const authStatus = () => ({ browserConnected: true, sites: {
+      '1688': { site: '1688' as const, label: '1688', loggedIn: loggedIn1688,
+        ...(!loggedIn1688 ? { reason: '未检测到 1688 登录态' } : {}) },
+      doudian: { site: 'doudian' as const, label: '抖店 / 店长搬家', loggedIn: true },
+    } });
+    await startServer({ executor, checkBrowserAuth: async () => authStatus() });
+    const before = await (await dashboardFetch(baseUrl + detail)).text();
+    expect(before).toContain('按现有 1 款继续后续阶段');
+    expect(before).toContain('继续补足选品');
+    expect((await postForm(`${detail}/action`, { action: 'proceed_partial_discovery', review_id: String(reviewId) })).status).toBe(409);
+    expect(store.getJob(jobId)?.status).toBe('failed');
+    loggedIn1688 = true;
+    expect((await postForm(`${detail}/action`, { action: 'proceed_partial_discovery', review_id: String(reviewId) })).status).toBe(303);
+    await expect.poll(() => store.getJob(jobId)?.status).toBe('done');
+    expect(store.getJob(jobId)?.current_step).toBe(2);
+    expect(store.describeJob(jobId)?.steps).toContainEqual(expect.objectContaining({
+      step_index: 0, module_name: 'M1_Discover', status: 'done',
+      summary_json: expect.stringContaining('"accepted_partial":true'),
+    }));
+    expect(sourced).toEqual(['partial-item']);
+  });
+
+  it('shows both expired discovery actions and extends the time limit before rerunning M1', async () => {
+    const jobId = 'board_partial_expired';
+    const detail = `/dashboard/jobs/${jobId}`;
+    store.createJob({ job_id: jobId, owner_id: browserOwner, raw_prompt: '夹克', pipeline: normalizePipeline([
+      { module: 'M1_Discover', params: { keyword: '夹克', limit: 2, time_limit_minutes: 1 } },
+      { module: 'M3_Sourcing', params: {} },
+    ]) });
+    store.insertCandidateItem({ job_id: jobId, item_id: 'expired-item', douyin_title: '已选夹克', douyin_price: 100,
+      douyin_sales: 20, image_path: 'item.png' });
+    const originalDeadline = store.beginDiscoveryProgress(jobId, 1);
+    store['db'].prepare('UPDATE douyin_discovery_progress SET deadline_ms = ? WHERE job_id = ?').run(Date.now() - 1000, jobId);
+    store.appendStepLog({ job_id: jobId, step_index: 0, module_name: 'M1_Discover', status: 'failed',
+      summary: { keyword: '夹克', target_count: 2, discovered_count: 1, stop_reason: 'time_limit_reached' } });
+    store.updateJobStatus(jobId, 'failed', { error_msg: '抖音选品超时' });
+    const reviewId = store.currentFailureId(store.getJob(jobId)!)!;
+    const discovered: string[] = [];
+    const executor = createPipelineStageExecutor({ store, mobile: {
+      async discoverDouyinItems(input) {
+        discovered.push(input.jobId);
+        return { items: [], stopReason: 'no_qualified_items', searchRetries: 0, logoRejectedCount: 0 };
+      },
+      async searchPddByImage() { throw new Error('unexpected price check'); },
+    }, web: {
+      async search1688ByImage() { return []; },
+      async draftTopProducts() { throw new Error('unexpected draft'); },
+      async publishDraftBatch() { throw new Error('unexpected publish'); },
+      async verifyPublished() { throw new Error('unexpected verification'); },
+    } });
+    await startServer({ executor });
+    const html = await (await dashboardFetch(baseUrl + detail)).text();
+    expect(html).toContain('id="discovery-extension"');
+    expect(html).toContain('name="extra_minutes"');
+    expect(html).toContain('延长并继续选品');
+    expect(html).toContain('按现有 1 款继续后续阶段');
+
+    const expiredDeadline = store.getDiscoveryProgress(jobId)!.deadline_ms;
+    expect(expiredDeadline).toBeLessThanOrEqual(Date.now());
+    const response = await postForm(`${detail}/action`, {
+      action: 'extend_discovery', review_id: String(reviewId), extra_minutes: '5',
+    });
+    expect(response.status).toBe(303);
+    await expect.poll(() => discovered).toEqual([jobId]);
+    expect(store.getDiscoveryProgress(jobId)!.deadline_ms).toBeGreaterThan(expiredDeadline);
+    expect(store.getDiscoveryProgress(jobId)!.deadline_ms).toBeGreaterThan(originalDeadline);
+  });
+
+  it('ends a one-stage partial discovery and exposes the later-stage continuation form', async () => {
+    const jobId = 'board_partial_only';
+    const detail = `/dashboard/jobs/${jobId}`;
+    store.createJob({ job_id: jobId, owner_id: browserOwner, raw_prompt: '衬衫', pipeline: normalizePipeline([
+      { module: 'M1_Discover', params: { keyword: '衬衫', limit: 2 } },
+    ]) });
+    store.insertCandidateItem({ job_id: jobId, item_id: 'partial-only-item', douyin_title: '已选衬衫', douyin_price: 80,
+      douyin_sales: 12, image_path: 'item.png' });
+    store.appendStepLog({ job_id: jobId, step_index: 0, module_name: 'M1_Discover', status: 'failed',
+      summary: { target_count: 2, discovered_count: 1, stop_reason: 'no_qualified_items' } });
+    store.updateJobStatus(jobId, 'failed', { error_msg: '未达到选品目标' });
+    const reviewId = store.currentFailureId(store.getJob(jobId)!)!;
+    await startServer();
+    const before = await (await dashboardFetch(baseUrl + detail)).text();
+    expect(before).toContain('按现有 1 款结束选品');
+    expect((await postForm(`${detail}/action`, { action: 'proceed_partial_discovery', review_id: String(reviewId) })).status).toBe(303);
+    const html = await (await dashboardFetch(baseUrl + detail)).text();
+    expect(store.getJob(jobId)).toMatchObject({ status: 'done', current_step: 1, error_msg: null });
+    expect(html).toContain('继续执行后续阶段');
+    expect(html).toContain('data-continue-job-form');
+  });
+
+  it('hides and rejects partial acceptance when an M1 failure has no candidates', async () => {
+    const jobId = 'board_partial_empty';
+    const detail = `/dashboard/jobs/${jobId}`;
+    store.createJob({ job_id: jobId, owner_id: browserOwner, raw_prompt: '鞋子', pipeline: normalizePipeline([
+      { module: 'M1_Discover', params: { keyword: '鞋子', limit: 2 } }, { module: 'M3_Sourcing', params: {} },
+    ]) });
+    store.appendStepLog({ job_id: jobId, step_index: 0, module_name: 'M1_Discover', status: 'failed',
+      summary: { target_count: 2, discovered_count: 0, stop_reason: 'no_qualified_items' } });
+    store.updateJobStatus(jobId, 'failed', { error_msg: '未达到选品目标' });
+    const reviewId = store.currentFailureId(store.getJob(jobId)!)!;
+    await startServer();
+    const html = await (await dashboardFetch(baseUrl + detail)).text();
+    expect(html).not.toContain('proceed_partial_discovery');
+    expect(html).not.toContain('按现有 0 款');
+    expect((await postForm(`${detail}/action`, { action: 'proceed_partial_discovery', review_id: String(reviewId) })).status).toBe(409);
+    expect(store.getJob(jobId)).toMatchObject({ status: 'failed', current_step: 0 });
+  });
+
   it('serves dashboard directly without login, enforces strict headers, and blocks cross-site POSTs', async () => {
     await startServer({  });
 
@@ -439,8 +722,9 @@ describe('Dashboard and optional-Feishu worker control', () => {
     });
     expect(withPriceCheck.status).toBe(303);
     expect(store.getJob(`job_${reqId2}`)?.pipeline.map(s => s.module)).toEqual([
-      'M1_Discover', 'M2_PriceCheck', 'M3_Sourcing', 'M4_Enrich', 'M5a_Draft',
+      'M1_Discover', 'M3_Sourcing', 'M2_PriceCheck', 'M4_Enrich', 'M5a_Draft',
     ]);
+    expect(store.getJob(`job_${reqId2}`)?.pipeline[2].params.scope).toBe('deferred_enrich');
     expect(store.getJob(`job_${reqId2}`)?.pipeline[4].params.top_n).toBe(30);
 
     // Pagination & status filtering (27 total jobs).
@@ -476,6 +760,7 @@ describe('Dashboard and optional-Feishu worker control', () => {
       { fields: {}, modules: ['M1_Discover'] },
       { fields: { price_check: 'yes' }, modules: ['M1_Discover', 'M2_PriceCheck'] },
       { fields: { sourcing: 'yes' }, modules: ['M1_Discover', 'M3_Sourcing'] },
+      { fields: { sourcing: 'yes', draft: 'yes', publish_policy: 'draft_only' }, modules: ['M1_Discover', 'M3_Sourcing', 'M5a_Draft'] },
     ];
     for (const { fields, modules } of cases) {
       const requestId = extractRequestId(await (await dashboardFetch(`${baseUrl}/dashboard`)).text());
@@ -492,8 +777,40 @@ describe('Dashboard and optional-Feishu worker control', () => {
       step_selection: 'yes', draft: 'yes', margin: '35',
     });
     expect(invalid.status).toBe(400);
-    expect(await invalid.text()).toContain('复制到抖店草稿箱需要先选择「核算毛利」');
-    expect(store.listJobs(undefined, 10, 0)).toHaveLength(3);
+    expect(await invalid.text()).toContain('复制到抖店草稿箱需要先选择「1688 图搜」');
+    expect(store.listJobs(undefined, 10, 0)).toHaveLength(4);
+  });
+
+  it('renders and submits shop top-offer settings for creation and continuation', async () => {
+    await startServer({ mock: true });
+    const html = await (await dashboardFetch(`${baseUrl}/dashboard`)).text();
+    expect(html).toContain('value="shop_top_offers" checked');
+    expect(html).toContain('name="top_n" min="1" max="100" step="1" value="30"');
+    for (const topN of ['0', '101']) {
+      const requestId = extractRequestId(html);
+      const invalid = await postForm('/dashboard/jobs', { request_id: requestId, keyword: '销量款', limit: '2', sales_min: '0', sales_max: '100', step_selection: 'yes', sourcing: 'yes', draft: 'yes', top_n: topN, copy_mode: 'shop_top_offers' });
+      expect(invalid.status).toBe(400);
+      expect(await invalid.text()).toContain(`value="${topN}"`);
+    }
+    for (const [index, policy] of (['manual_review', 'auto'] as const).entries()) {
+      const requestId = extractRequestId(await (await dashboardFetch(`${baseUrl}/dashboard`)).text());
+      const created = await postForm('/dashboard/jobs', { request_id: requestId, keyword: '销量款', limit: '2', sales_min: '0', sales_max: '100', step_selection: 'yes', sourcing: 'yes', draft: 'yes', top_n: '60', copy_mode: 'shop_top_offers', publish_policy: policy });
+      expect(created.status).toBe(303);
+      expect(store.getJob(`job_${requestId}`)?.pipeline.at(-1)?.params).toMatchObject({ copy_mode: 'shop_top_offers', top_n: 60 });
+      expect(store.getJob(`job_${requestId}`)?.publish_policy).toBe(policy);
+    }
+    const completed = normalizePipeline([{ module: 'M1_Discover', params: { keyword: '续跑销量款', limit: 2 } }, { module: 'M3_Sourcing', params: {} }, { module: 'M4_Enrich', params: {} }]);
+    for (const [index, policy] of (['manual_review', 'auto'] as const).entries()) {
+      const jobId = `sales_top_continue_${index}`;
+      store.createJob({ job_id: jobId, owner_id: browserOwner, raw_prompt: '续跑销量款', pipeline: completed });
+      store.insertCandidateItem({ job_id: jobId, item_id: `${jobId}_item`, douyin_title: '续跑商品', douyin_price: 100, douyin_sales: 20, image_path: 'image.png' });
+      store.updateItemEnrichDecision(`${jobId}_item`, 'qualified', 0.5);
+      store.updateJobStatus(jobId, 'done', { current_step: completed.length });
+      const continued = await postForm(`/dashboard/jobs/${jobId}/continue`, { draft: 'yes', top_n: '60', copy_mode: 'shop_top_offers', publish_policy: policy });
+      expect(continued.status).toBe(303);
+      expect(store.getJob(jobId)?.pipeline.at(-1)?.params).toMatchObject({ copy_mode: 'shop_top_offers', top_n: 60 });
+      expect(store.getJob(jobId)?.publish_policy).toBe(policy);
+    }
   });
 
   it('guards step screenshot paths against traversal and non-image files', async () => {

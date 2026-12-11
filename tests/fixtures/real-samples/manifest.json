@@ -1,0 +1,32 @@
+{
+  "items": [
+    {
+      "douyin_item_id": "3856817343418204693",
+      "title": "清仓捡漏~尾单秋冬季100%纯色卡通印花卫衣男女情侣圆领上衣",
+      "price": 11,
+      "sales": 500,
+      "hero_image": "sweatshirt-11.jpg",
+      "detail_screenshot": "sweatshirt-11.jpg",
+      "keywords": ["男装"],
+      "pdd_candidates": [{ "title": "圆领卡通印花卫衣（示例）", "price": 8.9 }]
+    },
+    {
+      "title": "日本OHUPデパート秋冬新款潮牌亨利领",
+      "price": 89,
+      "sales": 100,
+      "hero_image": "hoodie-set-89.jpg",
+      "detail_screenshot": "hoodie-set-89.jpg",
+      "keywords": ["男装"],
+      "pdd_candidates": [{ "title": "亨利领上衣套装（示例）", "price": 59 }]
+    },
+    {
+      "title": "【黄宗泽推荐】马克华菲双面穿男",
+      "price": 209.9,
+      "sales": 1000,
+      "hero_image": "jacket-209.jpg",
+      "detail_screenshot": "jacket-209.jpg",
+      "keywords": ["男装"],
+      "pdd_candidates": [{ "title": "双面穿男士夹克（示例）", "price": 149 }]
+    }
+  ]
+}

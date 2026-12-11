@@ -1,10 +1,11 @@
+import type { ExecutionMode } from '../domain/execution-mode.js';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { initializeSchema } from './initialize-schema.js';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
-import { matchedDraftResult } from '../domain/offer-copy.js';
+import { MatchedDraftPreSubmitConflictError, matchedDraftResult, type MatchedOfferEntry } from '../domain/offer-copy.js';
 import {
   normalizeDraftIdList,
   validatePublishScopes,
@@ -26,6 +27,7 @@ import {
   type PublishReport,
 } from '../domain/publish-verification.js';
 import { resolvePublishPolicy, type PublishPolicy } from '../domain/publish-policy.js';
+import { normalizePipeline } from '../domain/pipeline.js';
 import { canonicalWebhookFingerprint, deterministicWebhookJobId } from '../domain/webhook-auth.js';
 import { stageDevice, type StageDevice } from '../domain/stage-device.js';
 import { DISCOVERY_TIMEOUT_MESSAGE, MAX_DISCOVERY_MINUTES, type DiscoveryEvent, type DiscoveryProgress } from '../domain/discovery-progress.js';
@@ -77,25 +79,51 @@ interface StageDispatch extends StageRunRequest {
   blocked_by_device?: StageDevice;
 }
 
+interface EnrichDecisionWrite {
+  item_id: string;
+  decision: ItemFilterDecision;
+  estimated_margin: number | null;
+  reason?: string | null;
+  selected_supplier?: { shop: SupplierShopInput; price: number | null; offer_id?: string | null } |
+    { shop_id: string; shop_name: string | null; shop_url: string; supports_dropshipping: boolean;
+      repeat_buyer_rate: number | null; rating_score: number | null; offer_id: string | null;
+      unit_price: number | null; promoted_from_pool: boolean };
+}
+
+export class WorkerDatabaseInUseError extends Error {
+  constructor(dbPath: string, cause: unknown) {
+    super(`DB_PATH=${path.resolve(dbPath)} 已被另一个 Worker 占用，请先停止该 Worker。`, { cause });
+  }
+}
+
 export class TaskStore {
   private readonly db: DatabaseSyncType;
   private workerLock?: DatabaseSyncType;
 
-  static openWorker(dbPath: string, mode: 'mock' | 'live'): TaskStore {
+  static openWorker(dbPath: string, mode: ExecutionMode): TaskStore {
     // A separate SQLite lock file allows ordinary reads and releases ownership on process exit.
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     const lock = new DatabaseSync(dbPath + '.worker-lock');
-    let store: TaskStore | undefined;
     try {
       lock.exec('BEGIN EXCLUSIVE');
+    } catch (error) {
+      lock.close();
+      if (error instanceof Error && 'errcode' in error && error.errcode === 5) {
+        throw new WorkerDatabaseInUseError(dbPath, error);
+      }
+      throw error;
+    }
+    let store: TaskStore | undefined;
+    try {
       store = new TaskStore(dbPath);
       store.db.exec('CREATE TABLE IF NOT EXISTS worker_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)');
       const previous = store.db.prepare("SELECT value FROM worker_settings WHERE name='execution_mode'").get();
       if (previous && previous.value !== mode && store.db.prepare(
-        "SELECT 1 FROM jobs WHERE status NOT IN ('done','cancelled') LIMIT 1"
-      ).get()) throw new Error(`数据库中仍有 ${previous.value} 模式的未结束或可重试任务，请使用对应模式或另一 DB_PATH`);
+        "SELECT 1 FROM jobs LIMIT 1"
+      ).get()) throw new Error(`数据库含 ${previous.value} 模式的任务，请使用对应模式或另一 DB_PATH`);
       store.db.prepare("INSERT OR REPLACE INTO worker_settings VALUES('execution_mode',?)").run(mode);
-      store.releaseInterruptedPublishExecutions();
+      // Reset claims only after taking ownership from the previous Worker.
+      store.releaseInterruptedStageExecutions();
       store.workerLock = lock;
       return store;
     } catch (error) {
@@ -314,6 +342,55 @@ export class TaskStore {
     return this.withTransaction(() => this.enqueueOrStart(jobId));
   }
 
+  continueCompletedJob(
+    jobId: string,
+    addedSteps: PipelineStep[],
+    requestedPublishPolicy: PublishPolicy | undefined,
+    publishEnabled: boolean,
+  ): { status: 'updated'; job: JobRecord } | { status: 'conflict'; reason: string } {
+    return this.withTransaction(() => {
+      const job = this.getJob(jobId);
+      if (!job || job.status !== 'done' || job.current_step !== job.pipeline.length) {
+        return { status: 'conflict' as const, reason: '任务当前状态不支持继续执行，请刷新页面后重试。' };
+      }
+      if (this.pendingExecution(jobId)) {
+        return { status: 'conflict' as const, reason: '任务仍有阶段等待执行或流转，请稍后重试。' };
+      }
+      if (!addedSteps.length) return { status: 'conflict' as const, reason: '请至少选择一个要继续执行的后续阶段。' };
+      const items = this.listJobItems(jobId);
+      if (!items.length) return { status: 'conflict' as const, reason: '任务没有候选商品，无法继续执行后续阶段。' };
+      if (job.pipeline.some(step => step.module === 'M4_Enrich') &&
+          addedSteps.some(step => step.module === 'M5a_Draft') &&
+          !items.some(item => item.filter_decision === 'qualified')) {
+        return { status: 'conflict' as const, reason: '当前没有毛利达标商品，无法继续复制到抖店草稿箱。' };
+      }
+      let combined: PipelineStep[];
+      let nextPolicy: PublishPolicy | null;
+      try {
+        combined = normalizePipeline([...job.pipeline, ...addedSteps]);
+        if (JSON.stringify(combined.slice(0, job.pipeline.length)) !== JSON.stringify(job.pipeline)) {
+          return { status: 'conflict' as const, reason: '后续阶段计划会改变已完成步骤，无法继续。' };
+        }
+        nextPolicy = resolvePublishPolicy(combined, requestedPublishPolicy ?? job.publish_policy ?? undefined);
+        if (job.publish_policy !== null && nextPolicy !== job.publish_policy) {
+          return { status: 'conflict' as const, reason: '任务开始后不能修改上架策略。' };
+        }
+      } catch (error) {
+        return { status: 'conflict' as const, reason: error instanceof Error ? error.message : String(error) };
+      }
+      const oldLen = job.pipeline.length;
+      this.db.prepare(`UPDATE jobs SET pipeline_json = ?, publish_policy = ?, current_step = ?, error_msg = NULL,
+        updated_at = datetime('now') WHERE job_id = ?`)
+        .run(JSON.stringify(combined), nextPolicy, oldLen, jobId);
+      this.appendStepLog({ job_id: jobId, step_index: oldLen, module_name: addedSteps[0].module,
+        status: 'resumed', summary: { message: '已追加后续阶段并继续执行' } });
+      this.enqueueOrStart(jobId, publishEnabled);
+      const updated = this.getJob(jobId);
+      if (!updated) throw new Error(`Failed to load continued Job: ${jobId}`);
+      return { status: 'updated' as const, job: updated };
+    });
+  }
+
   pausedDeviceJob(device: StageDevice, excludeJobId?: string): JobRecord | null {
     const paused = this.db.prepare("SELECT * FROM jobs WHERE status = 'paused_captcha' ORDER BY rowid ASC")
       .all() as unknown as JobRow[];
@@ -326,21 +403,44 @@ export class TaskStore {
     return null;
   }
 
-  private canRunStageNow(job: JobRecord, excludeJobId?: string): boolean {
-    const stage = this.stageAtCurrentStep(job);
-    if (!stage) return false;
-    const device = stageDevice(stage.module);
-    return !device || !this.pausedDeviceJob(device, excludeJobId ?? job.job_id);
+  hasReservedDeviceStage(device: StageDevice): boolean {
+    const jobs = this.db.prepare("SELECT * FROM jobs WHERE status IN ('running', 'paused_captcha')")
+      .all() as unknown as JobRow[];
+    return jobs.some(row => this.jobUsesDevice(row, device));
   }
 
-  private enqueueOrStart(jobId: string): 'running' | 'queued' {
-    const job = this.getJob(jobId);
-    const hasRunning = Boolean(this.db.prepare("SELECT job_id FROM jobs WHERE status = 'running' AND job_id != ? LIMIT 1").get(jobId));
-    const readyAhead = (this.db.prepare("SELECT * FROM jobs WHERE status = 'queued' AND job_id != ? ORDER BY created_at ASC, rowid ASC")
-      .all(jobId) as unknown as JobRow[]).some(row => this.canRunStageNow(this.mapJobRow(row)));
-    const readySelf = Boolean(job && this.canRunStageNow(job, jobId));
+  private canRunStageNow(job: JobRecord, stage = this.stageAtCurrentStep(job), publishEnabled = true): boolean {
+    if (!stage) return false;
+    const device = stageDevice(stage.module);
+    if (!device) return true;
+    if (this.pausedDeviceJob(device, job.job_id)) return false;
+    const retainsDevice = job.status === 'running' && stage.step_index === job.current_step;
+    // Older workers could reserve more than one stage on a device. Recover
+    // those running jobs in order once their interrupted claims are released.
+    const running = this.db.prepare(`
+      SELECT r.* FROM jobs r JOIN jobs self ON self.job_id = ?
+      WHERE r.status = 'running' AND r.job_id != self.job_id
+        AND (NOT ? OR (r.created_at, r.rowid) < (self.created_at, self.rowid))
+    `).all(job.job_id, Number(retainsDevice)) as unknown as JobRow[];
+    if (running.some(row => this.jobUsesDevice(row, device, publishEnabled))) return false;
 
-    const nextStatus = hasRunning || readyAhead || !readySelf ? 'queued' : 'running';
+    // A reserved stage or captcha resume retains ownership of its device.
+    if (job.status === 'paused_captcha' || retainsDevice) return true;
+    const earlier = this.db.prepare(`
+      SELECT q.* FROM jobs q JOIN jobs self ON self.job_id = ?
+      WHERE q.status = 'queued' AND (q.created_at, q.rowid) < (self.created_at, self.rowid)
+    `).all(job.job_id) as unknown as JobRow[];
+    return !earlier.some(row => this.jobUsesDevice(row, device, publishEnabled));
+  }
+
+  private jobUsesDevice(row: JobRow, device: StageDevice, publishEnabled = true): boolean {
+    const stage = this.stageAtCurrentStep(this.mapJobRow(row));
+    return Boolean(stage && (publishEnabled || stage.module !== 'M5b_Publish') && stageDevice(stage.module) === device);
+  }
+
+  private enqueueOrStart(jobId: string, publishEnabled = true): 'running' | 'queued' {
+    const job = this.getJob(jobId);
+    const nextStatus = job && this.canRunStageNow(job, undefined, publishEnabled) ? 'running' : 'queued';
     this.updateJobStatus(jobId, nextStatus, { error_msg: null });
     return nextStatus;
   }
@@ -764,17 +864,17 @@ export class TaskStore {
     return this.refreshPublishReport(jobId);
   }
 
-  releaseInterruptedPublishExecutions(): number {
+  /** Startup only, while the previous Worker is fenced by the exclusive lock. */
+  releaseInterruptedStageExecutions(): number {
     const res = this.db.prepare(`
-      UPDATE stage_executions
-      SET claimed_at = NULL
-      WHERE result_json IS NULL
-        AND claimed_at IS NOT NULL
-        AND execution_id IN (
-          SELECT id FROM job_step_logs WHERE module_name = 'M5b_Publish'
-        )
+      UPDATE stage_executions SET claimed_at = NULL
+      WHERE result_json IS NULL AND claimed_at IS NOT NULL
     `).run();
     return Number(res.changes ?? 0);
+  }
+
+  releaseInterruptedPublishExecutions(): number {
+    return this.releaseInterruptedStageExecutions();
   }
 
   reconcilePublishItems(
@@ -1291,14 +1391,21 @@ export class TaskStore {
           if (job.status !== 'paused_captcha' || args.step_index !== job.current_step || typeof args.pause_id !== 'number' ||
               this.currentPauseId(job.job_id, job.current_step) !== args.pause_id) return false;
           this.appendStepLog({ job_id: job.job_id, step_index: job.current_step, module_name: job.pipeline[job.current_step]?.module ?? 'M5b_Publish', status: 'resumed' });
-          this.updateJobStatus(job.job_id, 'running', { error_msg: null });
+          this.enqueueOrStart(job.job_id);
           line = '继续执行暂停的阶段。';
           break;
         case 'retry_failed':
         case 'extend_discovery': {
           if (typeof args.review_id !== 'number' || this.currentFailureId(job) !== args.review_id) return false;
           const discoveryStep = this.retryDiscoveryStep(job);
-          const stage = this.stageAtCurrentStep({ ...job, current_step: discoveryStep ?? job.current_step })!;
+          const failure = this.db.prepare('SELECT summary_json FROM job_step_logs WHERE id = ?').get(args.review_id);
+          const missingPriceEvidence = job.pipeline[job.current_step]?.module === 'M4_Enrich' &&
+            job.pipeline[job.current_step - 1]?.params.scope === 'deferred_enrich' &&
+            typeof failure?.summary_json === 'string' &&
+            JSON.parse(failure.summary_json).stop_reason === 'missing_deferred_price_evidence';
+          const retryStep = action === 'retry_failed' && missingPriceEvidence
+            ? job.current_step - 1 : discoveryStep ?? job.current_step;
+          const stage = this.stageAtCurrentStep({ ...job, current_step: retryStep })!;
           const progress = stage.module === 'M1_Discover' ? this.getDiscoveryProgress(job.job_id) : undefined;
           if (action === 'extend_discovery') {
             const minutes = args.extra_minutes;
@@ -1311,10 +1418,50 @@ export class TaskStore {
             if (Date.now() >= progress.deadline_ms) return false;
             this.db.prepare('UPDATE douyin_discovery_progress SET finished_at_ms = NULL WHERE job_id = ?').run(job.job_id);
           }
-          if (discoveryStep !== undefined) this.updateJobStatus(job.job_id, 'failed', { current_step: discoveryStep });
+          if (retryStep !== job.current_step) this.updateJobStatus(job.job_id, 'failed', { current_step: retryStep });
+          if (missingPriceEvidence) this.appendStepLog({
+            job_id: job.job_id, step_index: job.current_step, module_name: 'M4_Enrich', status: 'resumed',
+          });
           this.appendStepLog({ job_id: job.job_id, step_index: stage.step_index, module_name: stage.module, status: 'resumed' });
           line = this.enqueueOrStart(job.job_id) === 'queued'
             ? '设备忙碌，任务已排队。' : '继续执行暂停的阶段。';
+          break;
+        }
+        case 'proceed_partial_discovery': {
+          const currentJob = this.getJob(job.job_id);
+          if (!currentJob || currentJob.status !== 'failed' ||
+              currentJob.pipeline[currentJob.current_step]?.module !== 'M1_Discover' ||
+              typeof args.review_id !== 'number' || this.currentFailureId(currentJob) !== args.review_id ||
+              this.pendingExecution(currentJob.job_id)) return false;
+          const items = this.listJobItems(currentJob.job_id);
+          if (!items.length) return false;
+          const failure = this.db.prepare('SELECT summary_json FROM job_step_logs WHERE id = ?').get(args.review_id);
+          const failureSummary = typeof failure?.summary_json === 'string' ? JSON.parse(failure.summary_json) : {};
+          this.finishDiscoveryProgress(currentJob.job_id);
+          this.appendStepLog({
+            job_id: currentJob.job_id,
+            step_index: currentJob.current_step,
+            module_name: 'M1_Discover',
+            status: 'done',
+            summary: {
+              keyword: currentJob.pipeline[currentJob.current_step].params.keyword,
+              target_count: currentJob.pipeline[currentJob.current_step].params.limit,
+              discovered_count: items.length,
+              ...(typeof failureSummary.stop_reason === 'string' && { stop_reason: failureSummary.stop_reason }),
+              accepted_partial: true,
+              message: `人工确认按现有 ${items.length} 款候选商品继续。`,
+            },
+          });
+          const nextStep = currentJob.current_step + 1;
+          if (nextStep >= currentJob.pipeline.length) {
+            this.updateJobStatus(currentJob.job_id, 'done', { current_step: currentJob.pipeline.length, error_msg: null });
+          } else {
+            this.updateJobStatus(currentJob.job_id, 'failed', { current_step: nextStep, error_msg: null });
+            this.enqueueOrStart(currentJob.job_id);
+          }
+          line = nextStep >= currentJob.pipeline.length
+            ? `已按现有 ${items.length} 款结束选品，可追加后续阶段。`
+            : `已按现有 ${items.length} 款继续后续阶段。`;
           break;
         }
         case 'reconcile_publish': {
@@ -1364,14 +1511,8 @@ export class TaskStore {
     return row ? Number(row.id) : undefined;
   }
 
-  dequeueNextJob(): JobRecord | null {
+  dequeueNextJob(publishEnabled = true): JobRecord | null {
     const row = this.withTransaction((): JobRow | undefined => {
-      const busy = this.db
-        .prepare(`SELECT job_id FROM jobs WHERE status = 'running' LIMIT 1`)
-        .get();
-      if (busy) {
-        return undefined;
-      }
       const queued = this.db
         .prepare(`
           SELECT * FROM jobs
@@ -1380,7 +1521,11 @@ export class TaskStore {
         `)
         .all() as unknown as JobRow[];
 
-      const next = queued.find(candidate => this.canRunStageNow(this.mapJobRow(candidate)));
+      const next = queued.find(candidate => {
+        const mapped = this.mapJobRow(candidate);
+        const stage = this.stageAtCurrentStep(mapped);
+        return Boolean(stage && (publishEnabled || stage.module !== 'M5b_Publish') && this.canRunStageNow(mapped, stage, publishEnabled));
+      });
       if (!next) {
         return undefined;
       }
@@ -1428,6 +1573,13 @@ export class TaskStore {
       .all(jobId) as unknown as CandidateItemRecord[];
   }
 
+  nextPendingSourcingItem(jobId: string): CandidateItemRecord | undefined {
+    return this.db.prepare(`
+      SELECT * FROM candidate_items WHERE job_id = ? AND sourcing_status = 'pending'
+      ORDER BY rowid LIMIT 1
+    `).get(jobId) as unknown as CandidateItemRecord | undefined;
+  }
+
   updateItemPddPrice(itemId: string, rawPrices: unknown, floorPrice: number | null): void {
     this.db
       .prepare(`
@@ -1440,17 +1592,47 @@ export class TaskStore {
       .run(JSON.stringify(rawPrices), floorPrice, itemId);
   }
 
-  updateItemSourcing(itemId: string, supplierShopId: string | null, source1688Price: number | null, offerId?: string): void {
+  updateItemSourcing(itemId: string, supplierShopId: string | null, source1688Price: number | null, offerId?: string, candidates?: unknown): void {
+    const persistCandidates = candidates !== undefined;
     this.db
       .prepare(`
         UPDATE candidate_items
         SET supplier_shop_id = ?,
             source_1688_offer_id = ?,
             source_1688_price = ?,
+            sourcing_candidates_json = CASE WHEN ? THEN ? ELSE sourcing_candidates_json END,
+            sourcing_status = ?,
+            error_msg = CASE WHEN sourcing_status = 'failed' THEN NULL ELSE error_msg END,
             updated_at = datetime('now')
         WHERE item_id = ?
       `)
-      .run(supplierShopId, supplierShopId && is1688OfferId(offerId) ? offerId : null, source1688Price, itemId);
+      .run(supplierShopId, supplierShopId && is1688OfferId(offerId) ? offerId : null, source1688Price,
+        persistCandidates ? 1 : 0, persistCandidates ? candidates === null ? null : JSON.stringify(candidates) : null,
+        supplierShopId === null ? 'no_supplier' : 'matched', itemId);
+  }
+
+  recordItemSourcingResult(itemId: string, result:
+    | { status: 'matched'; shop: SupplierShopInput; price: number | null; offerId?: string; candidates?: unknown }
+    | { status: 'no_supplier'; candidates?: unknown }
+    | { status: 'failed'; error: string },
+  ): void {
+    this.withTransaction(() => {
+      if (!this.db.prepare('SELECT 1 FROM candidate_items WHERE item_id = ?').get(itemId)) {
+        throw new Error(`CandidateItem not found: ${itemId}`);
+      }
+      if (result.status === 'failed') {
+        this.db.prepare(`
+          UPDATE candidate_items SET sourcing_status = 'failed', error_msg = ?, updated_at = datetime('now')
+          WHERE item_id = ? AND sourcing_status <> 'matched'
+        `).run(result.error, itemId);
+      } else if (result.status === 'matched') {
+        this.upsertSupplierShop(result.shop);
+        this.updateItemSourcing(itemId, result.shop.shop_id, result.price, result.offerId, result.candidates);
+      } else {
+        const candidates = Array.isArray(result.candidates) && result.candidates.length === 0 ? null : result.candidates ?? null;
+        this.updateItemSourcing(itemId, null, null, undefined, candidates);
+      }
+    });
   }
 
   updateItemEnrichDecision(
@@ -1459,16 +1641,51 @@ export class TaskStore {
     estimatedMargin: number | null,
     errorMsg?: string | null,
   ): void {
-    this.db
-      .prepare(`
-        UPDATE candidate_items
-        SET filter_decision = ?,
-            estimated_margin = ?,
-            error_msg = COALESCE(?, error_msg),
-            updated_at = datetime('now')
-        WHERE item_id = ?
-      `)
-      .run(decision, estimatedMargin, errorMsg ?? null, itemId);
+    this.prepareEnrichDecision().run(decision, estimatedMargin, errorMsg ?? null, itemId);
+  }
+
+  evaluateAndApplyEnrichDecisions<T extends { decisions: readonly EnrichDecisionWrite[] }>(evaluate: () => T | null): T | null {
+    return this.withTransaction(() => {
+      const result = evaluate();
+      if (result) this.writeEnrichDecisions(result.decisions);
+      return result;
+    });
+  }
+
+  applyEnrichDecisions(decisions: readonly EnrichDecisionWrite[]): void {
+    if (!decisions.length) return;
+    this.withTransaction(() => this.writeEnrichDecisions(decisions));
+  }
+
+  private writeEnrichDecisions(decisions: readonly EnrichDecisionWrite[]): void {
+    const update = this.prepareEnrichDecision();
+    for (const { item_id, decision, estimated_margin, reason, selected_supplier } of decisions) {
+      if (selected_supplier) {
+        const shop = 'shop' in selected_supplier ? selected_supplier.shop : {
+          shop_id: selected_supplier.shop_id, shop_name: selected_supplier.shop_name,
+          shop_url: selected_supplier.shop_url, supports_dropshipping: selected_supplier.supports_dropshipping,
+          repeat_buyer_rate: selected_supplier.repeat_buyer_rate, rating_score: selected_supplier.rating_score,
+        };
+        this.upsertSupplierShop(shop);
+        this.db.prepare(`UPDATE candidate_items SET supplier_shop_id = ?, source_1688_offer_id = ?,
+          source_1688_price = ?, sourcing_status = 'matched' WHERE item_id = ?`)
+          .run(shop.shop_id,
+            is1688OfferId(selected_supplier.offer_id) ? selected_supplier.offer_id : null,
+            'shop' in selected_supplier ? selected_supplier.price : selected_supplier.unit_price, item_id);
+      }
+      update.run(decision, estimated_margin, reason ?? null, item_id);
+    }
+  }
+
+  private prepareEnrichDecision() {
+    return this.db.prepare(`
+      UPDATE candidate_items
+      SET filter_decision = ?,
+          estimated_margin = ?,
+          error_msg = COALESCE(?, error_msg),
+          updated_at = datetime('now')
+      WHERE item_id = ?
+    `);
   }
 
   // ===========================================================================
@@ -1570,13 +1787,34 @@ export class TaskStore {
       )) LIMIT 1`).get(targetShopId, sourceId);
   }
 
+  listPendingDraftAttempts(jobId: string): MatchedOfferEntry[] {
+    return this.db.prepare('SELECT shop_id, source_ids FROM draft_attempts WHERE job_id=? AND receipt IS NULL ORDER BY shop_id')
+      .all(jobId).map(row => ({ shopId: String(row.shop_id), sourceIds: JSON.parse(String(row.source_ids)) }));
+  }
+
   beginMatchedDraft(jobId: string, shopId: string, targetShopId: string, sourceIds: string[]): void {
+    this.beginMatchedDraftBatch(jobId, targetShopId, [{ shopId, sourceIds }]);
+  }
+
+  beginMatchedDraftBatch(jobId: string, targetShopId: string, entries: readonly MatchedOfferEntry[]): void {
     this.withTransaction(() => {
-      if (this.isShopAlreadyPublishedOrDrafted(shopId)) throw new Error('供货店铺已处理或有导入待核对');
-      if (!sourceIds.length || new Set(sourceIds).size !== sourceIds.length || !sourceIds.every(is1688OfferId) ||
-          sourceIds.some(id => this.isOfferCopyBlocked(targetShopId, id))) throw new Error('来源商品已复制或提交待核对');
-      this.db.prepare('INSERT INTO draft_attempts(job_id,shop_id,target_shop_id,source_ids) VALUES(?,?,?,?)')
-        .run(jobId, shopId, targetShopId, JSON.stringify(sourceIds));
+      const shops = new Set<string>();
+      const sources = new Set<string>();
+      for (const { shopId, sourceIds } of entries) {
+        if (shops.has(shopId)) throw new Error(`重复供货店铺 ${shopId}`);
+        shops.add(shopId);
+        if (this.isShopAlreadyPublishedOrDrafted(shopId) || this.draftAttempt(jobId, shopId)) {
+          throw new MatchedDraftPreSubmitConflictError('shop', shopId);
+        }
+        if (!sourceIds.length) throw new Error(`供货店铺 ${shopId} 缺少来源商品`);
+        for (const id of sourceIds) {
+          if (!is1688OfferId(id) || sources.has(id)) throw new Error(`来源商品 ID 无效或重复：${id}`);
+          sources.add(id);
+          if (this.isOfferCopyBlocked(targetShopId, id)) throw new MatchedDraftPreSubmitConflictError('source', id);
+        }
+      }
+      const insert = this.db.prepare('INSERT INTO draft_attempts(job_id,shop_id,target_shop_id,source_ids) VALUES(?,?,?,?)');
+      for (const { shopId, sourceIds } of entries) insert.run(jobId, shopId, targetShopId, JSON.stringify(sourceIds));
     });
   }
 
@@ -1912,6 +2150,7 @@ export class TaskStore {
     const index = job.pipeline.findIndex(step => step.module === 'M1_Discover');
     if (index < 0 || index >= job.current_step) return;
     const summary = this.latestDiscoverySummary(job.job_id);
+    if (summary?.accepted_partial === true) return;
     if (typeof summary?.target_count !== 'number' || typeof summary.discovered_count !== 'number' ||
         summary.discovered_count === 0 || summary.discovered_count >= summary.target_count) return;
     if (this.db.prepare(`SELECT 1 FROM draft_attempts WHERE job_id=? UNION ALL
@@ -1921,6 +2160,15 @@ export class TaskStore {
 
   currentStage(job: JobRecord): StageRunRequest | null {
     return job.status === 'running' ? this.stageAtCurrentStep(job) : null;
+  }
+
+  private admitStageHandoff(jobId: string, previousModule: StageRunRequest['module'], publishEnabled?: boolean): void {
+    const job = this.getJob(jobId)!;
+    const next = this.currentStage(job);
+    if (next && stageDevice(previousModule) !== stageDevice(next.module) &&
+        !this.canRunStageNow({ ...job, status: 'queued' }, next, publishEnabled)) {
+      this.updateJobStatus(jobId, 'queued');
+    }
   }
 
   private stageAtCurrentStep(job: JobRecord): StageRunRequest | null {
@@ -2057,6 +2305,7 @@ export class TaskStore {
         this.updateJobStatus(result.job_id, emptyDiscovery || nextStep >= job.pipeline.length ? 'done' : 'running',
           { current_step: nextStep });
       }
+      this.admitStageHandoff(job.job_id, stage.module, result.publish_enabled);
       if (notify && job.source === 'integration') {
         this.notify(result);
       }
@@ -2084,30 +2333,27 @@ export class TaskStore {
   }
 
   listRecoverableStages(publishEnabled: boolean): Array<Pick<StageRunRequest, 'job_id' | 'module' | 'step_index'>> {
-    const active = this.db.prepare("SELECT * FROM jobs WHERE status IN ('running', 'queued') ORDER BY rowid").all() as unknown as JobRow[];
-    const runningJobId = active.find(row => row.status === 'running')?.job_id;
+    const active = this.db.prepare("SELECT * FROM jobs WHERE status IN ('running', 'queued') ORDER BY created_at, rowid").all() as unknown as JobRow[];
     return active.flatMap(row => {
       const job = this.mapJobRow(row);
       const stage = this.stageAtCurrentStep(job);
       if (!stage || (!publishEnabled && stage.module === 'M5b_Publish')) return [];
       const { job_id, module, step_index } = stage;
       const candidate = { job_id, module, step_index };
-      const device = stageDevice(module);
-      const blockedByPausedDevice = Boolean(device && this.pausedDeviceJob(device, job_id));
+      const canRun = this.canRunStageNow(job, stage, publishEnabled);
       const execution = this.executionAtStage(job_id, step_index, module);
       if (execution) {
         if (execution.transitioned_at !== null) return [];
         if (execution.result_json !== null) return [candidate];
-        return execution.claimed_at === null && !blockedByPausedDevice ? [candidate] : [];
+        return execution.claimed_at === null && canRun ? [candidate] : [];
       }
-      if (blockedByPausedDevice) return [];
-      if (job.status === 'queued' && runningJobId && runningJobId !== job_id) return [];
+      if (!canRun) return [];
       const latest = this.db.prepare(`
         SELECT step_index, status FROM job_step_logs WHERE job_id = ? ORDER BY id DESC LIMIT 1
       `).get(job_id);
       if (latest?.step_index === step_index) return latest.status === 'resumed' ? [candidate] : [];
       if (module === 'M5b_Publish') return [candidate];
-      if (step_index === 0 && !latest && job.status === 'queued') return [candidate];
+      if (step_index === 0 && !latest) return [candidate];
       if (latest?.step_index !== step_index - 1 || latest.status !== 'done') return [];
       const previousModule = job.pipeline[step_index - 1].module;
       const previous = this.executionAtStage(job_id, step_index - 1, previousModule);
@@ -2184,6 +2430,7 @@ export class TaskStore {
       }
 
       this.updateJobStatus(jobId, status, { current_step: currentStep, error_msg: errorMsg });
+      if (action === 'continue') this.admitStageHandoff(jobId, stage.module, publishEnabled);
       const committed = this.getJob(jobId)!;
       this.db.prepare("UPDATE stage_executions SET transitioned_at = datetime('now'), transition_json = ? WHERE execution_id = ?")
         .run(JSON.stringify({ action, reason, job: committed }), transition.execution_id);
@@ -2210,6 +2457,7 @@ export class TaskStore {
     moduleName: StageRunRequest['module'],
     overrideParams?: Record<string, unknown>,
     orchestration?: { stepIndex?: number; callbackUrl?: string },
+    publishEnabled = true,
   ): StageDispatch {
     return this.withTransaction(() => {
       const job = this.getJob(jobId);
@@ -2225,6 +2473,13 @@ export class TaskStore {
       if (orchestration) {
         if (orchestration.stepIndex !== undefined && orchestration.stepIndex !== stepIndex) throw new Error('任务阶段已失效');
         const existing = this.executionAtStage(jobId, stepIndex, moduleName);
+        if (existing && existing.result_json === null && !this.canRunStageNow(job, undefined, publishEnabled)) {
+          const device = stageDevice(moduleName);
+          if (device) return {
+            job_id: jobId, step_index: stepIndex, module: moduleName,
+            params: job.pipeline[stepIndex]?.params ?? {}, blocked_by_device: device,
+          };
+        }
         if (existing) return {
           job_id: jobId, step_index: stepIndex, module: moduleName, params: job.pipeline[stepIndex]?.params ?? {},
           execution_id: Number(existing.execution_id), claimed: existing.claimed_at !== null,
@@ -2241,6 +2496,7 @@ export class TaskStore {
         }
       }
 
+      const dispatchStage = { job_id: jobId, step_index: stepIndex, module: moduleName, params: job.pipeline[stepIndex]?.params ?? {} };
       if (moduleName === 'M5b_Publish') {
         const batches = this.listJobPublishBatches(jobId);
         if (job.publish_policy === 'draft_only' || !batches.some(b => b.confirmed_at)) {
@@ -2251,7 +2507,7 @@ export class TaskStore {
           throw new Error('任务阶段已失效');
         }
         const device = stageDevice('M5b_Publish');
-        if (device && this.pausedDeviceJob(device, jobId)) {
+        if (device && !this.canRunStageNow(job, dispatchStage, publishEnabled)) {
           this.updateJobStatus(jobId, 'queued', { current_step: stepIndex });
           return { job_id: jobId, step_index: stepIndex, module: 'M5b_Publish', params: {}, blocked_by_device: device };
         }
@@ -2265,7 +2521,7 @@ export class TaskStore {
       if (orchestration && stepIndex !== job.current_step) throw new Error('任务阶段已失效');
 
       const device = stageDevice(moduleName);
-      if (device && this.pausedDeviceJob(device, jobId)) {
+      if (device && !this.canRunStageNow(job, dispatchStage, publishEnabled)) {
         this.updateJobStatus(jobId, 'queued', { current_step: stepIndex });
         return {
           job_id: jobId, step_index: stepIndex, module: moduleName,

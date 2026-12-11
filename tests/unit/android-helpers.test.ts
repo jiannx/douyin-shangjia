@@ -4,7 +4,6 @@ import path from 'node:path';
 import sharp from 'sharp';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  computeCropBox,
   computeScrollGesture,
   hasProductLogo,
   normalizeCardTitle,
@@ -63,7 +62,7 @@ describe('Android M1 list helpers', () => {
     });
   });
 
-  it('checks the product crop without sending the full device screenshot', async () => {
+  it('checks the product photo in the supplied detail screenshot', async () => {
     const image = await sharp({ create: { width: 1024, height: 768, channels: 3, background: '#ffffff' } })
       .png().toBuffer();
     const ask = vi.fn<Parameters<typeof hasProductLogo>[1]>();
@@ -77,47 +76,5 @@ describe('Android M1 list helpers', () => {
     expect(options).toEqual({ screenshotIncluded: false, domIncluded: false });
     const encoded = query.images[0].url.replace(/^data:image\/jpeg;base64,/, '');
     expect((await sharp(Buffer.from(encoded, 'base64')).metadata())).toMatchObject({ width: 768, height: 576 });
-  });
-
-  it('validates crop boxes for scale alignment, min dimensions, and unclipped list boundaries', () => {
-    const shotSize = { width: 720, height: 1600 };
-    const imageSize = { width: 1440, height: 3200 };
-
-    expect(
-      computeCropBox({ left: 360, top: 560, width: 340, height: 360 }, shotSize, imageSize, {
-        requireUnclipped: true,
-      }),
-    ).toEqual({ left: 720, top: 1120, width: 680, height: 720 });
-
-    // Clipped under sticky search/filter header on list page (real HiPanda regression case)
-    expect(
-      computeCropBox({ left: 32, top: 595, width: 670, height: 555 }, imageSize, imageSize, {
-        requireUnclipped: true,
-      }),
-    ).toBeNull();
-
-    // Clipped near bottom navigation bar
-    expect(
-      computeCropBox({ left: 360, top: 1200, width: 340, height: 390 }, shotSize, imageSize, {
-        requireUnclipped: true,
-      }),
-    ).toBeNull();
-
-    // Extreme aspect ratio
-    expect(
-      computeCropBox({ left: 20, top: 300, width: 680, height: 120 }, shotSize, imageSize, {
-        requireUnclipped: true,
-      }),
-    ).toBeNull();
-
-    // Scale drift > 2%
-    expect(
-      computeCropBox({ left: 100, top: 300, width: 200, height: 200 }, { width: 720, height: 1500 }, imageSize),
-    ).toBeNull();
-
-    // Too small (< 100px)
-    expect(
-      computeCropBox({ left: 100, top: 300, width: 40, height: 40 }, shotSize, imageSize),
-    ).toBeNull();
   });
 });

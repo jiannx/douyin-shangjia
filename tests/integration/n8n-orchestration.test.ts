@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
@@ -29,7 +30,7 @@ async function startServer(
     externalWebhookClients?: ExternalWebhookClient[];
   } = {},
 ) {
-  const store = new TaskStore(opts.dbPath ?? ':memory:');
+  const store = opts.dbPath ? TaskStore.openWorker(opts.dbPath, 'mock') : new TaskStore(':memory:');
   const runner = new DeviceRunner(store, executor);
   const app = createApp(store, runner, {
     token: testAuth,
@@ -88,6 +89,82 @@ describe('L0: n8n workflow contract lint', () => {
 });
 
 describe('L1 & L2: Worker atomic API, callback retry, and Dashboard n8n triggers', () => {
+  it('runs Android and Chrome independently and queues a handoff to an occupied device', async () => {
+    const ctx = await startServer();
+    cleanups.push(ctx.close);
+    const post = (route: string, body: unknown) => fetch(`${ctx.baseUrl}/api${route}`, {
+      method: 'POST', headers: jsonHeaders(), body: JSON.stringify(body),
+    });
+    const pipeline = [{ module: 'M1_Discover', params: {} }, { module: 'M3_Sourcing', params: {} }];
+    const chrome = 'job_12345678-0000-4000-8000-000000000001';
+    const android = 'job_12345678-0000-4000-8000-000000000002';
+    for (const id of [chrome, android]) expect((await post('/jobs', { job_id: id, keyword: '并行', pipeline })).status).toBe(201);
+    const run = async (id: string, step: number) => {
+      const response = await post(`/stages/${pipeline[step].module}`, { job_id: id, step_index: step, orchestrated: true, sync: true });
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const transition = async (id: string, result: Record<string, unknown>, action: string) => {
+      const { step_index, module, execution_id } = result;
+      const response = await post(`/jobs/${id}/transition`, { step_index, module, execution_id, action });
+      expect(response.status).toBe(200);
+      return (await response.json()).job;
+    };
+    expect(await transition(chrome, await run(chrome, 0), 'continue')).toMatchObject({ status: 'running' });
+    const [androidResult, chromeResult] = await Promise.all([run(android, 0), run(chrome, 1)]);
+    expect(await transition(android, androidResult, 'continue')).toMatchObject({ status: 'queued', current_step: 1 });
+    expect(ctx.store.listRecoverableStages(true)).toEqual([{ job_id: chrome, module: 'M3_Sourcing', step_index: 1 }]);
+    expect(await transition(chrome, chromeResult, 'done')).toMatchObject({ status: 'done' });
+    expect(ctx.store.listRecoverableStages(true)).toEqual([{ job_id: android, module: 'M3_Sourcing', step_index: 1 }]);
+    expect(await transition(android, await run(android, 1), 'done')).toMatchObject({ status: 'done' });
+  });
+
+  it.each(['M1_Discover', 'M2_PriceCheck', 'M3_Sourcing', 'M4_Enrich', 'M5a_Draft'] as const)(
+    'recovers interrupted %s claims at startup and preserves draft reconciliation',
+    async module => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stage-claim-'));
+      cleanups.push(async () => fs.rmSync(dir, { recursive: true, force: true }));
+      const dbPath = path.join(dir, 'worker.db');
+      const jobId = 'job_12345678-0000-4000-8000-000000000003';
+      const first = TaskStore.openWorker(dbPath, 'mock');
+      let executionId;
+      try {
+        first.createJob({ job_id: jobId, owner_id: 'test', raw_prompt: '', pipeline: [{ module, params: {} }] });
+        if (module === 'M5a_Draft') {
+          first.upsertSupplierShop({ shop_id: 'draft-shop', shop_url: 'https://draft-shop.1688.com' });
+          first.insertCandidateItem({ item_id: 'draft-item', job_id: jobId, douyin_title: 'test',
+            douyin_price: 100, douyin_sales: 20, image_path: 'image.png' });
+          first.updateItemSourcing('draft-item', 'draft-shop', 20);
+          first.updateItemEnrichDecision('draft-item', 'qualified', 0.8);
+        }
+        const stage = first.prepareAtomicStage(jobId, module, undefined, { stepIndex: 0 });
+        executionId = first.startStage(stage).attempt;
+        if (module === 'M5a_Draft') first.beginDraft(jobId, 'draft-shop', ['draft-source']);
+        expect(first.listRecoverableStages(true)).toEqual([]);
+      } finally {
+        first.close();
+      }
+      const draftTopProducts = vi.fn();
+      const restarted = await startServer(req => req.module === 'M5a_Draft' ?
+        createPipelineStageExecutor({
+          store: restarted.store,
+          mobile: { discoverDouyinItems: vi.fn(), searchPddByImage: vi.fn() },
+          web: { draftTopProducts, search1688ByImage: vi.fn(), verifyPublished: vi.fn(), publishDraftBatch: vi.fn() },
+        })(req) : mockStageExecutor(req), { dbPath });
+      cleanups.push(restarted.close);
+      const recovery = await fetch(`${restarted.baseUrl}/api/stage-recovery`, { headers: jsonHeaders() });
+      expect(await recovery.json()).toEqual({ stages: [{ job_id: jobId, module, step_index: 0 }] });
+      const response = await fetch(`${restarted.baseUrl}/api/stages/${module}`, {
+        method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ job_id: jobId, step_index: 0, orchestrated: true, sync: true }),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        execution_id: executionId, status: module === 'M5a_Draft' ? 'awaiting_reconciliation' : 'done',
+      });
+      expect(draftTopProducts).not.toHaveBeenCalled();
+    },
+  );
+
   const cleanups: Array<() => Promise<void>> = [];
 
   afterEach(async () => {
@@ -655,6 +732,211 @@ describe('L1 & L2: Worker atomic API, callback retry, and Dashboard n8n triggers
     });
   });
 
+  it('triggers stage webhook on confirm_job when running, skips trigger when queued, and recovers step 0 running jobs', async () => {
+    const calls: Array<{ url: string; payload: Record<string, unknown> }> = [];
+    let failNextTrigger = false;
+    const ctx = await startServer(mockStageExecutor, {
+      dashboardEnabled: true,
+      n8nTrigger: async (url, payload) => {
+        if (failNextTrigger) {
+          failNextTrigger = false;
+          throw new Error('n8n temporarily unreachable');
+        }
+        calls.push({ url, payload: payload as Record<string, unknown> });
+      },
+    });
+    cleanups.push(ctx.close);
+
+    const getHome = await fetch(`${ctx.baseUrl}/dashboard`);
+    const cookie = getHome.headers.get('set-cookie')?.split(';')[0] ?? '';
+    const token = cookie.slice('shangjia_operator='.length);
+    const ownerId = 'dashboard:' + createHash('sha256').update(token).digest('hex');
+
+    const postAction = (jobId: string, body: Record<string, string>) => fetch(`${ctx.baseUrl}/dashboard/jobs/${jobId}/action`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { Cookie: cookie, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(body),
+    });
+
+    ctx.store.createJob({
+      job_id: 'dash_confirm_run',
+      source: 'dashboard',
+      owner_id: ownerId,
+      raw_prompt: '夹克',
+      pipeline: [{ module: 'M1_Discover', params: { keyword: '夹克', limit: 3 } }],
+    });
+    const confirmRun = await postAction('dash_confirm_run', { action: 'confirm_job' });
+    expect(confirmRun.status).toBe(303);
+    expect(ctx.store.getJob('dash_confirm_run')?.status).toBe('running');
+    expect(calls).toEqual([{
+      url: `${mockN8nBase}/stage-m1-discover`,
+      payload: { job_id: 'dash_confirm_run', step_index: 0, params: { keyword: '夹克', limit: 3 } },
+    }]);
+
+    ctx.store.createJob({
+      job_id: 'dash_confirm_queued',
+      source: 'dashboard',
+      owner_id: ownerId,
+      raw_prompt: '衬衫',
+      pipeline: [{ module: 'M1_Discover', params: { keyword: '衬衫', limit: 2 } }],
+    });
+    const confirmQueued = await postAction('dash_confirm_queued', { action: 'confirm_job' });
+    expect(confirmQueued.status).toBe(303);
+    expect(ctx.store.getJob('dash_confirm_queued')?.status).toBe('queued');
+    expect(calls).toHaveLength(1);
+
+    ctx.store.updateJobStatus('dash_confirm_run', 'done');
+    ctx.store.updateJobStatus('dash_confirm_queued', 'cancelled');
+
+    ctx.store.createJob({
+      job_id: 'dash_confirm_recover',
+      source: 'dashboard',
+      owner_id: ownerId,
+      raw_prompt: '卫衣',
+      pipeline: [{ module: 'M1_Discover', params: { keyword: '卫衣', limit: 4 } }],
+    });
+    failNextTrigger = true;
+    const failedDispatch = await postAction('dash_confirm_recover', { action: 'confirm_job' });
+    expect(failedDispatch.status).toBe(502);
+    expect(ctx.store.getJob('dash_confirm_recover')?.status).toBe('running');
+
+    const recoveryRes = await fetch(`${ctx.baseUrl}/api/stage-recovery`, { headers: jsonHeaders() });
+    expect(recoveryRes.status).toBe(200);
+    expect(await recoveryRes.json()).toEqual({
+      stages: [{ job_id: 'dash_confirm_recover', module: 'M1_Discover', step_index: 0 }],
+    });
+  });
+
+  it('dequeues next ready job on cancel_job, skips M5b_Publish when publishEnabled is false, and recovers on trigger failure', async () => {
+    const calls: Array<{ url: string; payload: Record<string, unknown> }> = [];
+    let failNextTrigger = false;
+    const ctx = await startServer(mockStageExecutor, {
+      dashboardEnabled: true,
+      publishEnabled: false,
+      n8nTrigger: async (url, payload) => {
+        if (failNextTrigger) {
+          failNextTrigger = false;
+          throw new Error('n8n temporarily unreachable');
+        }
+        calls.push({ url, payload: payload as Record<string, unknown> });
+      },
+    });
+    cleanups.push(ctx.close);
+
+    const getHome = await fetch(`${ctx.baseUrl}/dashboard`);
+    const cookie = getHome.headers.get('set-cookie')?.split(';')[0] ?? '';
+    const token = cookie.slice('shangjia_operator='.length);
+    const ownerId = 'dashboard:' + createHash('sha256').update(token).digest('hex');
+
+    const postAction = (jobId: string, body: Record<string, string>) => fetch(`${ctx.baseUrl}/dashboard/jobs/${jobId}/action`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { Cookie: cookie, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(body),
+    });
+
+    ctx.store.createJob({
+      job_id: 'dash_paused_1',
+      source: 'dashboard',
+      owner_id: ownerId,
+      raw_prompt: '帽子',
+      pipeline: [{ module: 'M1_Discover', params: { keyword: '帽子', limit: 5 } }],
+    });
+    const pause1 = ctx.store.appendStepLog({
+      job_id: 'dash_paused_1',
+      step_index: 0,
+      module_name: 'M1_Discover',
+      status: 'paused_captcha',
+    });
+    ctx.store.updateJobStatus('dash_paused_1', 'paused_captcha', { current_step: 0 });
+
+    ctx.store.createJob({
+      job_id: 'dash_queued_m5b',
+      source: 'dashboard',
+      owner_id: ownerId,
+      raw_prompt: '待上架',
+      pipeline: [{ module: 'M5a_Draft', params: {} }],
+      publish_policy: 'manual_review',
+    });
+    ctx.store.upsertSupplierShop({ shop_id: 'sup_dequeue_skip', shop_url: 'https://sup-dequeue-skip.1688.com' });
+    ctx.store.createPublishBatch({
+      batch_id: 'batch_dequeue_skip',
+      job_id: 'dash_queued_m5b',
+      supplier_shop_id: 'sup_dequeue_skip',
+      draft_success_count: 1,
+      draft_failed_count: 0,
+      report_json: { erp: 'miaoshou', draft_ids: ['d-skip-1'] },
+    });
+    ctx.store.updatePublishBatchStatus('batch_dequeue_skip', 'confirmed', { confirmed_by: ownerId });
+    ctx.store.updateJobStatus('dash_queued_m5b', 'queued', { current_step: 1 });
+
+    ctx.store.createJob({
+      job_id: 'dash_queued_m1',
+      source: 'dashboard',
+      owner_id: ownerId,
+      raw_prompt: '围巾',
+      pipeline: [{ module: 'M1_Discover', params: { keyword: '围巾', limit: 3 } }],
+    });
+    ctx.store.updateJobStatus('dash_queued_m1', 'queued');
+
+    const cancel1 = await postAction('dash_paused_1', {
+      action: 'cancel_job',
+      step_index: '0',
+      pause_id: String(pause1),
+    });
+    expect(cancel1.status).toBe(303);
+    expect(ctx.store.getJob('dash_paused_1')?.status).toBe('cancelled');
+    expect(ctx.store.getJob('dash_queued_m5b')?.status).toBe('queued');
+    expect(ctx.store.getJob('dash_queued_m1')?.status).toBe('running');
+    expect(calls).toEqual([{
+      url: `${mockN8nBase}/stage-m1-discover`,
+      payload: { job_id: 'dash_queued_m1', step_index: 0, params: { keyword: '围巾', limit: 3 } },
+    }]);
+
+    // When n8n is momentarily unreachable on dequeue, cancellation still commits and recovery picks up the running job.
+    ctx.store.updateJobStatus('dash_queued_m1', 'done');
+    ctx.store.createJob({
+      job_id: 'dash_paused_2',
+      source: 'dashboard',
+      owner_id: ownerId,
+      raw_prompt: '风衣',
+      pipeline: [{ module: 'M1_Discover', params: { keyword: '风衣', limit: 5 } }],
+    });
+    const pause2 = ctx.store.appendStepLog({
+      job_id: 'dash_paused_2',
+      step_index: 0,
+      module_name: 'M1_Discover',
+      status: 'paused_captcha',
+    });
+    ctx.store.updateJobStatus('dash_paused_2', 'paused_captcha', { current_step: 0 });
+
+    ctx.store.createJob({
+      job_id: 'dash_queued_recover',
+      source: 'dashboard',
+      owner_id: ownerId,
+      raw_prompt: '毛衣',
+      pipeline: [{ module: 'M1_Discover', params: { keyword: '毛衣', limit: 2 } }],
+    });
+    ctx.store.updateJobStatus('dash_queued_recover', 'queued');
+
+    failNextTrigger = true;
+    const cancel2 = await postAction('dash_paused_2', {
+      action: 'cancel_job',
+      step_index: '0',
+      pause_id: String(pause2),
+    });
+    expect(cancel2.status).toBe(303);
+    expect(ctx.store.getJob('dash_paused_2')?.status).toBe('cancelled');
+    expect(ctx.store.getJob('dash_queued_recover')?.status).toBe('running');
+
+    const recoveryRes = await fetch(`${ctx.baseUrl}/api/stage-recovery`, { headers: jsonHeaders() });
+    expect(recoveryRes.status).toBe(200);
+    expect(await recoveryRes.json()).toEqual({
+      stages: [{ job_id: 'dash_queued_recover', module: 'M1_Discover', step_index: 0 }],
+    });
+  });
+
   it('isolates paused device scenes, runs ready stages on the other device, and resumes idempotently', async () => {
     const captureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'n8n-device-pause-'));
     cleanups.push(async () => fs.rmSync(captureDir, { recursive: true, force: true }));
@@ -1002,6 +1284,10 @@ describe('L1 & L2: Worker atomic API, callback retry, and Dashboard n8n triggers
       jobId: job2, batchId: 'batch_retry_1', draftIds: ['r1'], targetShopId: 'shop-target-1',
     }]);
 
+    expect((await post(`/jobs/${job2}/transition`, {
+      step_index: stepIdx, module: 'M5b_Publish', execution_id: retryRun.execution_id, action: 'done',
+    })).status).toBe(200);
+
     // 3. Scope drift (added draft + runtime target shop change + unapproved batch) blocks submission and requires re-confirmation.
     submitted.length = 0;
     const job3 = 'job_a3333333-3333-4333-8333-000000000003';
@@ -1325,6 +1611,8 @@ describe('L1 & L2: Worker atomic API, callback retry, and Dashboard n8n triggers
       { module: 'M4_Enrich' as const, params: {} },
       { module: 'M5a_Draft' as const, params: { erp: 'doudian', copy_mode: 'matched_offers' } },
     ];
+    vi.stubEnv('DOUDIAN_PUBLISH_MERGE_BATCHES', 'false');
+    cleanups.push(async () => { vi.unstubAllEnvs(); });
     const batchA = `${jobId}_shop_sup_a`;
     const batchB = `${jobId}_shop_sup_b`;
     const submitCalls: Array<{ batchId: string; draftIds: string[] }> = [];
@@ -1478,6 +1766,8 @@ describe('L1 & L2: Worker atomic API, callback retry, and Dashboard n8n triggers
       { module: 'M4_Enrich' as const, params: {} },
       { module: 'M5a_Draft' as const, params: { erp: 'doudian', copy_mode: 'matched_offers' } },
     ];
+    vi.stubEnv('DOUDIAN_PUBLISH_MERGE_BATCHES', 'false');
+    cleanups.push(async () => { vi.unstubAllEnvs(); });
     const batchA = `${jobId}_shop_sup_1`;
     const batchB = `${jobId}_shop_sup_2`;
     const submitCalls: string[] = [];

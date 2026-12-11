@@ -15,7 +15,7 @@ export type ItemEvidence = ItemEvidenceData & {
 };
 
 const safeId = /^[a-z\d_-]{1,120}$/i;
-const safeImage = /^[a-z\d_-]+\.png$/i;
+const safeImage = /^[a-z\d_-]+\.(?:png|jpe?g)$/i;
 
 function evidencePath(root: string, jobId: string, itemId: string, kind: ItemEvidenceKind): string {
   if (!safeId.test(jobId) || !safeId.test(itemId)) throw new Error('Invalid item evidence ID');
@@ -24,7 +24,7 @@ function evidencePath(root: string, jobId: string, itemId: string, kind: ItemEvi
 
 export async function writeItemEvidence(root: string, jobId: string, itemId: string,
   data: ItemEvidenceData & { acceptance?: boolean },
-  screenshots: readonly { image: Buffer; label: string }[],
+  screenshots: readonly { image: Buffer; label: string; ext?: 'png' | 'jpg' }[],
 ): Promise<void> {
   const manifest = evidencePath(root, jobId, itemId, data.kind);
   const directory = path.dirname(manifest);
@@ -32,7 +32,7 @@ export async function writeItemEvidence(root: string, jobId: string, itemId: str
   await mkdir(directory, { recursive: true });
   if (await realpath(directory) !== path.join(await realpath(root), jobId)) throw new Error('Invalid item evidence directory');
   const previous = await readItemEvidence(root, jobId, itemId, data.kind);
-  const images = screenshots.map(({ label }, index) => ({ label, file: `${data.kind}_${itemId}_${revision}_${index}.png` }));
+  const images = screenshots.map(({ label, ext = 'png' }, index) => ({ label, file: `${data.kind}_${itemId}_${revision}_${index}.${ext}` }));
   const temporary = manifest + '.' + revision;
   try {
     for (const [index, screenshot] of screenshots.entries()) {

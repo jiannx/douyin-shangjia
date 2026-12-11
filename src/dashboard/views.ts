@@ -1,3 +1,4 @@
+import type { ExecutionMode } from '../domain/execution-mode.js';
 import { is1688OfferId } from '../domain/sourcing-1688.js';
 import type { PublishPolicy } from '../domain/publish-policy.js';
 import { stageDeviceLabel } from '../domain/stage-device.js';
@@ -8,6 +9,7 @@ import { describeDouyinDiscovery } from '../domain/discovery-progress.js';
 import type { TaskStore } from '../store/task-store.js';
 import type { ItemEvidence } from '../store/item-evidence.js';
 import { ANDROID_SCREEN_ASLEEP_MESSAGE } from '../runner/stage-adapters.js';
+import type { BrowserAuthSite, BrowserAuthStatus } from '../domain/browser-auth.js';
 import type { CandidateItemRecord, JobRecord, JobStatus, StageName } from '../types.js';
 
 export const statuses: ReadonlyArray<[JobStatus, string, string]> = [
@@ -44,6 +46,7 @@ const summaryLabels: Record<string, string> = {
   keyword: '关键词', target_count: '首轮目标', discovered_count: '通过首轮筛选',
   logo_rejected_count: '因 Logo 剔除', search_retries: '搜索重试次数', stop_reason: '停止原因',
   total_items: '候选数', sourced_count: '图搜匹配数', qualified: '达标数', checked_count: '参与比价数',
+  fallback_checked_count: '缺少货源价补采数', qualified_checked_count: '达标商品补采数', skipped_count: '未采集拼多多报价数',
   matched_floor_price_count: '取得底价', draft_success_count: '草稿数', draft_failed_count: '未入草稿箱数',
   copy_off_shelf_count: '已复制为下架商品数', copy_failed_count: '复制失败数',
   published_products: '已核验上架数', message: '说明', detail: '详情',
@@ -60,6 +63,7 @@ const stopReasons: Record<string, string> = {
   search_interrupted: '搜索中断',
   rate_limited: '视觉模型 API 限流',
   model_payment_required: '视觉模型 API 计费异常',
+  missing_deferred_price_evidence: '供货店铺历史变化，需补采拼多多报价',
 };
 
 const actionableStatuses = new Set<JobStatus>([
@@ -72,7 +76,11 @@ const stageName = (name: string) => modules[name as StageName] ?? name;
 const detailUrl = (id: string) => '/dashboard/jobs/' + encodeURIComponent(id);
 const titleFor = (job: JobRecord) => String(job.pipeline.find(step => step.module === 'M1_Discover')?.params.keyword ?? job.raw_prompt);
 const hidden = (name: string, value: unknown) => `<input type="hidden" name="${name}" value="${e(value)}">`;
-const environmentLabel = (mock: boolean) => `当前环境：${mock ? '模拟运行' : '真机运行'}`;
+const environmentLabels: Record<ExecutionMode, string> = {
+  mock: '当前环境：模拟运行',
+  'web-live': '当前环境：网页实跑（预制图，无手机）',
+  live: '当前环境：真机运行',
+};
 const badge = (status: JobStatus) => {
   const [, label, tone] = statuses.find(([value]) => status === value) ?? ['', status, 'secondary'];
   return `<span class="badge text-bg-${tone === 'warning' ? 'warning' : tone}">${e(label)}</span>`;
@@ -161,7 +169,7 @@ function itemEvidence(item: CandidateItemRecord, entries: ItemEvidence[], link: 
       <img width="320" height="${portrait ? 710 : 240}" loading="lazy" alt="" src="${url}"></a><figcaption>${e(label)}</figcaption>
   </figure>`;
   const figures = [
-    figure(`${link}/image/item/${itemId}`, '抖音商品主图'),
+    figure(`${link}/image/item/${itemId}`, '抖音图搜用图'),
     ...(item.douyin_detail_screenshot_path ? [figure(douyinDetailImageUrl(link, item), '抖音手机原始截图', true)] : []),
     ...entries.flatMap(entry => entry.images.map(image =>
       figure(`${link}/evidence/${entry.kind}/${itemId}/${encodeURIComponent(image.file)}`, image.label))),
@@ -219,7 +227,8 @@ function table(label: string, headers: string[], rows: string[]) {
 
 export function listPage(options: {
   jobs: JobRecord[]; status?: JobStatus; offset: number; pageSize: number; more: boolean;
-  mock: boolean; publishEnabled: boolean; requestId: string; error?: string; values?: Record<string, unknown>;
+  executionMode?: ExecutionMode;
+  mock: boolean; publishEnabled: boolean; requestId: string; error?: string; values?: Record<string, unknown>; browserAuth?: BrowserAuthStatus;
 }) {
   const url = (offset: number) => '/dashboard?' + new URLSearchParams({
     ...(options.status && { status: options.status }), offset: String(offset),
@@ -250,39 +259,22 @@ export function listPage(options: {
       <td class="text-nowrap">${time(job.updated_at)}</td>
     </tr>`;
   });
+  const authBox = options.browserAuth ? browserAuthBox(options.browserAuth) : '';
   return page('任务列表', `
     <div class="page-heading">
       <h1>选品任务</h1>
       <div class="d-flex gap-2 flex-wrap">
-        <span class="mode">${environmentLabel(options.mock)}</span>
+        <button hidden type="button" class="btn btn-primary" id="open-create" aria-haspopup="dialog">新建选品任务</button>
+        <span class="mode">${environmentLabels[options.executionMode ?? (options.mock ? 'mock' : 'live')]}</span>
       </div>
     </div>
     <div class="list-layout">
-      <section class="panel queue-panel" aria-labelledby="list-title">
-        <div class="panel-header">
-          <h2 id="list-title">任务列表</h2>
-          <search>
-            <form method="get" action="/dashboard" aria-label="筛选任务" class="d-flex gap-2 align-items-center">
-              <label for="status" class="visually-hidden">任务状态</label>
-              <select id="status" name="status" class="form-select form-select-sm">
-                <option value="">全部状态</option>
-                ${statuses.map(([status, label]) => `<option value="${status}"${status === options.status ? ' selected' : ''}>${label}</option>`).join('')}
-              </select>
-              <button type="submit" class="btn btn-sm btn-outline-secondary text-nowrap">筛选</button>
-            </form>
-          </search>
+      ${authBox}
+      <section class="panel create-panel" id="create-panel"${options.error ? ' data-show-error' : ''}>
+        <div class="panel-header"><h2 id="create-title">新建选品任务</h2>
+          <button hidden type="button" class="btn btn-outline-secondary" data-close-create>关闭</button>
         </div>
-        <div data-auto-refresh="queue">
-        ${rows.length ? table('任务', ['任务', '状态', '当前阶段', '来源', '更新时间'], rows)
-          : '<p class="empty mb-0">暂无符合条件的任务。可调整状态筛选，或创建选品任务。</p>'}
-        ${options.offset || options.more ? `<nav class="page-links" aria-label="任务分页">
-          ${options.offset ? `<a class="btn btn-sm btn-outline-secondary" href="${e(url(Math.max(0, options.offset - options.pageSize)))}">上一页</a>` : ''}
-          ${options.more ? `<a class="btn btn-sm btn-outline-secondary" href="${e(url(options.offset + options.pageSize))}">下一页</a>` : ''}
-        </nav>` : ''}
-        </div>
-      </section>
-      <section class="panel create-panel" aria-labelledby="create-title">
-        <h2 id="create-title">新建选品任务</h2>
+        <div class="create-body">
         ${alert(options.error)}
         <form method="post" action="/dashboard/jobs" aria-labelledby="create-title" data-create-job-form data-submit-lock>
           ${hidden('request_id', options.requestId)}
@@ -321,7 +313,7 @@ export function listPage(options: {
               </div>
             </div>
           </fieldset>
-          <fieldset class="mb-3" aria-describedby="step-help">
+          <fieldset class="mb-3">
             <legend class="form-label">执行步骤</legend>
             <div class="form-check">
               <input class="form-check-input" type="checkbox" id="discover" checked disabled>
@@ -330,29 +322,85 @@ export function listPage(options: {
             ${checkbox('price_check', '拼多多比价')}
             ${checkbox('sourcing', '1688 图搜')}
             ${checkbox('enrich', '核算毛利')}
+            <details class="step-settings" data-step-settings="enrich" open>
+              <summary>毛利设置</summary>
+              <div class="field" data-margin-field>
+                <label class="form-label" for="margin">最低预估毛利率</label>
+                <div class="input-group">
+                  <input class="form-control" id="margin" type="number" inputmode="decimal" name="margin" min="0" max="100" step="0.1" enterkeyhint="done" value="${value('margin', 35)}" data-error="margin-error">
+                  <span class="input-group-text">%</span>
+                </div>
+                <div id="margin-error" class="error-msg">请填写 0 至 100 之间的数值。</div>
+              </div>
+            </details>
             ${checkbox('draft', '复制到抖店草稿箱')}
-            <div class="form-text" id="step-help">毛利核算需要 1688 图搜，复制草稿需要毛利核算。</div>
+            <details class="step-settings" data-step-settings="draft" open>
+              <summary>草稿复制与上架</summary>
+              <fieldset class="mb-3" data-copy-settings>
+                <legend class="form-label">复制方式</legend>
+                <div class="form-check"><input class="form-check-input" type="radio" id="copy-shop-top" name="copy_mode" value="shop_top_offers"${options.values?.copy_mode !== 'matched_offers' ? ' checked' : ''}><label class="form-check-label" for="copy-shop-top">供货店销量前 N 款</label></div>
+                <div class="form-check"><input class="form-check-input" type="radio" id="copy-matched" name="copy_mode" value="matched_offers"${options.values?.copy_mode === 'matched_offers' ? ' checked' : ''}><label class="form-check-label" for="copy-matched">仅复制匹配到的 1688 商品</label></div>
+              </fieldset>
+              <div class="field mb-3" data-top-n-field><label class="form-label" for="top-n">每家供货店复制数量（N）</label>
+                <input class="form-control" id="top-n" type="number" name="top_n" min="1" max="100" step="1" value="${value('top_n', 30)}" data-error="top-n-error">
+                <div id="top-n-error" class="error-msg">请填写 1 至 100 之间的整数。</div></div>
+              <h3 class="h6">上架策略</h3>
+              <fieldset data-publish-policy>
+                <legend class="visually-hidden">上架策略</legend>
+                ${Object.entries(publishPolicyLabels).map(([policy, label]) => `<div class="form-check">
+                  <input class="form-check-input" type="radio" id="publish-${policy}" name="publish_policy" value="${policy}"${chosenPolicy === policy ? ' checked' : ''}${policy !== 'draft_only' && !options.publishEnabled ? ' disabled' : ''}>
+                  <label class="form-check-label" for="publish-${policy}">${e(policy === 'manual_review' && options.mock ? '人工审批后模拟上架' : policy === 'auto' && options.mock ? '自动模拟上架' : label)}</label>
+                </div>`).join('')}
+                ${options.publishEnabled ? '' : '<div class="form-text">当前环境仅支持保留草稿。</div>'}
+              </fieldset>
+            </details>
           </fieldset>
-          <fieldset class="mb-3" data-publish-policy>
-            <legend class="form-label">上架策略</legend>
-            ${Object.entries(publishPolicyLabels).map(([policy, label]) => `<div class="form-check">
-              <input class="form-check-input" type="radio" id="publish-${policy}" name="publish_policy" value="${policy}"${chosenPolicy === policy ? ' checked' : ''}${policy !== 'draft_only' && !options.publishEnabled ? ' disabled' : ''}>
-              <label class="form-check-label" for="publish-${policy}">${e(policy === 'manual_review' && options.mock ? '人工审批后模拟上架' : policy === 'auto' && options.mock ? '自动模拟上架' : label)}</label>
-            </div>`).join('')}
-            ${options.publishEnabled ? '' : '<div class="form-text">当前环境仅支持保留草稿。</div>'}
-          </fieldset>
-          <div class="field mb-3" data-margin-field>
-            <label class="form-label" for="margin">最低预估毛利率</label>
-            <div class="input-group">
-              <input class="form-control" id="margin" type="number" inputmode="decimal" name="margin" min="0" max="100" step="0.1" enterkeyhint="done" value="${value('margin', 35)}" data-error="margin-error">
-              <span class="input-group-text">%</span>
-            </div>
-            <div id="margin-error" class="error-msg">请填写 0 至 100 之间的数值。</div>
-          </div>
+          <div hidden data-create-gate><p role="status" class="mb-2"></p><button type="button" class="btn btn-outline-primary" data-check-login>去检查登录</button></div>
           <button class="btn btn-primary w-100" type="submit">创建任务并执行</button>
         </form>
+        </div>
+      </section>
+      <section class="panel queue-panel" aria-labelledby="list-title">
+        <div class="panel-header">
+          <h2 id="list-title">任务列表</h2>
+          <search>
+            <form method="get" action="/dashboard" aria-label="筛选任务" class="d-flex gap-2 align-items-center">
+              <label for="status" class="visually-hidden">任务状态</label>
+              <select id="status" name="status" class="form-select form-select-sm">
+                <option value="">全部状态</option>
+                ${statuses.map(([status, label]) => `<option value="${status}"${status === options.status ? ' selected' : ''}>${label}</option>`).join('')}
+              </select>
+              <button type="submit" class="btn btn-sm btn-outline-secondary text-nowrap">筛选</button>
+              ${options.status ? '<a class="text-nowrap" href="/dashboard">清除筛选</a>' : ''}
+            </form>
+          </search>
+        </div>
+        <div data-auto-refresh="queue">
+        ${rows.length ? table('任务', ['任务', '状态', '当前阶段', '来源', '更新时间'], rows)
+          : options.status ? '<p class="empty mb-0">当前状态下没有任务。</p>' : '<p class="empty mb-0">本页暂无任务。</p>'}
+        ${options.offset || options.more ? `<nav class="page-links" aria-label="任务分页">
+          ${options.offset ? `<a class="btn btn-sm btn-outline-secondary" href="${e(url(Math.max(0, options.offset - options.pageSize)))}">上一页</a>` : ''}
+          ${options.more ? `<a class="btn btn-sm btn-outline-secondary" href="${e(url(options.offset + options.pageSize))}">下一页</a>` : ''}
+        </nav>` : ''}
+        </div>
       </section>
     </div>`);
+}
+
+function browserAuthBox(status: BrowserAuthStatus, jobId?: string): string {
+  const site: BrowserAuthSite[] = ['1688', 'doudian'];
+  const badges = site.map(key => {
+    const entry = status.sites[key];
+    const label = entry?.label ?? key;
+    return `<div class="d-flex align-items-center gap-2"><span>${e(label)}</span><span class="badge text-bg-${entry?.loggedIn ? 'success' : 'warning'}" data-logged-in="${entry?.loggedIn === true}" data-browser-auth-badge="${key}">${entry?.loggedIn ? '已登录' : '未登录'}</span><small class="text-body-secondary" data-browser-auth-reason="${key}">${e(entry?.reason ?? '')}</small></div>`;
+  }).join('');
+  const buttons = site.map(key => `<form method="post" action="/dashboard/browser-auth/open" data-open-browser-auth-form>
+    <input type="hidden" name="site" value="${key}">${jobId ? hidden('job_id', jobId) : ''}<input type="hidden" name="return_to" value="${jobId ? detailUrl(jobId) : '/dashboard'}">
+    <button class="btn btn-sm btn-outline-secondary" type="submit">打开 ${key === '1688' ? '1688' : '抖店'} 登录</button></form>`).join('');
+  return `<section class="border rounded p-3 mb-3" data-browser-connected="${status.browserConnected}" data-browser-auth-box aria-label="浏览器登录检查">
+    <div class="d-flex flex-wrap justify-content-between align-items-start gap-2"><div><h3 class="h6 mb-2">浏览器登录检查</h3><div class="d-flex flex-column gap-1" data-browser-auth-sites>${badges}</div></div>
+      <div class="d-flex gap-2 flex-wrap">${buttons}<button type="button" class="btn btn-sm btn-outline-primary" data-refresh-browser-auth>重新检测</button></div></div>
+  </section>`;
 }
 
 type Detail = NonNullable<ReturnType<TaskStore['describeJob']>>;
@@ -552,6 +600,18 @@ function actionForm(job: JobRecord, action: string, label: string, params: Recor
   </form>`;
 }
 
+function discoveryExtensionForm(job: JobRecord, reviewId: number) {
+  return `<form method="post" action="${detailUrl(job.job_id)}/action" aria-label="延长并继续选品" data-submit-lock>
+    ${hidden('action', 'extend_discovery')}${hidden('review_id', reviewId)}
+    <label class="form-label" for="discovery-extension">延长选品（分钟）</label>
+    <div class="d-flex flex-wrap gap-2 align-items-end">
+      <input class="form-control w-auto" id="discovery-extension" name="extra_minutes" type="number" inputmode="numeric"
+        min="1" max="${MAX_DISCOVERY_MINUTES}" step="1" value="${DEFAULT_DISCOVERY_MINUTES}" required>
+      <button type="submit" class="btn btn-outline-secondary">延长并继续选品</button>
+    </div>
+  </form>`;
+}
+
 function reconcileForms(data: Detail, errorShopId?: string, values?: Record<string, unknown>) {
   return data.draft_attempts.filter(attempt => !attempt.receipt).map(attempt => {
     const sourceIds = JSON.parse(String(attempt.source_ids)) as string[];
@@ -664,7 +724,7 @@ function availableActions(
   reconcilePublishErrorBatchId?: string,
   reconcilePublishValues?: Record<string, unknown>,
 ) {
-  const { job, steps, batches } = data;
+  const { job, steps, batches, items } = data;
   const latest = steps.at(-1);
   const action = (name: string, label: string, params?: Record<string, unknown>, secondary = false) =>
     actionForm(job, name, label, params, { secondary });
@@ -674,17 +734,19 @@ function availableActions(
     case 'queued':
       return batches.some(batch => batch.confirmed_at) ? '' : action('cancel_job', '取消排队', {}, true);
     case 'failed':
+      if (data.failure_id !== undefined && job.pipeline[job.current_step]?.module === 'M1_Discover' && items.length > 0) {
+        const partialLabel = job.current_step + 1 < job.pipeline.length
+          ? `按现有 ${items.length} 款继续后续阶段`
+          : `按现有 ${items.length} 款结束选品`;
+        const partial = action('proceed_partial_discovery', partialLabel, { review_id: data.failure_id });
+        if (data.discovery_progress && Date.now() >= data.discovery_progress.deadline_ms) {
+          return `<div class="d-flex flex-wrap align-items-end gap-3">${discoveryExtensionForm(job, data.failure_id)}${partial}</div>`;
+        }
+        return partial + action('retry_failed', '继续补足选品', { review_id: data.failure_id }, true);
+      }
       if (data.failure_id !== undefined && data.discovery_progress && Date.now() >= data.discovery_progress.deadline_ms &&
           (job.pipeline[job.current_step]?.module === 'M1_Discover' || data.retry_discovery)) {
-        return `<form method="post" action="${detailUrl(job.job_id)}/action" data-submit-lock>
-          ${hidden('action', 'extend_discovery')}${hidden('review_id', data.failure_id)}
-          <label class="form-label" for="discovery-extension">延长选品（分钟）</label>
-          <div class="d-flex flex-wrap gap-2">
-            <input class="form-control w-auto" id="discovery-extension" name="extra_minutes" type="number" inputmode="numeric"
-              min="1" max="${MAX_DISCOVERY_MINUTES}" step="1" value="${DEFAULT_DISCOVERY_MINUTES}" required>
-            <button type="submit" class="btn btn-primary">延长并继续选品</button>
-          </div>
-        </form>`;
+        return discoveryExtensionForm(job, data.failure_id);
       }
       return data.failure_id === undefined ? '' : action('retry_failed',
         data.retry_discovery ? '继续补足选品' : job.error_msg === ANDROID_SCREEN_ASLEEP_MESSAGE ? '已解锁，继续执行' : '已处理，继续执行',
@@ -761,12 +823,15 @@ function availableActions(
 export function detailPage(data: Detail, options: {
   canAct: boolean;
   publishEnabled: boolean;
+  executionMode?: ExecutionMode;
   mock: boolean;
   error?: string;
   reconcileErrorShopId?: string;
   reconcileValues?: Record<string, unknown>;
   reconcilePublishErrorBatchId?: string;
   reconcilePublishValues?: Record<string, unknown>;
+  continueValues?: Record<string, unknown>;
+  browserAuth?: BrowserAuthStatus;
   canOpen1688?: boolean;
   sourcingBrowserOpened?: boolean;
   evidence?: ReadonlyMap<string, ItemEvidence[]>;
@@ -793,13 +858,66 @@ export function detailPage(data: Detail, options: {
   const lastStep = (moduleName: StageName, status: string) =>
     [...steps].reverse().find(step => step.module_name === moduleName && step.status === status);
   const reason = job.error_msg ?? (job.status === 'paused_captcha' ? (latestSummary.message ?? '任务暂停，等待人工处理。') : '');
+  const doneModules = new Set(job.pipeline.map(step => step.module));
+  const canContinue = job.status === 'done' && job.current_step === job.pipeline.length && !doneModules.has('M5a_Draft');
+  const noQualifiedForDraft = doneModules.has('M4_Enrich') && !items.some(item => item.filter_decision === 'qualified');
+  const continuationHint = canContinue && items.length > 0 && !noQualifiedForDraft && !options.canAct
+    ? (job.source === 'integration' ? '该任务由外部入口发起，请由发起人在原入口操作。'
+      : job.owner_id === 'dashboard' ? '旧任务没有可核验的发起浏览器，可在此查看记录。' : '请在发起此任务的浏览器中操作。')
+    : '';
+  const continuationForm = canContinue && items.length > 0
+    ? noQualifiedForDraft
+      ? '<p class="small text-body-secondary mb-0">当前没有毛利达标商品，无法继续复制到抖店草稿箱。</p>'
+      : options.canAct ? (() => {
+        const values = options.continueValues ?? {};
+        const checked = (name: string) => values[name] === 'yes' || values[name] === true;
+        const completed = (name: 'price_check' | 'sourcing' | 'enrich' | 'draft', moduleName: StageName, label: string) => {
+          const alreadyDone = doneModules.has(moduleName);
+          const skippedPrice = name === 'price_check' && doneModules.has('M4_Enrich') && !doneModules.has('M2_PriceCheck');
+          const requiresEnrich = name === 'price_check' && doneModules.has('M3_Sourcing') ? ' data-requires-enrich="yes"' : '';
+          return `<div class="form-check"><input class="form-check-input" type="checkbox" id="continue-${name}" name="${name}" value="yes"${alreadyDone ? ' checked disabled' : skippedPrice ? ' disabled' : checked(name) ? ' checked' : ''}${requiresEnrich}>
+            <label class="form-check-label" for="continue-${name}">${e(label)}${alreadyDone ? '（已完成）' : skippedPrice ? '（已跳过）' : ''}</label></div>`;
+        };
+        const chosenPolicy: PublishPolicy = !options.publishEnabled ? 'draft_only'
+          : (values.publish_policy === 'auto' || values.publish_policy === 'manual_review' || values.publish_policy === 'draft_only')
+            ? values.publish_policy : job.publish_policy ?? 'draft_only';
+        const deferredPriceHint = doneModules.has('M3_Sourcing') && !doneModules.has('M2_PriceCheck') && !doneModules.has('M4_Enrich');
+        const chosenCopyMode = values.copy_mode === 'matched_offers' ? 'matched_offers' : 'shop_top_offers';
+        const continueTopN = values.top_n ?? 30;
+        return `<form method="post" action="${link}/continue" aria-labelledby="continue-title" data-continue-job-form data-submit-lock>
+        <h2 id="continue-title">继续执行后续阶段</h2>
+          <fieldset class="mb-3"${deferredPriceHint ? ' aria-describedby="continue-help"' : ''}><legend class="form-label">执行步骤</legend>
+            ${completed('price_check', 'M2_PriceCheck', '拼多多比价')}
+            ${completed('sourcing', 'M3_Sourcing', '1688 图搜')}
+            ${completed('enrich', 'M4_Enrich', '核算毛利')}
+            ${completed('draft', 'M5a_Draft', '复制到抖店草稿箱')}
+            ${deferredPriceHint ? '<div class="form-text" id="continue-help">1688 图搜后的拼多多比价会与毛利核算一并执行。</div>' : ''}
+          </fieldset>
+          ${!doneModules.has('M4_Enrich') ? `<div class="field mb-3" data-margin-field>
+            <label class="form-label" for="continue-margin">最低预估毛利率</label><div class="input-group">
+              <input class="form-control" id="continue-margin" type="number" inputmode="decimal" name="margin" min="0" max="100" step="0.1" value="${e(values.margin ?? 35)}" data-error="continue-margin-error">
+              <span class="input-group-text">%</span></div><div id="continue-margin-error" class="error-msg">请填写 0 至 100 之间的数值。</div></div>` : ''}
+          <fieldset class="mb-3" data-copy-settings><legend class="form-label">复制方式</legend>
+            <div class="form-check"><input class="form-check-input" type="radio" id="continue-copy-shop-top" name="copy_mode" value="shop_top_offers"${chosenCopyMode === 'shop_top_offers' ? ' checked' : ''}><label class="form-check-label" for="continue-copy-shop-top">供货店销量前 N 款</label></div>
+            <div class="form-check"><input class="form-check-input" type="radio" id="continue-copy-matched" name="copy_mode" value="matched_offers"${chosenCopyMode === 'matched_offers' ? ' checked' : ''}><label class="form-check-label" for="continue-copy-matched">仅复制匹配到的 1688 商品</label></div></fieldset>
+          <div class="field mb-3" data-top-n-field><label class="form-label" for="continue-top-n">每家供货店复制数量（N）</label><input class="form-control" id="continue-top-n" type="number" name="top_n" min="1" max="100" step="1" value="${e(continueTopN)}" data-error="continue-top-n-error"><div id="continue-top-n-error" class="error-msg">请填写 1 至 100 之间的整数。</div></div>
+          <fieldset class="mb-3" data-publish-policy><legend class="form-label">上架策略</legend>
+            ${Object.entries(publishPolicyLabels).map(([policy, label]) => `<div class="form-check"><input class="form-check-input" type="radio" id="continue-publish-${policy}" name="publish_policy" value="${policy}"${chosenPolicy === policy ? ' checked' : ''}${policy !== 'draft_only' && !options.publishEnabled ? ' disabled' : ''}>
+              <label class="form-check-label" for="continue-publish-${policy}">${e(policy === 'manual_review' && options.mock ? '人工审批后模拟上架' : policy === 'auto' && options.mock ? '自动模拟上架' : label)}</label></div>`).join('')}
+            ${options.publishEnabled ? '' : '<div class="form-text">当前环境仅支持保留草稿。</div>'}</fieldset>
+          <button class="btn btn-primary" type="submit">继续执行所选阶段</button></form>`;
+      })() : ''
+    : '';
+  const continuationAuth = options.browserAuth && options.canAct &&
+    ((canContinue && !noQualifiedForDraft && items.length > 0) || !!options.error)
+    ? browserAuthBox(options.browserAuth, job.job_id) : '';
   const discovery = [...steps].reverse().map(step => step.module_name === 'M1_Discover' ? parseRecord(step.summary_json) : {})
     .find(summary => typeof summary.target_count === 'number') ?? {};
   const copy = parseRecord(lastStep('M5a_Draft', 'done')?.summary_json);
   const discoveryNotice = typeof discovery.target_count === 'number' &&
     typeof discovery.discovered_count === 'number' &&
     discovery.discovered_count < discovery.target_count
-    ? describeDouyinDiscovery(discovery)
+    ? `${describeDouyinDiscovery(discovery) ?? ''}${discovery.accepted_partial === true ? '已人工确认按现有候选商品继续。' : ''}`
     : undefined;
   const knownCopyCount = report || typeof copy.draft_success_count === 'number' || batches.length > 0;
   const draftCount = report?.draft_success_count ?? copy.draft_success_count ?? batches.reduce((sum, batch) => sum + batch.draft_success_count, 0);
@@ -858,7 +976,7 @@ export function detailPage(data: Detail, options: {
     const shop = shops.find(shop => shop?.shop_id === item.supplier_shop_id);
     const offerId = item.source_1688_offer_id;
     return `<tr>
-      <th scope="row"><div class="product"><a href="${link}/image/item/${encodeURIComponent(item.item_id)}" target="_blank" rel="noopener" aria-label="打开商品主图">
+      <th scope="row"><div class="product"><a href="${link}/image/item/${encodeURIComponent(item.item_id)}" target="_blank" rel="noopener" aria-label="打开图搜用图">
         <img width="48" height="48" loading="lazy" src="${link}/image/item/${encodeURIComponent(item.item_id)}" alt=""></a>
         <div>${productLink(douyinProductUrl(item.douyin_item_id), item.douyin_title)}
           <div class="small">${item.douyin_detail_screenshot_path
@@ -910,7 +1028,7 @@ export function detailPage(data: Detail, options: {
     <div class="page-heading">
       <div class="d-flex gap-3 align-items-center flex-wrap"><h1>${e(title)}</h1><span data-auto-refresh="status" role="status">${badge(job.status)}</span></div>
       <div class="d-flex gap-2 flex-wrap align-items-center">
-        <span class="mode">${environmentLabel(options.mock)}</span>
+        <span class="mode">${environmentLabels[options.executionMode ?? (options.mock ? 'mock' : 'live')]}</span>
         <a class="btn btn-outline-secondary" href="${link}">刷新状态</a>
       </div>
     </div>
@@ -935,6 +1053,9 @@ export function detailPage(data: Detail, options: {
       ${!options.canAct && (actionableStatuses.has(job.status) || data.failure_id !== undefined) ? `<p class="text-body-secondary mb-2">${job.source === 'integration'
         ? '该任务由外部入口发起，请由发起人在原入口操作。'
         : job.owner_id === 'dashboard' ? '旧任务没有可核验的发起浏览器，可在此查看记录。' : '请在发起此任务的浏览器中操作。'}</p>` : ''}
+      ${continuationHint ? `<p class="text-body-secondary mb-2">${e(continuationHint)}</p>` : ''}
+      ${continuationAuth}
+      ${continuationForm ? `<div class="mt-3">${continuationForm}</div>` : ''}
       ${options.canOpen1688 && options.sourcingBrowserOpened ? '<p role="status">已在 Worker 使用的 Chrome 中打开 1688。请在 Worker 所在电脑的这个 Chrome 窗口登录或完成验证。</p>' : ''}
       ${actions || sourcingBrowser ? `<div class="actions">${actions}${sourcingBrowser}</div>` : ''}
       <details class="parameters"><summary>执行参数</summary>
@@ -943,6 +1064,15 @@ export function detailPage(data: Detail, options: {
     </section>
     ${discoveryPanel(data)}
     <div class="detail-records" data-auto-refresh="records">
+    <nav class="record-links" aria-label="任务详情目录">
+      ${report ? '<a href="#draft-report-title">草稿汇总</a>' : ''}
+      ${itemRows.length ? '<a href="#products-title">候选商品</a>' : ''}
+      ${evidenceItems ? '<a href="#evidence-title">链接与截图</a>' : ''}
+      ${copyRows.length ? '<a href="#copy-title">复制回执</a>' : ''}
+      ${batchRows.length ? '<a href="#batch-title">铺货批次</a>' : ''}
+      ${data.publish_report ? '<a href="#publish-report-title">上架结果</a>' : ''}
+      <a href="#logs-title">阶段记录</a>
+    </nav>
     ${report ? `<section class="panel" aria-labelledby="draft-report-title"><h2 class="section-title" id="draft-report-title">草稿汇总报告</h2>
       <dl class="metadata">
         <div><dt>供货店铺</dt><dd>${e(report.shop_names.join('、') || '—')}</dd></div>

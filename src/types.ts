@@ -89,6 +89,8 @@ export interface CreateJobInput {
   publish_policy?: PublishPolicy;
 }
 
+export type SourcingStatus = 'pending' | 'matched' | 'no_supplier' | 'failed';
+
 export interface CandidateItemRecord {
   item_id: string;
   job_id: string;
@@ -101,8 +103,10 @@ export interface CandidateItemRecord {
   pdd_raw_prices_json: string | null;
   pdd_floor_price: number | null;
   supplier_shop_id: string | null;
+  sourcing_candidates_json: string | null;
   source_1688_offer_id: string | null;
   source_1688_price: number | null;
+  sourcing_status: SourcingStatus;
   estimated_margin: number | null;
   filter_decision: ItemFilterDecision;
   error_msg: string | null;

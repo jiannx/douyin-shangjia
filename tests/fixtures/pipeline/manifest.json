@@ -1,0 +1,12 @@
+{
+  "items": [
+    {
+      "title": "纯棉圆领短袖 T 恤",
+      "price": 99,
+      "sales": 120,
+      "hero_image": "sample-hero.png",
+      "keywords": ["男装", "T恤"],
+      "pdd_candidates": [{ "title": "纯棉圆领短袖 T 恤", "price": 42 }]
+    }
+  ]
+}

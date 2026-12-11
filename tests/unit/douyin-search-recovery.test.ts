@@ -1,16 +1,19 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import sharp from 'sharp';
 import { MidsceneAndroidAdapter } from '../../src/adapters/midscene-android-adapter.js';
+import { createVisionHttpClient } from '../../src/adapters/vision-http.js';
+import { createPipelineStageExecutor } from '../../src/runner/real-stage-executor.js';
+import { TaskStore } from '../../src/store/task-store.js';
 
 const device = vi.hoisted(() => ({
-  launch: vi.fn(), aiQuery: vi.fn(), aiAsk: vi.fn(), aiTap: vi.fn(), aiLocate: vi.fn(), aiBoolean: vi.fn(),
-  getUIContext: vi.fn(), destroy: vi.fn(), adb: vi.fn(),
+  launch: vi.fn(), aiQuery: vi.fn(), aiAsk: vi.fn(), aiAct: vi.fn(), aiTap: vi.fn(), aiLocate: vi.fn(), aiBoolean: vi.fn(),
+  getUIContext: vi.fn(), destroy: vi.fn(), adb: vi.fn(), connected: [{ udid: 'test-device' }] as { udid: string }[],
 }));
 vi.mock('@midscene/android', () => ({
-  getConnectedDevicesWithDetails: async () => [{ udid: 'test-device' }],
+  getConnectedDevicesWithDetails: async () => device.connected,
   agentFromAdbDevice: async () => device,
 }));
 vi.mock('node:child_process', async importOriginal => {
@@ -26,17 +29,42 @@ let keyguardShowing: boolean;
 let respondToWake: boolean;
 let pddPhotoPermission: boolean;
 
-async function discover(deadlineMs?: number) {
-  const promise = new MidsceneAndroidAdapter(folder).discoverDouyinItems({ ...input, deadlineMs });
-  // Attach the rejection handler before running the virtual timers.
-  const settled = promise.then(value => ({ value }), error => ({ error }));
-  await vi.advanceTimersByTimeAsync(20_000);
-  return settled;
+async function setupDetailDiscovery(detail: Record<string, unknown>, screenshot: Buffer) {
+  let onDetail = false;
+  const defaultAdb = device.adb.getMockImplementation()!;
+  device.adb.mockImplementation(async (command: string, args: string[]) => {
+    const request = args.join(' ');
+    if (request.includes('screencap')) return { stdout: screenshot };
+    if (request.includes('wm size')) return { stdout: Buffer.from('Physical size: 1080x2160') };
+    if (request.includes('input tap')) onDetail = true;
+    if (request.includes('input keyevent 4')) onDetail = false;
+    if (request.includes('mCurrentFocus')) {
+      return { stdout: Buffer.from(`com.ss.android.ugc.aweme/.${onDetail ? 'ProductDetailActivity' : 'SearchResultActivity'}`) };
+    }
+    return defaultAdb(command, args);
+  });
+  device.getUIContext.mockResolvedValue({ shotSize: { width: 400, height: 800 } });
+  device.aiLocate.mockResolvedValue({ center: [200, 400] });
+  device.aiQuery.mockResolvedValue({ state: 'products', endOfResults: true, cards: [{ title: '测试商品' }] });
+  device.aiAsk.mockResolvedValue(detail);
+  return () => device.adb.mock.calls.filter(([, args]) => args.join(' ').includes('screencap')).length;
+}
+
+async function discover(deadlineMs?: number, limit = input.limit) {
+  const promise = new MidsceneAndroidAdapter(folder).discoverDouyinItems({ ...input, limit, deadlineMs });
+  let completed = false;
+  void promise.then(() => { completed = true; }, () => { completed = true; });
+  await vi.waitUntil(async () => {
+    await vi.advanceTimersByTimeAsync(2000);
+    return completed;
+  }, { interval: 20, timeout: deadlineMs ? 60_000 : 10_000 });
+  return promise.then(value => ({ value }), error => ({ error }));
 }
 
 describe('抖音搜索异常恢复', () => {
   beforeEach(async () => {
     vi.resetAllMocks();
+    device.connected = [{ udid: 'test-device' }];
     powerState = 'Awake';
     keyguardShowing = false;
     respondToWake = true;
@@ -58,6 +86,23 @@ describe('抖音搜索异常恢复', () => {
       const response = request.includes('mCurrentFocus') ? 'com.ss.android.ugc.aweme/.SearchResultActivity' : '';
       return { stdout: Buffer.from(response) };
     });
+  });
+
+  it('自动选择唯一已连接设备，并拒绝零台或多台设备', async () => {
+    device.connected = [];
+    await expect(new MidsceneAndroidAdapter(folder).discoverDouyinItems(input))
+      .rejects.toThrow('未检测到已连接的 Android 真机，请检查 adb devices');
+
+    device.connected = [{ udid: 'only-phone' }];
+    device.aiQuery.mockResolvedValue({ state: 'no_results' });
+    const pending = new MidsceneAndroidAdapter(folder).discoverDouyinItems(input);
+    await vi.advanceTimersByTimeAsync(20_000);
+    await expect(pending).resolves.toMatchObject({ stopReason: 'no_results' });
+    expect(device.adb.mock.calls.some(([, args]) => args[0] === '-s' && args[1] === 'only-phone')).toBe(true);
+
+    device.connected = [{ udid: 'phone-a' }, { udid: 'phone-b' }];
+    await expect(new MidsceneAndroidAdapter(folder).discoverDouyinItems(input))
+      .rejects.toThrow(/phone-a、phone-b.*ANDROID_DEVICE_ID.*避免误操作其他手机/);
   });
 
   it('自动唤醒未锁屏的设备并继续抖音选品', async () => {
@@ -103,6 +148,7 @@ describe('抖音搜索异常恢复', () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     vi.useRealTimers();
     await rm(folder, { recursive: true, force: true });
@@ -116,15 +162,14 @@ describe('抖音搜索异常恢复', () => {
     expect(device.aiTap).not.toHaveBeenCalled();
   });
 
-  it('本地 OCR 无法读取截图时，本轮回退视觉模型', async () => {
+  it('无法抓取 OCR 截图时，回退视觉模型且延迟启动 OCR', async () => {
     const openOcr = vi.fn(() => ({ read: vi.fn(), close: vi.fn() }));
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     device.aiQuery.mockResolvedValue({ state: 'no_results' });
     const pending = new MidsceneAndroidAdapter(folder, undefined, false, openOcr).discoverDouyinItems(input);
     await vi.advanceTimersByTimeAsync(20_000);
-    await expect(pending).resolves.toMatchObject({ stopReason: 'no_results' });
-    expect(openOcr).toHaveBeenCalledTimes(1);
-    expect(openOcr.mock.results[0].value.close).toHaveBeenCalled();
+    await expect(pending).resolves.toMatchObject({ stopReason: 'no_results', metrics: { capture_count: 1, ocr_calls: 0 } });
+    expect(openOcr).not.toHaveBeenCalled();
     expect(device.aiQuery).toHaveBeenCalledTimes(1);
     expect(warning).toHaveBeenCalled();
   });
@@ -172,22 +217,201 @@ describe('抖音搜索异常恢复', () => {
     expect(device.aiTap).not.toHaveBeenCalled();
   });
 
+  it('可读详情覆盖误报登录状态，且不调用二次确认', async () => {
+    const screenshot = await sharp({ create: { width: 400, height: 800, channels: 3, background: 'white' } }).png().toBuffer();
+    setupDetailDiscovery({ title: '测试商品', priceText: '¥139', salesCount: 69, hasBlockingPopup: false,
+      blockingState: 'login_required' }, screenshot);
+    device.aiBoolean.mockResolvedValue(false);
+    const result = await discover();
+    expect(result).toMatchObject({ value: { stopReason: 'target_reached', items: [{ title: '测试商品', price: 139, sales: 69 }] } });
+    // This single boolean call is the existing product-logo check; no blocking confirmation was made.
+    expect(device.aiBoolean).toHaveBeenCalledTimes(1);
+    expect(device.aiBoolean.mock.calls[0][0].prompt).not.toContain('登录页或登录弹窗');
+  });
+
+  it('不因旧的详情或视觉调用次数上限提前停止，直到总时限', async () => {
+    const screenshot = await sharp({ create: { width: 400, height: 800, channels: 3, background: 'white' } }).png().toBuffer();
+    let onDetail = false;
+    let page = 0;
+    let title = '';
+    const defaultAdb = device.adb.getMockImplementation()!;
+    device.adb.mockImplementation(async (command: string, args: string[]) => {
+      const request = args.join(' ');
+      if (request.includes('screencap')) return { stdout: screenshot };
+      if (request.includes('input tap')) onDetail = true;
+      if (request.includes('input keyevent 4')) onDetail = false;
+      if (request.includes('mCurrentFocus')) return { stdout: Buffer.from(`com.ss.android.ugc.aweme/.${onDetail ? 'ProductDetailActivity' : 'SearchResultActivity'}`) };
+      if (request.includes('wm size')) return { stdout: Buffer.from('Physical size: 400x800') };
+      return defaultAdb(command, args);
+    });
+    device.getUIContext.mockResolvedValue({ shotSize: { width: 400, height: 800 } });
+    device.aiLocate.mockImplementation(async (prompt: string) => {
+      title = prompt.match(/「([^」]+)」/)?.[1] ?? '';
+      return { center: [200, 400] };
+    });
+    device.aiQuery.mockImplementation(async () => ({ state: 'products', endOfResults: false,
+      cards: [{ title: `新商品${++page}`, price: 20, salesCount: 50 }] }));
+    device.aiAsk.mockImplementation(async () => ({ title, priceText: '¥20', salesCount: 50 }));
+    device.aiBoolean.mockResolvedValue(true);
+
+    const result = await discover(Date.now() + 50_000);
+    expect(result).toMatchObject({ value: { stopReason: 'time_limit_reached', items: [] } });
+    const value = 'value' in result ? result.value : undefined;
+    expect(value?.metrics?.detail_opens).toBeGreaterThan(6);
+    expect(value?.metrics?.vlm_calls).toBeGreaterThan(20);
+    expect(value?.stopReason).not.toMatch(/search_limit|budget_exhausted/);
+  });
+
+  it('连续出现销量预筛淘汰的新卡片会重置停滞计数，之后重复页才停止', async () => {
+    const screenshot = await sharp({ create: { width: 400, height: 800, channels: 3, background: 'white' } }).png().toBuffer();
+    const defaultAdb = device.adb.getMockImplementation()!;
+    let page = 0;
+    device.adb.mockImplementation(async (command: string, args: string[]) => {
+      const request = args.join(' ');
+      if (request.includes('screencap')) return { stdout: screenshot };
+      if (request.includes('mCurrentFocus')) return { stdout: Buffer.from('com.ss.android.ugc.aweme/.SearchResultActivity') };
+      if (request.includes('wm size')) return { stdout: Buffer.from('Physical size: 400x800') };
+      return defaultAdb(command, args);
+    });
+    device.aiQuery.mockImplementation(async () => {
+      page += 1;
+      const title = page <= 8 ? `销量不符商品${page}` : '重复卡片';
+      return { state: 'products', endOfResults: false, cards: [{ title, price: 20, salesCount: 1 }] };
+    });
+
+    const result = await discover(Date.now() + 90_000);
+    expect(result).toMatchObject({ value: { stopReason: 'no_qualified_items', items: [] } });
+    const value = 'value' in result ? result.value : undefined;
+    expect(value?.metrics?.detail_opens).toBe(0);
+    expect(value?.metrics?.scrolls).toBe(13);
+  });
+
+  it('已有入选商品后连续五页没有新标题时以 search_exhausted 停止', async () => {
+    const screenshot = await sharp({ create: { width: 400, height: 800, channels: 3, background: 'white' } }).png().toBuffer();
+    let onDetail = false;
+    let page = 0;
+    const defaultAdb = device.adb.getMockImplementation()!;
+    device.adb.mockImplementation(async (command: string, args: string[]) => {
+      const request = args.join(' ');
+      if (request.includes('screencap')) return { stdout: screenshot };
+      if (request.includes('input tap')) onDetail = true;
+      if (request.includes('input keyevent 4')) onDetail = false;
+      if (request.includes('mCurrentFocus')) return { stdout: Buffer.from(`com.ss.android.ugc.aweme/.${onDetail ? 'ProductDetailActivity' : 'SearchResultActivity'}`) };
+      if (request.includes('wm size')) return { stdout: Buffer.from('Physical size: 400x800') };
+      return defaultAdb(command, args);
+    });
+    device.getUIContext.mockResolvedValue({ shotSize: { width: 400, height: 800 } });
+    device.aiLocate.mockResolvedValue({ center: [200, 400] });
+    device.aiQuery.mockImplementation(async () => {
+      page += 1;
+      return { state: 'products', endOfResults: false, cards: [{ title: '首款商品', price: 20, salesCount: 50 }] };
+    });
+    device.aiAsk.mockResolvedValue({ title: '首款商品', priceText: '¥20', salesCount: 50 });
+    device.aiBoolean.mockResolvedValue(false);
+
+    const result = await discover(Date.now() + 60_000, 2);
+    expect(result).toMatchObject({ value: { stopReason: 'search_exhausted', items: [{ title: '首款商品' }] } });
+    const value = 'value' in result ? result.value : undefined;
+    expect(value?.metrics?.scrolls).toBe(5);
+  });
+
+  it('将详情页 blockingState none 视为未阻断', async () => {
+    const screenshot = await sharp({ create: { width: 400, height: 800, channels: 3, background: 'white' } }).png().toBuffer();
+    setupDetailDiscovery({ title: '测试商品', priceText: '¥139', salesCount: 69, hasBlockingPopup: false,
+      blockingState: 'none' }, screenshot);
+    device.aiBoolean.mockResolvedValue(false);
+    expect(await discover()).toMatchObject({ value: { stopReason: 'target_reached', items: [{ title: '测试商品' }] } });
+    expect(device.aiBoolean).toHaveBeenCalledTimes(1);
+  });
+
+  it('无可读详情且登录二次确认否定时跳过商品', async () => {
+    const screenshot = await sharp({ create: { width: 400, height: 800, channels: 3, background: 'white' } }).png().toBuffer();
+    setupDetailDiscovery({ blockingState: 'login_required', hasBlockingPopup: false }, screenshot);
+    device.aiBoolean.mockResolvedValue(false);
+    const result = await discover();
+    expect(result).toMatchObject({ value: { items: [], stopReason: 'no_qualified_items', metrics: { unavailable_detail_count: 1 } } });
+    expect(device.aiBoolean.mock.calls[0][0]).toMatchObject({ prompt: expect.stringContaining('登录页或登录弹窗') });
+    expect(device.aiBoolean.mock.calls[0][0].images[0].url).toMatch(/^data:image\/jpeg;base64,/);
+  });
+
+  it('无可读详情且登录二次确认肯定时挂起并复用详情截图', async () => {
+    const screenshot = await sharp({ create: { width: 400, height: 800, channels: 3, background: 'white' } }).png().toBuffer();
+    const screencapCount = await setupDetailDiscovery({ blockingState: 'login_required', hasBlockingPopup: false }, screenshot);
+    device.aiBoolean.mockResolvedValue(true);
+    const result = await discover();
+    expect(result).toMatchObject({ error: { name: 'CaptchaDetectedError', reason: 'login_required' } });
+    expect(screencapCount()).toBe(1);
+    const files = await readdir(path.join(folder, input.jobId));
+    const blockedFile = files.find(file => file.startsWith('blocked_m1_'));
+    expect(blockedFile).toBeDefined();
+    expect(await readFile(path.join(folder, input.jobId, blockedFile!))).toEqual(screenshot);
+  });
+
+  it('搜索页登录二次确认否定后重试，肯定则挂起', async () => {
+    const screenshot = await sharp({ create: { width: 400, height: 800, channels: 3, background: 'white' } }).png().toBuffer();
+    const defaultAdb = device.adb.getMockImplementation()!;
+    device.adb.mockImplementation(async (command: string, args: string[]) => {
+      if (args.join(' ').includes('screencap')) return { stdout: screenshot };
+      return defaultAdb(command, args);
+    });
+    device.aiQuery.mockResolvedValueOnce({ state: 'login_required' }).mockResolvedValueOnce({
+      state: 'products', endOfResults: true, cards: [],
+    });
+    device.aiBoolean.mockResolvedValue(false);
+    expect(await discover()).toMatchObject({ value: { items: [], searchRetries: 1, stopReason: 'no_results' } });
+    expect(device.launch).toHaveBeenCalledTimes(2);
+
+    vi.resetAllMocks();
+    device.connected = [{ udid: 'test-device' }];
+    device.destroy.mockResolvedValue(undefined);
+    device.adb.mockImplementation(async (_command: string, args: string[]) => {
+      const request = args.join(' ');
+      if (request.includes('screencap')) return { stdout: screenshot };
+      if (request.includes('dumpsys power')) return { stdout: Buffer.from('mWakefulness=Awake') };
+      if (request.includes('dumpsys window policy')) return { stdout: Buffer.from('showing=false') };
+      if (request.includes('mCurrentFocus')) return { stdout: Buffer.from('com.ss.android.ugc.aweme/.SearchResultActivity') };
+      return { stdout: Buffer.from('') };
+    });
+    device.aiQuery.mockResolvedValue({ state: 'login_required' });
+    device.aiBoolean.mockResolvedValue(true);
+    expect(await discover()).toMatchObject({ error: { name: 'CaptchaDetectedError', reason: 'login_required' } });
+  });
+
   it('切换到商品标签，并区分全部筛掉与无搜索结果', async () => {
     device.aiQuery.mockResolvedValueOnce({ state: 'select_products' }).mockResolvedValueOnce({
       state: 'products', endOfResults: true, cards: [{ title: '销量过低的商品', price: 20, salesCount: 1 }],
     });
-    expect(await discover()).toMatchObject({ value: { items: [], stopReason: 'no_qualified_items', searchRetries: 0 } });
+    expect(await discover()).toMatchObject({ value: {
+      items: [], stopReason: 'no_qualified_items', searchRetries: 0, metrics: { rejected_sales_count: 1 },
+    } });
     expect(device.aiTap).toHaveBeenCalledTimes(1);
   });
 
-  it('视觉取价跳过仅有新人价的商品，并原样保存通过选品的取价截图', async () => {
+  it('相同屏幕方向复用尺寸，方向变化时重读且无需再次截屏', async () => {
+    const defaultAdb = device.adb.getMockImplementation()!;
+    device.adb.mockImplementation(async (command: string, args: string[]) => {
+      if (args.includes('size')) return { stdout: Buffer.from('Physical size: 1080x2160') };
+      return defaultAdb(command, args);
+    });
+    device.aiQuery.mockResolvedValue({ state: 'products', endOfResults: true,
+      cards: ['上衣 A', '上衣 B', '上衣 C'].map(title => ({ title })) });
+    device.getUIContext.mockResolvedValueOnce({ shotSize: { width: 540, height: 1080 } })
+      .mockResolvedValueOnce({ shotSize: { width: 540, height: 1080 } })
+      .mockResolvedValueOnce({ shotSize: { width: 1080, height: 540 } });
+    expect(await discover()).toMatchObject({ value: {
+      metrics: { capture_count: 0, unavailable_detail_count: 3, vlm_calls: 4 },
+    } });
+    expect(device.adb.mock.calls.filter(([, args]) => args.includes('size'))).toHaveLength(2);
+  });
+
+  it('视觉取价跳过仅有新人价的商品，并用完整取价截图作为图搜输入', async () => {
     const screen = (background: string) => sharp({
       create: { width: 400, height: 800, channels: 3, background },
     }).png().toBuffer();
-    const [grid, promo, regular, gallery] = await Promise.all(
-      ['white', 'pink', 'green', 'blue'].map(screen),
+    const [grid, promo, regular] = await Promise.all(
+      ['white', 'pink', 'green'].map(screen),
     );
-    const captures = [grid, promo, grid, regular, gallery];
+    const captures = [grid, promo, regular];
     let detail = false;
     const defaultAdb = device.adb.getMockImplementation()!;
     device.adb.mockImplementation(async (command: string, args: string[]) => {
@@ -202,13 +426,13 @@ describe('抖音搜索异常恢复', () => {
       return defaultAdb(command, args);
     });
     device.getUIContext.mockResolvedValue({ shotSize: { width: 400, height: 800 } });
-    device.aiLocate.mockResolvedValue({ center: [210, 400], rect: { left: 0, top: 180, width: 400, height: 380 } });
+    device.aiLocate.mockResolvedValue({ center: [210, 400] });
     device.aiBoolean.mockResolvedValue(false);
     device.aiQuery.mockResolvedValueOnce({ state: 'products', endOfResults: true, cards: [
       { title: '新人短袖', price: .01, salesCount: 50 }, { title: '普通短袖', price: 3.88, salesCount: 100 },
     ] });
     device.aiAsk.mockResolvedValueOnce(JSON.stringify({ title: '新人短袖', priceText: '新人价¥0.01起', salesCount: 50 }))
-      .mockResolvedValueOnce(JSON.stringify({ title: '普通短袖', priceText: '¥3.88起', salesCount: 100, hasGalleryTab: true }));
+      .mockResolvedValueOnce({ title: '普通短袖', priceText: '¥3.88起', salesCount: 100 });
 
     const pending = new MidsceneAndroidAdapter(folder).discoverDouyinItems(input);
     let completed = false;
@@ -221,9 +445,271 @@ describe('抖音搜索异常恢复', () => {
     expect(result).toMatchObject({ stopReason: 'target_reached', items: [{ title: '普通短袖', price: 3.88 }] });
     const [item] = result.items;
     expect(await readFile(item.detail_screenshot_path!)).toEqual(regular);
-    expect(await readFile(item.image_path)).not.toEqual(regular);
+    expect(item.image_path).toBe(item.detail_screenshot_path);
+    expect(await readFile(item.image_path)).toEqual(regular);
+    expect(device.aiLocate).toHaveBeenCalledTimes(2);
     expect(device.aiAsk.mock.calls[1][1]).toEqual({ screenshotIncluded: false, domIncluded: false });
     expect(device.aiBoolean).toHaveBeenCalledTimes(1);
+    expect(result.metrics).toMatchObject({ capture_count: 3, detail_opens: 2, vlm_calls: 6, rejected_price_count: 1 });
+  });
+
+  it('直连视觉等待限流恢复，重复商品 ID 被写库拒绝后继续补足目标', async () => {
+    vi.stubEnv('DOUYIN_RESOLVE_ITEM_ID', 'true');
+    const screenshot = await sharp({ create: { width: 1080, height: 2160, channels: 3, background: 'white' } })
+      .png().toBuffer();
+    const defaultAdb = device.adb.getMockImplementation()!;
+    let detail = false;
+    device.adb.mockImplementation(async (command: string, args: string[]) => {
+      const request = args.join(' ');
+      if (request.includes('screencap')) return { stdout: screenshot };
+      if (request.includes('wm size')) return { stdout: Buffer.from('Physical size: 1080x2160') };
+      if (request.includes('input tap')) detail = true;
+      if (request.includes('input keyevent 4')) detail = false;
+      if (request.includes('mCurrentFocus') && detail) {
+        return { stdout: Buffer.from('com.ss.android.ugc.aweme/.ProductDetailActivity') };
+      }
+      return defaultAdb(command, args);
+    });
+    device.getUIContext.mockResolvedValue({ shotSize: { width: 540, height: 1080 } });
+    device.aiLocate.mockResolvedValue({ center: [50, 100] });
+    const titles = ['第一款商品', '不同标题同一个商品', '另一个商品'];
+    device.aiQuery.mockResolvedValue({ state: 'products', endOfResults: true, cards: titles.map(title => ({ title })) });
+    const answers = titles.flatMap(title => [JSON.stringify({ title, priceText: '¥10', salesCount: 40 }), 'false']);
+    const requests: Array<{ prompt: string; image: string }> = [];
+    const request: typeof fetch = async (_url, init) => {
+      const [text, image] = JSON.parse(String(init?.body)).messages[1].content;
+      requests.push({ prompt: text.text, image: image.image_url.url });
+      if (requests.length === 1) return new Response('{"retryDelay":"31s"}', { status: 429 });
+      return Response.json({ choices: [{ message: { content: answers.shift() } }],
+        usage: { prompt_tokens: 10, completion_tokens: 3 } });
+    };
+    const client = createVisionHttpClient({
+      MIDSCENE_MODEL_BASE_URL: 'https://vision.example/v1', MIDSCENE_MODEL_API_KEY: 'test', MIDSCENE_MODEL_NAME: 'test',
+    }, request);
+    const adapter = new MidsceneAndroidAdapter(folder, undefined, false, undefined, client);
+    const id = vi.spyOn(adapter as unknown as { readDouyinProductId(): Promise<string> }, 'readDouyinProductId');
+    id.mockResolvedValueOnce('123').mockResolvedValueOnce('123').mockResolvedValueOnce('456');
+    const store = new TaskStore(':memory:');
+    try {
+      const stage = { job_id: input.jobId, step_index: 0, module: 'M1_Discover' as const, params: { limit: 2 } };
+      store.createJob({ job_id: input.jobId, source: 'integration', owner_id: 'test', raw_prompt: 'test', pipeline: [stage] });
+      const pending = createPipelineStageExecutor({ store, mobile: adapter, web: {
+        search1688ByImage: vi.fn(), draftTopProducts: vi.fn(), publishDraftBatch: vi.fn(), verifyPublished: vi.fn(),
+      } })(stage);
+      let completed = false;
+      void pending.then(() => { completed = true; }, () => { completed = true; });
+      await vi.waitUntil(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+        return completed;
+      }, { interval: 20, timeout: 5000 });
+      expect(await pending).toMatchObject({ status: 'done', summary: {
+        discovered_count: 2, rejected_duplicate_count: 1, capture_count: 3, ocr_calls: 0, detail_opens: 3,
+        vlm_calls: 11, vlm_prompt_tokens: 60, vlm_completion_tokens: 18, stop_reason: 'target_reached',
+      } });
+      expect(store.listJobItems(input.jobId).map(item => item.douyin_item_id)).toEqual(['123', '456']);
+      expect(device.adb.mock.calls.filter(([, args]) => args.includes('size'))).toHaveLength(1);
+      expect(requests[0]).toEqual(requests[1]);
+      expect(device.aiAsk).not.toHaveBeenCalled();
+      expect(device.aiBoolean).not.toHaveBeenCalled();
+      const dimensions = (url: string) => sharp(Buffer.from(url.split(',')[1], 'base64')).metadata();
+      expect(await dimensions(requests[1].image)).toMatchObject({ width: 1080, height: 2160 });
+      expect(await dimensions(requests[2].image)).toMatchObject({ width: 720, height: 1440 });
+    } finally {
+      store.close();
+    }
+  });
+
+  it('默认跳过 readDouyinProductId 并异步并发执行主图 Logo 核查', async () => {
+    const screenshot = await sharp({ create: { width: 1080, height: 2160, channels: 3, background: 'white' } })
+      .png().toBuffer();
+    const defaultAdb = device.adb.getMockImplementation()!;
+    let detail = false;
+    device.adb.mockImplementation(async (command: string, args: string[]) => {
+      const request = args.join(' ');
+      if (request.includes('screencap')) return { stdout: screenshot };
+      if (request.includes('wm size')) return { stdout: Buffer.from('Physical size: 1080x2160') };
+      if (request.includes('input tap')) detail = true;
+      if (request.includes('input keyevent 4')) detail = false;
+      if (request.includes('mCurrentFocus') && detail) {
+        return { stdout: Buffer.from('com.ss.android.ugc.aweme/.ProductDetailActivity') };
+      }
+      return defaultAdb(command, args);
+    });
+    device.getUIContext.mockResolvedValue({ shotSize: { width: 540, height: 1080 } });
+    device.aiLocate.mockResolvedValue({ center: [50, 100] });
+    const titles = ['无Logo商品甲', '带Logo商品乙', '无Logo商品丙'];
+    device.aiQuery.mockResolvedValue({ state: 'products', endOfResults: true, cards: titles.map(title => ({ title })) });
+    let detailIdx = 0;
+    let logoCallIdx = 0;
+    let logoInFlight = 0;
+    let maxLogoInFlight = 0;
+    const resolvers: Array<() => void> = [];
+    const request: typeof fetch = async (_url, init) => {
+      const [text] = JSON.parse(String(init?.body)).messages[1].content;
+      if (String(text.text).includes('品牌 Logo') || String(text.text).includes('商标')) {
+        const idx = logoCallIdx++;
+        logoInFlight += 1;
+        maxLogoInFlight = Math.max(maxLogoInFlight, logoInFlight);
+        await new Promise<void>(resolve => {
+          resolvers.push(resolve);
+          if (resolvers.length >= 2) resolvers.splice(0).forEach(fn => fn());
+        });
+        logoInFlight -= 1;
+        return Response.json({ choices: [{ message: { content: idx === 1 ? 'true' : 'false' } }],
+          usage: { prompt_tokens: 10, completion_tokens: 1 } });
+      }
+      const title = titles[detailIdx++]!;
+      return Response.json({ choices: [{ message: { content: JSON.stringify({ title, priceText: '¥50', salesCount: 100 }) } }],
+        usage: { prompt_tokens: 10, completion_tokens: 3 } });
+    };
+    const client = createVisionHttpClient({
+      MIDSCENE_MODEL_BASE_URL: 'https://vision.example/v1', MIDSCENE_MODEL_API_KEY: 'test', MIDSCENE_MODEL_NAME: 'test',
+    }, request);
+    const adapter = new MidsceneAndroidAdapter(folder, undefined, false, undefined, client);
+    const idSpy = vi.spyOn(adapter as unknown as { readDouyinProductId(): Promise<string> }, 'readDouyinProductId');
+    const pending = adapter.discoverDouyinItems({ ...input, limit: 2 });
+    let completed = false;
+    void pending.then(() => { completed = true; }, () => { completed = true; });
+    await vi.waitUntil(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+      if (logoCallIdx >= 2) resolvers.splice(0).forEach(fn => fn());
+      return completed;
+    }, { interval: 10, timeout: 5000 });
+    const result = await pending;
+    expect(result.stopReason).toBe('target_reached');
+    expect(result.items).toHaveLength(2);
+    expect(result.logoRejectedCount).toBe(1);
+    expect(idSpy).not.toHaveBeenCalled();
+    expect(maxLogoInFlight).toBeGreaterThanOrEqual(2);
+  });
+
+  it('floor_only 仅点击有效底价商品并保存所有报价与截图', async () => {
+    const source = Buffer.from('mock screenshot');
+    const sourcePath = path.join(folder, 'source.png');
+    await writeFile(sourcePath, source);
+    const defaultAdb = device.adb.getMockImplementation()!;
+    let detail = false;
+    device.adb.mockImplementation(async (command: string, args: string[]) => {
+      const request = args.join(' ');
+      if (request.includes('resolve-activity')) return { stdout: Buffer.from('com.xunmeng.pinduoduo/.MainActivity') };
+      if (request.includes('input tap')) detail = true;
+      if (request.includes('input keyevent 4')) detail = false;
+      if (request.includes('dumpsys activity top')) {
+        const [instance, route] = detail ? ['ab123', 'goods.html?goods_id=1025677109545'] : ['cd456', 'sjs_search_img.html'];
+        return { stdout: Buffer.from(`  ACTIVITY com.xunmeng.pinduoduo/.activity.NewPageActivity ${instance} pid=123\n    "url": "${route}",\n`) };
+      }
+      return defaultAdb(command, args);
+    });
+    const adapter = new MidsceneAndroidAdapter(folder);
+    const items: Array<{ title: string; price: number; goodsId?: string }> = [
+      { title: '配件', price: 1 }, { title: '引流商品', price: 19 }, { title: '底价商品', price: 20 },
+      { title: '同价商品', price: 20 }, { title: '其他商品', price: 50 },
+    ];
+    vi.spyOn(adapter as unknown as { submitPddAlbumPhoto(): Promise<boolean> }, 'submitPddAlbumPhoto').mockResolvedValue(true);
+    vi.spyOn(adapter as unknown as { readPddResult(): Promise<unknown> }, 'readPddResult').mockResolvedValue({
+      items, evidence: source, cards: items.map((quote, index) => ({
+        quote, tap: { left: index * 100, top: 0, width: 100, height: 100 },
+      })),
+    });
+    const pending = adapter.searchPddByImage({ jobId: 'floor', itemId: 'test', localImagePath: sourcePath,
+      link: { mode: 'floor_only', douyinPrice: 100, minPriceRatio: 0.2 } });
+    let completed = false;
+    void pending.then(() => { completed = true; }, () => { completed = true; });
+    await vi.waitUntil(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+      return completed;
+    });
+    const result = await pending;
+    expect(result.map(item => item.goodsId)).toEqual([undefined, undefined, '1025677109545', undefined, undefined]);
+    expect(device.adb.mock.calls.filter(([, args]) => args.includes('tap')).map(([, args]) => args.slice(-2))).toEqual([['250', '50']]);
+    const manifest = JSON.parse(await readFile(path.join(folder, 'floor', 'pdd_test.json'), 'utf8'));
+    expect(manifest.candidates).toEqual(result);
+    expect(manifest.images).toHaveLength(1);
+    expect(await readFile(path.join(folder, 'floor', manifest.images[0].file))).toEqual(source);
+  });
+
+  it('OCR 仅统计成功提取，跨 M2 任务复用并在关闭适配器时销毁', async () => {
+    const image = (background: string) => sharp({
+      create: { width: 400, height: 800, channels: 3, background },
+    }).png().toBuffer();
+    const [source, stale] = await Promise.all([image('white'), image('black')]);
+    const sourcePath = path.join(folder, 'source.png');
+    await writeFile(sourcePath, source);
+    const defaultAdb = device.adb.getMockImplementation()!;
+    const node = (attrs: string, children = '') =>
+      `<node package="com.xunmeng.pinduoduo" bounds="[0,0][100,100]" ${attrs}>${children}</node>`;
+    const resultBar = node('', node('', node('text="搜图片同款"')) +
+      node('class="androidx.recyclerview.widget.RecyclerView"', node('class="android.widget.ImageView"')));
+    const card = node('clickable="true"', node('', node(
+      '', node('class="android.widget.TextView" text="格子半身裙" content-desc="格子半身裙"'),
+    ) + node('', node('', node('text="¥"') + node('text="35.08"') + node('text="已拼79件"')))));
+    let pddCaptures = 0;
+    let pdd = false;
+    device.adb.mockImplementation(async (command: string, args: string[]) => {
+      const request = args.join(' ');
+      if (request.includes('screencap')) return { stdout: pdd && ++pddCaptures <= 2 ? stale : source };
+      if (request.includes('resolve-activity')) return { stdout: Buffer.from('com.xunmeng.pinduoduo/.MainActivity') };
+      if (request.includes('uiautomator')) {
+        return { stdout: Buffer.from(`<?xml version="1.0"?><hierarchy>${resultBar}${pddCaptures < 3 ? card : ''}</hierarchy>`) };
+      }
+      return defaultAdb(command, args);
+    });
+    const line = (text: string) => ({ text, score: 0.99, left: 0, right: 80, top: 0, bottom: 20 });
+    const pddOcr = [line('搜图片同款'), line('暂无相关商品')];
+    const ocr = { read: vi.fn().mockResolvedValue(pddOcr).mockResolvedValueOnce([])
+      .mockResolvedValueOnce(pddOcr).mockResolvedValueOnce(pddOcr).mockResolvedValueOnce([]), close: vi.fn() };
+    const open = vi.fn(() => ocr);
+    const adapter = new MidsceneAndroidAdapter(folder, undefined, false, open);
+    const release = vi.spyOn(adapter, 'releaseMobileSession');
+    vi.spyOn(adapter as unknown as { submitPddAlbumPhoto(): Promise<boolean> }, 'submitPddAlbumPhoto')
+      .mockResolvedValueOnce(false).mockResolvedValue(true);
+    const link = vi.spyOn(adapter as unknown as { linkPddQuotes(): Promise<boolean> }, 'linkPddQuotes').mockResolvedValue(true);
+    device.aiQuery.mockResolvedValue({ state: 'no_results' });
+    device.aiAsk.mockResolvedValue('{"state":"results","sameImage":true,"items":[]}');
+    const m1 = adapter.discoverDouyinItems(input);
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(await m1).toMatchObject({ metrics: { capture_count: 1, ocr_calls: 1, ocr_ms: expect.any(Number) } });
+    expect(ocr.close).not.toHaveBeenCalled();
+    pdd = true;
+    const store = new TaskStore(':memory:');
+    try {
+      const stage = { job_id: input.jobId, step_index: 0, module: 'M2_PriceCheck' as const, params: {} };
+      store.createJob({ job_id: input.jobId, source: 'integration', owner_id: 'test', raw_prompt: 'test', pipeline: [stage] });
+      for (const itemId of ['a', 'b', 'c', 'd']) {
+        store.insertCandidateItem({ item_id: itemId, job_id: input.jobId, douyin_title: itemId,
+          douyin_price: 100, douyin_sales: 10, image_path: sourcePath });
+      }
+      const execute = createPipelineStageExecutor({ store, mobile: adapter, web: {
+        search1688ByImage: vi.fn(), draftTopProducts: vi.fn(), publishDraftBatch: vi.fn(), verifyPublished: vi.fn(),
+      } });
+      expect(await execute(stage)).toMatchObject({ status: 'done', summary: {
+        checked_count: 4, local_nav_count: 4, vision_nav_count: 1, ui_tree_extract_count: 1,
+        ocr_extract_count: 2, vision_extract_count: 1, pdd_restarts: 1, link_ms: expect.any(Number),
+      } });
+      expect(link).toHaveBeenCalledOnce();
+      expect(release).toHaveBeenCalledOnce();
+      expect(ocr.read).toHaveBeenCalledTimes(4);
+      expect(ocr.close).not.toHaveBeenCalled();
+
+      const nextStage = { ...stage, job_id: 'next-price-check' };
+      store.createJob({ job_id: nextStage.job_id, source: 'integration', owner_id: 'test',
+        raw_prompt: 'test', pipeline: [nextStage] });
+      store.insertCandidateItem({ item_id: 'e', job_id: nextStage.job_id, douyin_title: 'e',
+        douyin_price: 100, douyin_sales: 10, image_path: sourcePath });
+      expect(await execute(nextStage)).toMatchObject({
+        status: 'done', summary: { checked_count: 1, ocr_extract_count: 1, vision_extract_count: 0 },
+      });
+      expect(release).toHaveBeenCalledTimes(2);
+      expect(device.adb.mock.calls.filter(([, args]) => args.includes('resolve-activity'))).toHaveLength(2);
+      expect(open).toHaveBeenCalledOnce();
+      expect(ocr.read).toHaveBeenCalledTimes(5);
+      expect(ocr.close).not.toHaveBeenCalled();
+      await adapter.close();
+      expect(ocr.close).toHaveBeenCalledTimes(1);
+    } finally {
+      await adapter.close();
+      store.close();
+    }
   });
 
   it('限流等待计入总时限，到期后停止重试', async () => {

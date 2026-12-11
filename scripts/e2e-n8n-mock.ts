@@ -1,10 +1,21 @@
-import 'dotenv/config';
+import { config } from 'dotenv';
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import { requireInternalToken } from '../src/internal-token.js';
 import type { DraftReport } from '../src/types.js';
 
-const workerPort = process.env.WORKER_PORT ?? '3100';
-const n8nPort = process.env.N8N_HOST_PORT ?? '5678';
+const envFile = process.env.STACK_ENV_FILE || process.env.DOTENV_CONFIG_PATH;
+if (envFile || (process.env.TEST_STACK !== 'true' && process.env.ACCEPTANCE_STACK !== 'true')) {
+  config({ path: envFile ?? '.env', override: false });
+}
+
+const testEnv = process.env.TEST_STACK === 'true' || process.env.ACCEPTANCE_STACK === 'true' ||
+  /^\.env\.(test|acceptance)(\.|$)/.test(path.basename(envFile ?? '')) ||
+  ['PROFILE', 'WORKER_PORT', 'N8N_PORT'].some(key =>
+    process.env['TEST_' + key] !== undefined || process.env['ACCEPTANCE_' + key] !== undefined);
+const testPort = (key: string, fallback: string) => process.env['TEST_' + key] ?? process.env['ACCEPTANCE_' + key] ?? fallback;
+const workerPort = process.env.WORKER_PORT ?? (testEnv ? testPort('WORKER_PORT', '13100') : '3100');
+const n8nPort = process.env.N8N_HOST_PORT ?? (testEnv ? testPort('N8N_PORT', '15678') : '5678');
 const WORKER_BASE_URL = (process.env.WORKER_BASE_URL ?? `http://localhost:${workerPort}`).replace(/\/$/, '');
 const N8N_WEBHOOK_BASE_URL = (process.env.N8N_WEBHOOK_BASE_URL ?? `http://localhost:${n8nPort}/webhook`).replace(/\/$/, '');
 const N8N_HEALTH_URL = new URL('/healthz', N8N_WEBHOOK_BASE_URL).toString();
@@ -39,6 +50,16 @@ function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`[E2E] 断言失败: ${message}`);
 }
 
+function formatWebhookError(label: string, status: number): string {
+  if (status === 404) {
+    return `${label} 返回异常: HTTP 404（n8n 工作流可能尚未导入或未发布，请先执行 pnpm n8n:setup 或 pnpm n8n:status 排查）`;
+  }
+  if (status === 401) {
+    return `${label} 返回异常: HTTP 401（n8n 容器内的 INTERNAL_API_TOKEN 与当前 .env 不一致，请执行 pnpm n8n:up 重建容器以同步 .env）`;
+  }
+  return `${label} 返回异常: HTTP ${status}`;
+}
+
 async function run() {
   const workerToken = requireInternalToken();
   const headers = { 'Content-Type': 'application/json', 'X-Worker-Token': workerToken };
@@ -59,12 +80,24 @@ async function run() {
   };
 
   console.log('[E2E] 检查 Worker 与 n8n 健康状态...');
-  const workerHealth = await fetchJson<{ ok: boolean; mode: string }>(`${WORKER_BASE_URL}/health`);
+  let workerHealth: { status: number; data: { ok: boolean; mode: string } };
+  try {
+    workerHealth = await fetchJson<{ ok: boolean; mode: string }>(`${WORKER_BASE_URL}/health`);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`[E2E] 无法连接 Worker (${WORKER_BASE_URL}/health): ${reason}。请先启动 EXECUTION_MODE=mock pnpm dev`);
+  }
   assert(workerHealth.status === 200 && workerHealth.data.ok, `Worker 未就绪 (${workerHealth.status})`);
   assert(workerHealth.data.mode === 'mock', `L3 E2E 需在 EXECUTION_MODE=mock 下运行，当前为 ${workerHealth.data.mode}`);
 
-  const n8nHealth = await fetch(N8N_HEALTH_URL, { signal: AbortSignal.timeout(5_000) });
-  assert(n8nHealth.ok, `n8n 未就绪 (${n8nHealth.status})`);
+  let n8nHealth: Response;
+  try {
+    n8nHealth = await fetch(N8N_HEALTH_URL, { signal: AbortSignal.timeout(5_000) });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`[E2E] 无法连接 n8n (${N8N_HEALTH_URL}): ${reason}。请先执行 pnpm n8n:setup`);
+  }
+  assert(n8nHealth.ok, `n8n 未就绪 (${n8nHealth.status})，请先执行 pnpm n8n:status 排查`);
 
   console.log('[E2E] 完整主调度流（M1 → M5a）...');
   const fullStart = await fetchJson<{ ok: boolean; job_id: string }>(`${N8N_WEBHOOK_BASE_URL}/start-pipeline`, {
@@ -72,7 +105,7 @@ async function run() {
     headers,
     body: JSON.stringify({ event_id: `e2e-full-${randomUUID()}`, keyword: 'E2E男装夹克' }),
   });
-  assert(fullStart.status === 202 && fullStart.data.ok, `start-pipeline 返回异常: HTTP ${fullStart.status}`);
+  assert(fullStart.status === 202 && fullStart.data.ok, formatWebhookError('start-pipeline', fullStart.status));
   const fullJobId = fullStart.data.job_id;
   const fullDetail = await pollJob(
     fullJobId,
@@ -98,7 +131,7 @@ async function run() {
       ],
     }),
   });
-  assert(skipStart.status === 202 && skipStart.data.ok, `跳步流触发失败: HTTP ${skipStart.status}`);
+  assert(skipStart.status === 202 && skipStart.data.ok, formatWebhookError('跳步流触发', skipStart.status));
   const skipDetail = await pollJob(skipStart.data.job_id, d => d.job.status === 'done', '跳步流执行完成');
   assert(stagesRun(skipDetail).join() === 'M1_Discover,M3_Sourcing,M4_Enrich', '跳步流仅执行所选阶段');
   console.log(`      ✓ 跳步流通过 (job_id=${skipStart.data.job_id})`);
@@ -168,7 +201,7 @@ async function run() {
     headers,
     body: JSON.stringify({ job_id: singleJobRes.data.job_id }),
   });
-  assert(singleStageRes.status === 202 && singleStageRes.data.ok, `独立阶段触发失败: HTTP ${singleStageRes.status}`);
+  assert(singleStageRes.status === 202 && singleStageRes.data.ok, formatWebhookError('独立阶段触发', singleStageRes.status));
   await pollJob(singleJobRes.data.job_id, d => d.job.status === 'done', '单阶段 M1 完成');
   console.log(`      ✓ 单阶段独立运行通过 (job_id=${singleJobRes.data.job_id})`);
 
@@ -178,7 +211,7 @@ async function run() {
     headers,
     body: JSON.stringify({ job_id: fullJobId, publish: true, batch_ids: [] }),
   });
-  assert(approveRes.status === 202 && approveRes.data.ok, `publish-approved 返回异常: HTTP ${approveRes.status}`);
+  assert(approveRes.status === 202 && approveRes.data.ok, formatWebhookError('publish-approved', approveRes.status));
   const approvedDetail = await pollJob(fullJobId, d => d.job.status === 'done', '空草稿批次的模拟审批结束');
   console.log(`      ✓ 模拟草稿审批结束 (job_id=${approvedDetail.job.job_id})`);
 

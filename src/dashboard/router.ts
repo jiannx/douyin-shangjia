@@ -1,11 +1,14 @@
+import type { ExecutionMode } from '../domain/execution-mode.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type Request, type Response } from 'express';
 import { DEFAULT_DISCOVERY_MINUTES, MAX_DISCOVERY_MINUTES } from '../domain/discovery-progress.js';
-import { normalizePipeline } from '../domain/pipeline.js';
+import { continueJobPlan, normalizePipeline } from '../domain/pipeline.js';
+import { formatMissingBrowserAuthError, requiredBrowserAuthSites, type BrowserAuthSite, type BrowserAuthStatus } from '../domain/browser-auth.js';
 import { resolvePublishPolicy } from '../domain/publish-policy.js';
+import type { ErpConfigValidator } from '../domain/erp-config.js';
 import type { TaskStore } from '../store/task-store.js';
 import { resolveCaptureImage } from '../store/capture-image.js';
 import { readItemEvidence, type ItemEvidence } from '../store/item-evidence.js';
@@ -25,10 +28,14 @@ export interface DashboardN8nOptions {
 }
 
 interface DashboardOptions {
+  executionMode?: ExecutionMode;
   mock: boolean;
   publishEnabled: boolean;
   captureDir?: string;
   openSourcingBrowser?: (jobId: string) => Promise<void>;
+  checkBrowserAuth?: () => Promise<BrowserAuthStatus>;
+  openBrowserLogin?: (site: BrowserAuthSite, jobId?: string) => Promise<void>;
+  validateErpConfig?: ErpConfigValidator;
   n8n: DashboardN8nOptions;
 }
 
@@ -131,22 +138,33 @@ function newJobPlan(body: Record<string, unknown>, publishEnabled: boolean) {
   if ((requestedPolicy === 'manual_review' || requestedPolicy === 'auto') && !draft) {
     throw new Error('正式上架需要先选择「复制到抖店草稿箱」。');
   }
-  if (draft && !enrich) throw new Error('复制到抖店草稿箱需要先选择「核算毛利」。');
+  if (draft && !sourcing) throw new Error('复制到抖店草稿箱需要先选择「1688 图搜」。');
   if (enrich && !sourcing) throw new Error('核算毛利需要先选择「1688 图搜」。');
+  let copyMode: 'shop_top_offers' | 'matched_offers' = 'matched_offers';
+  let topN = Math.min(limit, 30);
+  if (draft) {
+    if (body.copy_mode !== undefined) {
+      if (body.copy_mode !== 'shop_top_offers' && body.copy_mode !== 'matched_offers') throw new Error('复制方式必须选择「供货店销量前 N 款」或「仅复制匹配到的 1688 商品」。');
+      copyMode = body.copy_mode;
+    }
+    if (body.top_n !== undefined) topN = parseFieldNumber(field(body.top_n), '每家供货店复制数量', 1, 100, true);
+  }
   const steps = [{ module: 'M1_Discover', params: {
     keyword, limit, sales_min: salesMin, sales_max: salesMax,
     time_limit_minutes: body.time_limit_minutes === undefined ? DEFAULT_DISCOVERY_MINUTES
       : parseFieldNumber(field(body.time_limit_minutes), '抖音选品总时限', 1, MAX_DISCOVERY_MINUTES, true, '分钟'),
   } }];
+  const priceCheck = body.price_check === 'yes' ? [{ module: 'M2_PriceCheck', params: {} }] : [];
   const pipeline = normalizePipeline([
     ...steps,
-    ...(body.price_check === 'yes' ? [{ module: 'M2_PriceCheck', params: {} }] : []),
+    ...(!enrich ? priceCheck : []),
     ...(sourcing ? [{ module: 'M3_Sourcing', params: {} }] : []),
+    ...(enrich ? priceCheck : []),
     ...(enrich ? [{ module: 'M4_Enrich', params: {
       min_margin: parseFieldNumber(field(body.margin), '最低预估毛利率', 0, 100, false, '%') / 100,
     } }] : []),
     ...(draft ? [{ module: 'M5a_Draft', params: {
-      erp: 'doudian', copy_mode: 'matched_offers', top_n: Math.min(limit, 30),
+      erp: 'doudian', copy_mode: body.copy_mode === undefined ? 'matched_offers' : copyMode, top_n: topN,
     } }] : []),
   ]);
   const policy = resolvePublishPolicy(pipeline, draft || requestedPolicy !== 'draft_only' ? requestedPolicy : undefined);
@@ -158,6 +176,10 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
   const captureDir = path.resolve(options.captureDir ?? process.env.CAPTURE_DIR ?? 'data/captures');
   const canOpen1688 = (job: JobRecord, operator: string) => !options.mock && !!options.openSourcingBrowser && ownsJob(job, operator) &&
     job.pipeline.some(step => step.module === 'M3_Sourcing');
+  const browserAuthForError = async () => {
+    if (options.mock || !options.checkBrowserAuth) return undefined;
+    try { return await options.checkBrowserAuth(); } catch { return undefined; }
+  };
 
   const triggerN8n = async (webhookPath: string, payload: unknown) => {
     const n8n = options.n8n;
@@ -179,6 +201,21 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
     if (!response.ok) {
       throw new Error(`n8n webhook ${webhookPath} HTTP ${response.status}`);
     }
+  };
+
+  const stageDispatchFor = (target: JobRecord) => {
+    const step = target.pipeline[target.current_step];
+    const moduleName = step?.module ?? (target.current_step === target.pipeline.length ? 'M5b_Publish' : undefined);
+    const webhookPath = moduleName ? STAGE_WEBHOOK_PATH[moduleName] : undefined;
+    if (!webhookPath) return undefined;
+    return {
+      webhookPath,
+      payload: {
+        job_id: target.job_id,
+        step_index: target.current_step,
+        ...(step ? { params: step.params } : {}),
+      },
+    };
   };
 
   router.use((req, res, next) => {
@@ -220,18 +257,49 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
   });
   router.use(express.urlencoded({ extended: false, limit: '32kb' }));
 
-  function renderList(req: Request, error?: string) {
+  function renderList(req: Request, error?: string, browserAuth?: BrowserAuthStatus) {
     const status = statuses.find(([value]) => req.query.status === value)?.[0];
     const offset = Math.max(0, Math.min(10_000_000, Math.trunc(Number(req.query.offset)) || 0));
     const rows = store.listJobs(status, pageSize + 1, offset);
     return listPage({
       jobs: rows.slice(0, pageSize), status, offset, pageSize, more: rows.length > pageSize,
-      mock: options.mock, publishEnabled: options.publishEnabled,
+      mock: options.mock, executionMode: options.executionMode, publishEnabled: options.publishEnabled,
       requestId: randomUUID(), error, values: error ? req.body : undefined,
+      browserAuth: !options.mock ? browserAuth : undefined,
     });
   }
 
-  router.get('/', (req, res) => res.send(renderList(req)));
+  router.get('/', async (req, res, next) => {
+    try {
+      const authStatus = !options.mock && options.checkBrowserAuth ? await options.checkBrowserAuth() : undefined;
+      return res.send(renderList(req, undefined, authStatus));
+    } catch (error) { return next(error); }
+  });
+  router.get('/browser-auth', async (_req, res) => {
+    if (options.mock || !options.checkBrowserAuth) return res.sendStatus(404);
+    try { return res.json(await options.checkBrowserAuth()); }
+    catch { return res.status(503).json({ error: '无法检测任务 Chrome 登录状态。' }); }
+  });
+  router.post('/browser-auth/open', async (req, res, next) => {
+    const site = field(req.body?.site);
+    if (site !== '1688' && site !== 'doudian') return res.status(400).json({ error: '无效的登录站点。' });
+    if (options.mock || !options.openBrowserLogin) return res.sendStatus(404);
+    const wantsJson = req.get('Accept')?.includes('application/json') ?? false;
+    try {
+      await options.openBrowserLogin(site, field(req.body?.job_id) || undefined);
+      if (wantsJson) return res.json({ ok: true });
+      const returnTo = field(req.body?.return_to);
+      return res.redirect(303, returnTo.startsWith('/dashboard') && !returnTo.startsWith('//') ? returnTo : '/dashboard');
+    } catch (error) {
+      const message = `无法在任务 Chrome 中打开登录页面。${error instanceof Error ? ` ${error.message}` : ''}`;
+      if (wantsJson) return res.status(503).json({ error: message });
+      if (req.body?.job_id) {
+        const html = await renderDetail(field(req.body.job_id), res.locals.operator, { error: message });
+        if (html) return res.status(503).send(html);
+      }
+      return res.status(503).send(renderList(req, message));
+    }
+  });
   router.post('/jobs', async (req, res) => {
     const body = req.body ?? {};
     const requestId = field(body.request_id);
@@ -244,7 +312,15 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
     try {
       plan = newJobPlan(body, options.publishEnabled);
     } catch (error) {
-      return res.status(400).send(renderList(req, (error as Error).message));
+      return res.status(400).send(renderList(req, (error as Error).message, await browserAuthForError()));
+    }
+    const configError = options.mock ? undefined : options.validateErpConfig?.(plan.pipeline, { publishPolicy: plan.publish_policy });
+    if (configError) return res.status(400).send(renderList(req, configError, await browserAuthForError()));
+    const requiredSites = requiredBrowserAuthSites(plan.pipeline);
+    if (!options.mock && options.checkBrowserAuth && requiredSites.length) {
+      const authStatus = await options.checkBrowserAuth();
+      const missingMessage = formatMissingBrowserAuthError(authStatus, requiredSites);
+      if (missingMessage) return res.status(409).send(renderList(req, missingMessage, authStatus));
     }
     const rawPrompt = String(plan.pipeline[0].params.keyword);
     const job = store.createJob({
@@ -260,7 +336,7 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
       store.updateJobStatus(job.job_id, 'failed', {
         error_msg: `触发 n8n 主调度流失败：${error instanceof Error ? error.message : String(error)}`,
       });
-      return res.status(502).send(renderList(req, '无法触发 n8n 编排流（start-pipeline），请确认 n8n 已启动且工作流已激活。'));
+      return res.status(502).send(renderList(req, '无法触发 n8n 编排流（start-pipeline），请确认 n8n 已启动且工作流已激活。', await browserAuthForError()));
     }
     return res.redirect(303, jobUrl(job));
   });
@@ -272,6 +348,8 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
     reconcilePublishErrorBatchId?: string;
     reconcilePublishValues?: Record<string, unknown>;
     sourcingBrowserOpened?: boolean;
+    continueValues?: Record<string, unknown>;
+    browserAuth?: BrowserAuthStatus;
   }) {
     const data = store.describeJob(id);
     if (!data) return null;
@@ -283,17 +361,75 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
       return [item.item_id, entries.filter(entry => entry !== null)] as const;
     })));
     return detailPage(data, {
-      canAct: ownsJob(data.job, operator), mock: options.mock, publishEnabled: options.publishEnabled,
+      canAct: ownsJob(data.job, operator), mock: options.mock, executionMode: options.executionMode, publishEnabled: options.publishEnabled,
       error: extra?.error, reconcileErrorShopId: extra?.reconcileErrorShopId, reconcileValues: extra?.reconcileValues,
       reconcilePublishErrorBatchId: extra?.reconcilePublishErrorBatchId,
       reconcilePublishValues: extra?.reconcilePublishValues,
       canOpen1688: canOpen1688(data.job, operator), sourcingBrowserOpened: extra?.sourcingBrowserOpened,
+      browserAuth: !options.mock ? extra?.browserAuth : undefined,
+      continueValues: extra?.continueValues,
       evidence,
     });
   }
-  router.get('/jobs/:id', (req, res, next) => {
-    void renderDetail(req.params.id, res.locals.operator, { sourcingBrowserOpened: req.query.opened === '1688' }).then(html =>
-      html ? res.send(html) : res.status(404).send(page('找不到任务', '<a href="/dashboard">返回任务列表</a>'))).catch(next);
+  router.get('/jobs/:id', async (req, res, next) => {
+    try {
+      const authStatus = !options.mock && options.checkBrowserAuth ? await options.checkBrowserAuth() : undefined;
+      const html = await renderDetail(req.params.id, res.locals.operator, { sourcingBrowserOpened: req.query.opened === '1688', browserAuth: authStatus });
+      return html ? res.send(html) : res.status(404).send(page('找不到任务', '<a href="/dashboard">返回任务列表</a>'));
+    } catch (error) { return next(error); }
+  });
+
+  router.post('/jobs/:id/continue', async (req, res, next) => {
+    const job = store.getJob(req.params.id);
+    if (!job) return res.sendStatus(404);
+    if (!ownsJob(job, res.locals.operator)) return res.sendStatus(403);
+    const continueValues = req.body as Record<string, unknown>;
+    let plan: ReturnType<typeof continueJobPlan>;
+    try {
+      plan = continueJobPlan(job, continueValues, options.publishEnabled);
+    } catch (error) {
+      const html = await renderDetail(job.job_id, res.locals.operator, {
+        error: (error as Error).message, continueValues, browserAuth: await browserAuthForError(),
+      });
+      return html ? res.status(400).send(html) : res.sendStatus(404);
+    }
+    const configError = options.mock ? undefined : options.validateErpConfig?.(plan.addedSteps, { publishPolicy: plan.publish_policy });
+    if (configError) {
+      const html = await renderDetail(job.job_id, res.locals.operator, {
+        error: configError, continueValues, browserAuth: await browserAuthForError(),
+      });
+      return html ? res.status(400).send(html) : res.sendStatus(404);
+    }
+    const requiredSites = requiredBrowserAuthSites(plan.addedSteps);
+    if (!options.mock && options.checkBrowserAuth && requiredSites.length) {
+      const authStatus = await options.checkBrowserAuth();
+      const missingMessage = formatMissingBrowserAuthError(authStatus, requiredSites);
+      if (missingMessage) {
+        const html = await renderDetail(job.job_id, res.locals.operator, { error: missingMessage, continueValues, browserAuth: authStatus });
+        return html ? res.status(409).send(html) : res.sendStatus(404);
+      }
+    }
+    const result = store.continueCompletedJob(job.job_id, plan.addedSteps, plan.publish_policy ?? undefined, options.publishEnabled);
+    if (result.status === 'conflict') {
+      const html = await renderDetail(job.job_id, res.locals.operator, { error: result.reason, continueValues, browserAuth: await browserAuthForError() });
+      return html ? res.status(409).send(html) : res.sendStatus(404);
+    }
+    const updated = result.job;
+    if (updated.status === 'running') {
+      const dispatch = stageDispatchFor(updated);
+      if (dispatch) {
+        try {
+          await triggerN8n(dispatch.webhookPath, dispatch.payload);
+        } catch (error) {
+          const html = await renderDetail(updated.job_id, res.locals.operator, {
+            error: `后续阶段已保存，但触发 n8n 阶段流（${dispatch.webhookPath}）失败；n8n 恢复流程将在服务可用后继续派发。${error instanceof Error ? ` ${error.message}` : ''}`,
+            browserAuth: await browserAuthForError(),
+          });
+          return html ? res.status(502).send(html) : res.sendStatus(404);
+        }
+      }
+    }
+    return res.redirect(303, jobUrl(updated));
   });
 
   router.post('/jobs/:id/open-1688', async (req, res, next) => {
@@ -348,11 +484,30 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
     const fail = (message: string, status = 409) => {
       void renderDetail(job.job_id, res.locals.operator, { error: message }).then(html => res.status(status).send(html)).catch(next);
     };
+    if (action === 'proceed_partial_discovery' && job.status === 'failed' &&
+        job.pipeline[job.current_step]?.module === 'M1_Discover' && job.current_step + 1 < job.pipeline.length) {
+      const configError = options.mock ? undefined : options.validateErpConfig?.(job.pipeline.slice(job.current_step + 1), { publishPolicy: job.publish_policy });
+      if (configError) return fail(configError, 409);
+      const requiredSites = requiredBrowserAuthSites(job.pipeline.slice(job.current_step + 1));
+      if (!options.mock && options.checkBrowserAuth && requiredSites.length) {
+        const authStatus = await options.checkBrowserAuth();
+        const missingMessage = formatMissingBrowserAuthError(authStatus, requiredSites);
+        if (missingMessage) {
+          const html = await renderDetail(job.job_id, res.locals.operator, { error: missingMessage, browserAuth: authStatus });
+          return html ? res.status(409).send(html) : res.sendStatus(404);
+        }
+      }
+    }
     if (action === 'confirm_publish') {
       if (!options.publishEnabled) return fail('此环境停在草稿阶段。');
       if (job.status !== 'awaiting_publish_confirm' || job.publish_policy === 'draft_only') {
         return fail('当前任务状态或上架策略不支持审批正式上架。');
       }
+      const configError = options.mock ? undefined : options.validateErpConfig?.([
+        ...job.pipeline.filter(step => step.module === 'M5a_Draft'),
+        { module: 'M5b_Publish', params: {} },
+      ], { publishPolicy: job.publish_policy });
+      if (configError) return fail(configError, 409);
       if (!options.mock && body.ack !== 'yes') return fail('请核对草稿并勾选正式上架确认。');
       let targetBatchIds: string[] | undefined;
       let scopes: PublishScopeGrant[] | undefined;
@@ -389,6 +544,16 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
         !options.publishEnabled && job.current_step === job.pipeline.length) {
       return fail('此环境停在草稿阶段，未开启正式上架。');
     }
+    if (['resume_captcha', 'retry_failed', 'reconcile_publish'].includes(action)) {
+      const remaining = job.current_step < job.pipeline.length
+        ? job.pipeline.slice(job.current_step)
+        : [
+          ...job.pipeline.filter(step => step.module === 'M5a_Draft'),
+          { module: 'M5b_Publish' as const, params: {} },
+        ];
+      const configError = options.mock ? undefined : options.validateErpConfig?.(remaining, { publishPolicy: job.publish_policy });
+      if (configError) return fail(configError, 409);
+    }
     if (!store.applyJobAction(job, action, {
       ...(body.step_index !== undefined && { step_index: Number(field(body.step_index)) }),
       ...(body.pause_id !== undefined && { pause_id: Number(field(body.pause_id)) }),
@@ -396,20 +561,25 @@ export function createDashboard(store: TaskStore, options: DashboardOptions) {
       ...(body.extra_minutes !== undefined && { extra_minutes: Number(field(body.extra_minutes)) }),
       ...(body.batch_ids !== undefined && { batch_ids: ids(body.batch_ids) }),
     }, options.mock)) return fail('任务状态已变化，或当前操作不可用。请核对最新状态。');
-    if (['resume_captcha', 'retry_failed', 'extend_discovery', 'reconcile_publish'].includes(action)) {
+    if (['confirm_job', 'resume_captcha', 'retry_failed', 'extend_discovery', 'proceed_partial_discovery', 'reconcile_publish'].includes(action)) {
       const updated = store.getJob(job.job_id) ?? job;
-      const step = updated.pipeline[updated.current_step];
-      const moduleName = step?.module ?? (updated.current_step === updated.pipeline.length ? 'M5b_Publish' : undefined);
-      const webhookPath = moduleName ? STAGE_WEBHOOK_PATH[moduleName] : undefined;
-      if (webhookPath) {
+      const dispatch = updated.status === 'running' ? stageDispatchFor(updated) : undefined;
+      if (dispatch) {
         try {
-          await triggerN8n(webhookPath, {
-            job_id: updated.job_id,
-            step_index: updated.current_step,
-            ...(step ? { params: step.params } : {}),
-          });
+          await triggerN8n(dispatch.webhookPath, dispatch.payload);
         } catch {
-          return fail(`无法触发 n8n 阶段恢复流（${webhookPath}），请确认 n8n 已启动且工作流已激活。`, 502);
+          return fail(`无法触发 n8n 阶段恢复流（${dispatch.webhookPath}），请确认 n8n 已启动且工作流已激活。`, 502);
+        }
+      }
+    }
+    if (action === 'cancel_job') {
+      const nextJob = store.dequeueNextJob(options.publishEnabled);
+      const dispatch = nextJob ? stageDispatchFor(nextJob) : undefined;
+      if (dispatch) {
+        try {
+          await triggerN8n(dispatch.webhookPath, dispatch.payload);
+        } catch {
+          // Cancellation already committed; stage recovery will dispatch nextJob once n8n is reachable.
         }
       }
     }
