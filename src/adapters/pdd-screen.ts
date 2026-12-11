@@ -1,5 +1,5 @@
 import type { Element } from '@xmldom/xmldom';
-import sharp from 'sharp';
+import sharp, { type ResizeOptions } from 'sharp';
 import type { PddPriceCandidate } from '../domain/floor-price.js';
 import { pddIdFromGoodsRoute } from '../domain/product-links.js';
 import { androidBounds as bounds, readAndroidNodes, type ScreenBounds } from './android-ui.js';
@@ -135,17 +135,27 @@ export function pddPhotoPermissionDenied(packageDump: string): boolean {
   return permissionStates.length > 0 && permissionStates.every(match => match[2] === 'false');
 }
 
+function photoSample(image: ReturnType<typeof sharp>, options: ResizeOptions) {
+  return image.resize(24, 24, options).removeAlpha().toColourspace('srgb').raw().toBuffer();
+}
+
 export async function findPddAlbumPhoto(
   screenshot: Buffer, source: Buffer, photos: readonly ScreenBounds[],
 ): Promise<ScreenBounds | undefined> {
-  const sample = (image: ReturnType<typeof sharp>) => image.resize(24, 24, { fit: 'cover' }).removeAlpha().toColourspace('srgb').raw().toBuffer();
   const { width = 0, height = 0 } = await sharp(screenshot).metadata();
-  const expected = await sample(sharp(source));
+  const original = sharp(source);
+  const expected = await photoSample(original.clone(), { fit: 'cover' });
+  const thumbnails = [];
   for (const photo of photos.slice(0, 4)) {
     if (photo.left + photo.width > width || photo.top + photo.height > height) continue;
-    const actual = await sample(sharp(screenshot).extract(photo));
+    const actual = await photoSample(sharp(screenshot).extract(photo), { fit: 'cover' });
     if (averagePixelDifference(actual, expected) <= 12) return photo;
+    thumbnails.push({ photo, actual });
   }
+  const sourceSize = await original.metadata();
+  if (sourceSize.height <= sourceSize.width * 1.25) return;
+  const expectedTop = await photoSample(original, { fit: 'cover', position: 'top' });
+  return thumbnails.find(({ actual }) => averagePixelDifference(actual, expectedTop) <= 12)?.photo;
 }
 
 function averagePixelDifference(a: Buffer, b: Buffer): number {
@@ -156,14 +166,34 @@ export async function matchesPddResultPhoto(screenshot: Buffer, source: Buffer, 
   const { width = 0, height = 0 } = await sharp(screenshot).metadata();
   if (photo.left + photo.width > width || photo.top + photo.height > height || photo.width < 40 || photo.height < 40) return false;
   const border = Math.round(Math.min(photo.width, photo.height) * 0.04);
-  const actual = await sharp(screenshot).extract({
-    left: photo.left + border, top: photo.top + border, width: photo.width - 2 * border, height: photo.height - 2 * border,
-  }).resize(24, 24, { fit: 'fill' }).removeAlpha().toColourspace('srgb').raw().toBuffer();
+  const interior = { left: border, top: border, width: photo.width - 2 * border, height: photo.height - 2 * border };
+  const actual = await photoSample(sharp(screenshot).extract({
+    ...interior, left: photo.left + border, top: photo.top + border,
+  }), { fit: 'fill' });
+  const original = sharp(source);
   // Some versions show the original centered with side padding. Others show a cropped thumbnail.
   for (const fit of ['cover', 'contain'] as const) {
-    const expected = await sharp(source).resize(24, 24, { fit, background: '#f2f2f2' })
-      .removeAlpha().toColourspace('srgb').raw().toBuffer();
+    const expected = await photoSample(original.clone(), { fit, background: '#f2f2f2' });
     if (averagePixelDifference(actual, expected) <= 28) return true;
+  }
+
+  const { width: sourceWidth, height: sourceHeight } = await original.metadata();
+  if (sourceHeight <= sourceWidth * 1.25) return false;
+  // For portrait detail screenshots, image search can crop around the product at the top.
+  // Compare the same thumbnail interior on each side so trimming the border does not shift the product.
+  const matchesCrop = async (image: ReturnType<typeof sharp>, position = 'centre') => {
+    const thumbnail = await image.resize(photo.width, photo.height, { fit: 'cover', position }).png().toBuffer();
+    const expected = await photoSample(sharp(thumbnail).extract(interior), { fit: 'fill' });
+    return averagePixelDifference(actual, expected) <= 28;
+  };
+  if (await matchesCrop(original.clone(), 'top')) return true;
+  for (const offset of [0, 0.04]) {
+    for (const fraction of [0.5, 0.45, 0.55]) {
+      const crop = original.clone().extract({
+        left: 0, top: Math.round(sourceHeight * offset), width: sourceWidth, height: Math.round(sourceHeight * fraction),
+      });
+      if (await matchesCrop(crop)) return true;
+    }
   }
   return false;
 }

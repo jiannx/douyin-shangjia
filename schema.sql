@@ -53,8 +53,11 @@ CREATE TABLE IF NOT EXISTS candidate_items (
   pdd_raw_prices_json TEXT,              -- 拼多多以图搜款原始价格列表 JSON（便于审计与单测复现）
   pdd_floor_price REAL,                  -- 剔除异常低价后的有效底价（FloorPrice）
   supplier_shop_id TEXT REFERENCES supplier_shops(shop_id),
+  sourcing_candidates_json TEXT,
   source_1688_offer_id TEXT,
   source_1688_price REAL,
+  sourcing_status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (sourcing_status IN ('pending', 'matched', 'no_supplier', 'failed')),
   estimated_margin REAL,                 -- 预估毛利率
   filter_decision TEXT NOT NULL DEFAULT 'pending'
     CHECK (filter_decision IN ('pending', 'qualified', 'rejected_margin', 'rejected_duplicate_shop', 'failed')),

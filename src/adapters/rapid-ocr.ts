@@ -12,6 +12,7 @@ export interface OcrLine {
 }
 
 export interface OcrSession {
+  readonly closed?: boolean;
   read(image: Buffer): Promise<OcrLine[]>;
   close(): void;
 }
@@ -53,7 +54,8 @@ export function openRapidOcr(python: string, options: RapidOcrOptions = {}): Ocr
     lines.close();
     child.stdin.destroy();
     child.stderr?.destroy();
-    child.kill();
+    child.stdout.destroy();
+    child.kill('SIGKILL');
   };
   child.on('error', close);
   child.on('exit', close);
@@ -70,6 +72,7 @@ export function openRapidOcr(python: string, options: RapidOcrOptions = {}): Ocr
     }
   });
   return {
+    get closed() { return closed; },
     read(image) {
       if (closed || pending) return Promise.reject(new Error('RapidOCR 当前不可用'));
       return new Promise((resolve, reject) => {
@@ -88,4 +91,67 @@ export function openRapidOcr(python: string, options: RapidOcrOptions = {}): Ocr
     },
     close,
   };
+}
+
+interface QueuedRead {
+  image: Buffer;
+  resolve: (lines: OcrLine[]) => void;
+  reject: (error: unknown) => void;
+  timeout: ReturnType<typeof setTimeout>;
+}
+
+export class OcrPool implements OcrSession {
+  private session?: OcrSession;
+  private stopped = false;
+  private running = false;
+  private readonly queue: QueuedRead[] = [];
+
+  constructor(private readonly open: () => OcrSession, private readonly maxWaitMs = 30_000) {}
+
+  read(image: Buffer): Promise<OcrLine[]> {
+    if (this.stopped) return Promise.reject(new Error('RapidOCR 进程已停止'));
+    return new Promise((resolve, reject) => {
+      const job: QueuedRead = {
+        image, resolve, reject,
+        timeout: setTimeout(() => {
+          this.queue.splice(this.queue.indexOf(job), 1);
+          reject(new Error('RapidOCR 等待识别超时'));
+        }, this.maxWaitMs),
+      };
+      this.queue.push(job);
+      void this.next();
+    });
+  }
+
+  private async next(): Promise<void> {
+    if (this.running) return;
+    const job = this.queue.shift();
+    if (!job) return;
+    clearTimeout(job.timeout);
+    this.running = true;
+    try {
+      if (!this.session || this.session.closed) this.session = this.open();
+      job.resolve(await this.session.read(job.image));
+    } catch (error) {
+      this.closeSession();
+      job.reject(error);
+    } finally {
+      this.running = false;
+      void this.next();
+    }
+  }
+
+  private closeSession(): void {
+    this.session?.close();
+    this.session = undefined;
+  }
+
+  close(): void {
+    this.stopped = true;
+    for (const job of this.queue.splice(0)) {
+      clearTimeout(job.timeout);
+      job.reject(new Error('RapidOCR 进程已停止'));
+    }
+    this.closeSession();
+  }
 }

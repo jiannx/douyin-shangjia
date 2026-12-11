@@ -13,7 +13,7 @@ describe('DeviceRunner', () => {
       raw_prompt: '男装',
       pipeline: [
         { module: 'M1_Discover', params: { keyword: '男装' } },
-        { module: 'M5a_Draft', params: { top_n: 30 } },
+        { module: 'M2_PriceCheck', params: {} },
       ],
     });
   });
@@ -23,7 +23,7 @@ describe('DeviceRunner', () => {
     store.close();
   });
 
-  it('serializes concurrent stage submissions', async () => {
+  it('serializes concurrent submissions on the Android lane', async () => {
     const order: string[] = [];
 
     const runner = new DeviceRunner(
@@ -36,7 +36,7 @@ describe('DeviceRunner', () => {
           job_id: req.job_id,
           step_index: req.step_index,
           module: req.module,
-          status: req.module === 'M5a_Draft' ? 'awaiting_publish_confirm' : 'done',
+          status: 'done',
           summary: { ok: true },
         };
       },
@@ -52,8 +52,8 @@ describe('DeviceRunner', () => {
     const p2 = runner.submitStage({
       job_id: 'job_1',
       step_index: 1,
-      module: 'M5a_Draft',
-      params: { top_n: 30 },
+      module: 'M2_PriceCheck',
+      params: {},
     });
 
     await Promise.all([p1, p2]);
@@ -61,10 +61,34 @@ describe('DeviceRunner', () => {
     expect(order).toEqual([
       'start:M1_Discover',
       'end:M1_Discover',
-      'start:M5a_Draft',
-      'end:M5a_Draft',
+      'start:M2_PriceCheck',
+      'end:M2_PriceCheck',
     ]);
-    expect(store.getJob('job_1')?.status).toBe('awaiting_publish_confirm');
+    expect(store.getJob('job_1')?.status).toBe('done');
+  });
+
+  it('starts Chrome and compute while Android is still executing', async () => {
+    let resolve!: () => void;
+    const gate = new Promise<void>(release => { resolve = release; });
+    const executor = vi.fn(async req => {
+      if (req.module === 'M1_Discover') await gate;
+      return { ...req, status: 'done' as const, summary: {} };
+    });
+    const runner = new DeviceRunner(store, executor);
+    const android = store.prepareAtomicStage('job_1', 'M1_Discover');
+    const pending = runner.submitStage(android);
+    try {
+      for (const module of ['M3_Sourcing', 'M4_Enrich'] as const) {
+        store.createJob({ job_id: module, owner_id: 'test', raw_prompt: '', pipeline: [{ module, params: {} }] });
+        const result = await runner.submitStage(store.prepareAtomicStage(module, module));
+        expect(result).toMatchObject({ status: 'done', summary: { device_queue_ms: expect.any(Number) } });
+        expect(store.getJob('job_1')?.status).toBe('running');
+      }
+      expect(executor.mock.calls.map(([stage]) => stage.module)).toEqual(['M1_Discover', 'M3_Sourcing', 'M4_Enrich']);
+    } finally {
+      resolve();
+      await pending;
+    }
   });
 
   it('marks timeout while a command settles and keeps the device locked until it returns', async () => {

@@ -1,7 +1,10 @@
 import type { DraftReport, StageRunRequest, StageRunResult } from '../types.js';
 import type { TaskStore } from '../store/task-store.js';
 import { CaptchaDetectedError, type DraftShopResult, type WebAutomationAdapter } from './stage-adapters.js';
-import { matchedDraftResult, type OfferCopyReceipt } from '../domain/offer-copy.js';
+import {
+  MatchedDraftPreSubmitConflictError, matchedDraftResult, planMatchedOfferChunks, splitMatchedOfferReceipts,
+  type OfferCopyReceipt,
+} from '../domain/offer-copy.js';
 import { validatePublishScopes, type BatchDraftSnapshot } from '../domain/publish-authorization.js';
 import {
   isPublishItemTerminal,
@@ -15,7 +18,10 @@ export async function runM5aDraft(
 ): Promise<StageRunResult> {
   const topN = Number(req.params.top_n ?? 30);
   const erp = req.params.erp === 'doudian' ? 'doudian' : 'miaoshou';
-  const useMatchedOffers = req.params.copy_mode === 'matched_offers';
+  const copyMode = req.params.copy_mode;
+  const useShopTopOffers = erp === 'doudian' && copyMode === 'shop_top_offers';
+  const useMatchedOffers = copyMode === 'matched_offers';
+  const useOfferCopy = useMatchedOffers || useShopTopOffers;
   const qualifiedShops = store.listQualifiedShopsForJob(req.job_id);
 
   const batchIds: string[] = [];
@@ -27,102 +33,208 @@ export async function runM5aDraft(
   let totalFailed = 0;
   const copyItems: OfferCopyReceipt[] = [];
 
-  const existingBatches = store.listJobPublishBatches(req.job_id);
-  for (const shop of qualifiedShops) {
-    const batchId = `${req.job_id}_shop_${shop.shop_id}`;
-    const existing = existingBatches.find((batch) => batch.supplier_shop_id === shop.shop_id);
-    const attempt = store.draftAttempt(req.job_id, shop.shop_id);
-    if (!existing && !attempt && store.isShopAlreadyPublishedOrDrafted(shop.shop_id)) {
-      store.rejectQualifiedItemsForProcessedShop(req.job_id, shop.shop_id);
-      warnings.push(`店铺 ${shop.shop_id} 已由其他任务处理，跳过采集`);
-      continue;
-    }
-    const pendingReview = (message: string): StageRunResult => ({
-      job_id: req.job_id, module: req.module, step_index: req.step_index,
-      status: 'awaiting_reconciliation', summary: { shop_id: shop.shop_id }, error_msg: message,
-    });
-    if (!existing && attempt && !attempt.receipt) {
-      return pendingReview(`店铺 ${shop.shop_id} 已开始导入，请核对 ERP 回执。原始商品：${attempt.source_ids}`);
-    }
-    let draftRes: DraftShopResult;
-    if (existing) {
-      draftRes = { ...JSON.parse(existing.report_json ?? '{}'), draft_success_count: existing.draft_success_count,
-        draft_failed_count: existing.draft_failed_count };
-    } else if (attempt?.receipt) {
-      draftRes = JSON.parse(String(attempt.receipt));
-    } else {
-      try {
-        if (useMatchedOffers) {
-          if (!web.matchedOfferTarget || !web.draftMatchedOffers) throw new Error('当前 ERP 未启用按商品链接复制');
-          const requestedTargetShop = typeof req.params.target_shop_id === 'string' && req.params.target_shop_id.trim()
-            ? req.params.target_shop_id.trim()
-            : undefined;
-          const targetShopId = web.matchedOfferTarget();
-          if (requestedTargetShop && targetShopId !== requestedTargetShop) {
-            throw new Error(`当前 ERP 目标店铺（${targetShopId}）与任务授权目标店铺（${requestedTargetShop}）不一致`);
-          }
-          const offers = [...new Set(store.listQualifiedOfferIds(req.job_id, shop.shop_id))];
-          const available = offers.filter(id => !store.isOfferCopyBlocked(targetShopId, id));
-          const sourceIds = available.slice(0, topN);
-          if (available.length < offers.length) warnings.push(`店铺 ${shop.shop_id} 有商品已复制或提交待核对`);
-          if (!sourceIds.length) {
-            if (!offers.length) warnings.push(`店铺 ${shop.shop_id} 缺少可复制的 1688 商品 ID`);
-            continue;
-          }
-          const items = await web.draftMatchedOffers({ jobId: req.job_id, sourceIds, targetShopId,
-            beforeSave: () => store.beginMatchedDraft(req.job_id, shop.shop_id, targetShopId, sourceIds) });
-          const receipt = matchedDraftResult(targetShopId, sourceIds, items);
-          if (!receipt || !store.draftAttempt(req.job_id, shop.shop_id)) {
-            throw new Error('ERP 未返回可核对的商品级回执或提交记录');
-          }
-          draftRes = receipt;
-        } else {
-          draftRes = await web.draftTopProducts({ jobId: req.job_id, shopId: shop.shop_id, shopUrl: shop.shop_url, topN, erp,
-            beforeSave: ids => store.beginDraft(req.job_id, shop.shop_id, ids) });
-        }
-      } catch (error) {
-        const pending = store.draftAttempt(req.job_id, shop.shop_id);
-        if (pending) {
-          return pendingReview(`店铺 ${shop.shop_id} 导入结果待核对。原始商品：${pending.source_ids}。${String(error)}`);
-        }
-        if (store.isShopAlreadyPublishedOrDrafted(shop.shop_id)) {
-          store.rejectQualifiedItemsForProcessedShop(req.job_id, shop.shop_id);
-          warnings.push(`店铺 ${shop.shop_id} 已由其他任务处理，跳过采集`);
-          continue;
-        }
-        throw error;
-      }
-    }
+  type Shop = (typeof qualifiedShops)[number];
+  type Batch = ReturnType<TaskStore['listJobPublishBatches']>[number];
+  const results = new Map<string, { draft: DraftShopResult; batchId: string }>();
+  const newShops: Shop[] = [];
+  let mergedChunksCount = 0;
+  let batchedShopsCount = 0;
+  const batchingSummary = () => ({
+    merged_chunks_count: mergedChunksCount, batched_shops_count: batchedShopsCount,
+  });
 
-    const draftIds: unknown = draftRes.draft_ids;
-    if (!Array.isArray(draftIds) || !draftIds.every((id) => typeof id === 'string' && id.trim().length > 0) ||
-        new Set(draftIds).size !== draftRes.draft_success_count || draftIds.length !== draftRes.draft_success_count) {
-      return pendingReview(`无法核对店铺 ${shop.shop_id} 的草稿商品 ID，请在 ERP 检查本次采集结果`);
-    }
-    if (!existing && !attempt?.receipt) store.finishDraft(req.job_id, shop.shop_id, draftRes);
+  const pendingMatchedReview = (detail: string): StageRunResult | undefined => {
+    const pending = store.listPendingDraftAttempts(req.job_id);
+    if (!pending.length) return;
+    const shops = pending.map(({ shopId, sourceIds }) => ({ shop_id: shopId, source_ids: sourceIds }));
+    return {
+      job_id: req.job_id, module: req.module, step_index: req.step_index, status: 'awaiting_reconciliation',
+      summary: { shop_id: shops[0].shop_id, pending_shops: shops, warnings, ...batchingSummary() },
+      error_msg: `请核对 ERP 导入回执。原始商品：${shops.map(shop => `${shop.shop_id} ${JSON.stringify(shop.source_ids)}`).join('；')}。${detail}`,
+    };
+  };
+
+  const saveDraft = (shop: Shop, draft: DraftShopResult, existing?: Batch, hasReceipt = false) => {
+    const draftIds: unknown = draft.draft_ids;
+    if (!Array.isArray(draftIds) || !draftIds.every(id => typeof id === 'string' && id.trim().length > 0) ||
+        new Set(draftIds).size !== draft.draft_success_count || draftIds.length !== draft.draft_success_count) return false;
+
+    const batchId = existing?.batch_id ?? `${req.job_id}_shop_${shop.shop_id}`;
+    if (!existing && !hasReceipt) store.finishDraft(req.job_id, shop.shop_id, draft);
     if (draftIds.length && !existing) {
       store.createPublishBatch({
         batch_id: batchId,
         job_id: req.job_id,
         supplier_shop_id: shop.shop_id,
         target_top_n: topN,
-        draft_success_count: draftRes.draft_success_count,
-        draft_failed_count: draftRes.draft_failed_count,
-        report_json: { shop_name: shop.shop_name, warnings: draftRes.warnings, erp, draft_ids: draftIds,
-          target_shop_id: draftRes.target_shop_id, items: draftRes.items },
+        draft_success_count: draft.draft_success_count,
+        draft_failed_count: draft.draft_failed_count,
+        report_json: { shop_name: shop.shop_name, warnings: draft.warnings, erp, draft_ids: draftIds,
+          target_shop_id: draft.target_shop_id, items: draft.items },
       });
     }
+    results.set(shop.shop_id, { draft, batchId });
+    warnings.push(...(draft.warnings ?? []));
+    return true;
+  };
 
-    if (draftIds.length) batchIds.push(existing?.batch_id ?? batchId);
-    shopNames.push(shop.shop_name ?? shop.shop_id);
-    totalSuccess += draftRes.draft_success_count;
-    totalFailed += draftRes.draft_failed_count;
-    warnings.push(...(draftRes.warnings ?? []));
-    copyItems.push(...(draftRes.items ?? []));
-    prices.push(shop.douyin_price);
-    if (shop.estimated_margin !== null) {
-      margins.push(shop.estimated_margin);
+  const skipProcessedShop = (shopId: string) => {
+    store.rejectQualifiedItemsForProcessedShop(req.job_id, shopId);
+    warnings.push(`店铺 ${shopId} 已由其他任务处理，跳过采集`);
+  };
+
+  if (useOfferCopy) {
+    const pending = pendingMatchedReview('');
+    if (pending) return pending;
+  }
+  const existingBatches = store.listJobPublishBatches(req.job_id);
+  for (const shop of qualifiedShops) {
+    const existing = existingBatches.find(batch => batch.supplier_shop_id === shop.shop_id);
+    const attempt = store.draftAttempt(req.job_id, shop.shop_id);
+    if (!existing && !attempt && store.isShopAlreadyPublishedOrDrafted(shop.shop_id)) {
+      skipProcessedShop(shop.shop_id);
+      continue;
     }
+    const pendingReview = (message: string): StageRunResult => ({
+      job_id: req.job_id, module: req.module, step_index: req.step_index,
+      status: 'awaiting_reconciliation',
+      summary: { shop_id: shop.shop_id, ...(useOfferCopy && batchingSummary()) }, error_msg: message,
+    });
+    if (!existing && attempt && !attempt.receipt) {
+      return (useOfferCopy && pendingMatchedReview('')) ||
+        pendingReview(`店铺 ${shop.shop_id} 已开始导入，请核对 ERP 回执。原始商品：${attempt.source_ids}`);
+    }
+    let draft: DraftShopResult;
+    if (existing) {
+      draft = { ...JSON.parse(existing.report_json ?? '{}'), draft_success_count: existing.draft_success_count,
+        draft_failed_count: existing.draft_failed_count };
+    } else if (attempt?.receipt) {
+      draft = JSON.parse(String(attempt.receipt));
+    } else if (useOfferCopy) {
+      newShops.push(shop);
+      continue;
+    } else {
+      try {
+        draft = await web.draftTopProducts({ jobId: req.job_id, shopId: shop.shop_id, shopUrl: shop.shop_url, topN, erp,
+          beforeSave: ids => store.beginDraft(req.job_id, shop.shop_id, ids) });
+      } catch (error) {
+        const pending = store.draftAttempt(req.job_id, shop.shop_id);
+        if (pending) {
+          return pendingReview(`店铺 ${shop.shop_id} 导入结果待核对。原始商品：${pending.source_ids}。${String(error)}`);
+        }
+        if (store.isShopAlreadyPublishedOrDrafted(shop.shop_id)) {
+          skipProcessedShop(shop.shop_id);
+          continue;
+        }
+        throw error;
+      }
+    }
+    if (!saveDraft(shop, draft, existing, Boolean(attempt?.receipt))) {
+      return pendingReview(`无法核对店铺 ${shop.shop_id} 的草稿商品 ID，请在 ERP 检查本次采集结果`);
+    }
+  }
+
+  if (newShops.length) {
+    if (!web.matchedOfferTarget || !web.draftMatchedOffers) throw new Error('当前 ERP 未启用按商品链接复制');
+    const targetShopId = web.matchedOfferTarget();
+    const requestedTargetShop = typeof req.params.target_shop_id === 'string' ? req.params.target_shop_id.trim() : '';
+    if (requestedTargetShop && targetShopId !== requestedTargetShop) {
+      throw new Error(`当前 ERP 目标店铺（${targetShopId}）与任务授权目标店铺（${requestedTargetShop}）不一致`);
+    }
+    const rawSize = process.env.DOUDIAN_MATCHED_COPY_BATCH_SIZE?.trim() ?? '';
+    const size = /^\d+$/.test(rawSize) ? Number(rawSize) : 0;
+    const maxChunkOffers = size >= 1 && size <= 50 ? size : 20;
+    const mergeShops = process.env.DOUDIAN_MATCHED_COPY_MERGE_SHOPS !== 'false';
+    const shopsById = new Map(newShops.map(shop => [shop.shop_id, shop]));
+    const assigned = new Set<string>();
+    let remaining: Array<{ shopId: string; sourceIds: string[] }> = [];
+    for (const shop of newShops) {
+      let offers: string[];
+      if (useShopTopOffers) {
+        if (!web.list1688ShopTopOffers) throw new Error('当前浏览器适配器不支持读取 1688 供货店销量商品');
+        if (!shop.shop_url) throw new Error(`供货店 ${shop.shop_id} 缺少有效的 1688 店铺链接`);
+        offers = await web.list1688ShopTopOffers({ jobId: req.job_id, shopId: shop.shop_id, shopUrl: shop.shop_url, topN });
+      } else {
+        offers = store.listQualifiedOfferIds(req.job_id, shop.shop_id);
+      }
+      offers = [...new Set(offers)];
+      const available = offers.filter(id => !assigned.has(id) && !store.isOfferCopyBlocked(targetShopId, id));
+      const sourceIds = available.slice(0, topN);
+      if (offers.length !== available.length) {
+        warnings.push(`店铺 ${shop.shop_id} 有重复、已复制或提交待核对的商品`);
+      }
+      if (!offers.length) warnings.push(`店铺 ${shop.shop_id} 缺少可复制的 1688 商品 ID`);
+      sourceIds.forEach(id => assigned.add(id));
+      if (sourceIds.length) remaining.push({ shopId: shop.shop_id, sourceIds });
+    }
+
+    const job = store.getJob(req.job_id);
+    const targetStatus: 'draft' | 'off_shelf' =
+      job?.publish_policy === 'manual_review' || job?.publish_policy === 'auto' ? 'off_shelf' : 'draft';
+    // Every iteration removes a submitted chunk or at least one conflicting shop or source.
+    while (remaining.length) {
+      const pending = pendingMatchedReview('');
+      if (pending) return pending;
+      const [chunk] = planMatchedOfferChunks(remaining, maxChunkOffers, mergeShops);
+      let reserved = false;
+      try {
+        const items = await web.draftMatchedOffers({
+          jobId: req.job_id, targetShopId, sourceIds: chunk.flatMap(entry => entry.sourceIds),
+          ...(targetStatus === 'off_shelf' && { targetStatus }),
+          beforeSave: () => {
+            store.beginMatchedDraftBatch(req.job_id, targetShopId, chunk);
+            reserved = true;
+            if (chunk.length > 1) {
+              mergedChunksCount += 1;
+              batchedShopsCount += chunk.length;
+            }
+          },
+        });
+        if (!reserved) throw new Error('ERP 未返回可核对的提交记录');
+        const byShop = splitMatchedOfferReceipts(chunk, items);
+        for (const { shopId, sourceIds } of chunk) {
+          const receipt = matchedDraftResult(targetShopId, sourceIds, byShop.get(shopId));
+          if (receipt) saveDraft(shopsById.get(shopId)!, receipt);
+        }
+        const incomplete = pendingMatchedReview('ERP 未返回可核对的完整商品级回执');
+        if (incomplete) return incomplete;
+        remaining = remaining.slice(chunk.length);
+      } catch (error) {
+        const pending = pendingMatchedReview(String(error));
+        if (pending) return pending;
+        if (reserved || !(error instanceof MatchedDraftPreSubmitConflictError)) throw error;
+        warnings.push(error.message);
+        if (error.kind === 'shop' && chunk.some(entry => entry.shopId === error.id)) {
+          const shop = shopsById.get(error.id)!;
+          const attempt = store.draftAttempt(req.job_id, error.id);
+          if (attempt?.receipt) {
+            const existing = store.listJobPublishBatches(req.job_id).find(batch => batch.supplier_shop_id === error.id);
+            if (!saveDraft(shop, JSON.parse(String(attempt.receipt)), existing, true)) throw new Error('无法核对并发导入的草稿回执');
+          } else {
+            skipProcessedShop(error.id);
+          }
+          remaining = remaining.filter(entry => entry.shopId !== error.id);
+        } else if (error.kind === 'source' && chunk.some(entry => entry.sourceIds.includes(error.id))) {
+          remaining = remaining.map(entry => ({ ...entry, sourceIds: entry.sourceIds.filter(id => id !== error.id) }))
+            .filter(entry => entry.sourceIds.length > 0);
+        } else {
+          throw error;
+        }
+      }
+    }
+  }
+
+  for (const shop of qualifiedShops) {
+    const result = results.get(shop.shop_id);
+    if (!result) continue;
+    const { draft, batchId } = result;
+    if (draft.draft_success_count) batchIds.push(batchId);
+    shopNames.push(shop.shop_name ?? shop.shop_id);
+    totalSuccess += draft.draft_success_count;
+    totalFailed += draft.draft_failed_count;
+    copyItems.push(...(draft.items ?? []));
+    prices.push(shop.douyin_price);
+    if (shop.estimated_margin !== null) margins.push(shop.estimated_margin);
   }
 
   const minPrice = Math.min(...prices);
@@ -131,7 +243,7 @@ export async function runM5aDraft(
     margins.length > 0
       ? Math.round((margins.reduce((a, b) => a + b, 0) / margins.length) * 100)
       : 0;
-  const copyCounts = useMatchedOffers ? {
+  const copyCounts = useOfferCopy ? {
     copy_off_shelf_count: copyItems.filter(item => item.status === 'off_shelf').length,
     copy_failed_count: copyItems.filter(item => item.status === 'failed').length,
   } : {};
@@ -162,7 +274,7 @@ export async function runM5aDraft(
       warnings,
       ...(!qualifiedShops.length && { message: '本次任务无达标新店铺需要进入草稿箱' }),
       ...copyCounts,
-      ...(useMatchedOffers && { copy_items: copyItems }),
+      ...(useOfferCopy && { copy_items: copyItems, ...batchingSummary() }),
     },
     draft_report: draftReport,
   };
@@ -236,6 +348,8 @@ export async function runM5bPublish(
 
   let publishedProducts = 0;
   let publishedBatches = 0;
+  let mergedPublishChunks = 0;
+  let mergedVerifyChunks = 0;
   const completedBatches: string[] = [];
   const unresolvedBatches: Array<{
     batch_id: string;
@@ -249,7 +363,23 @@ export async function runM5bPublish(
   let deviceBlockedReason = '';
   let processedAnyBatch = false;
 
-  for (const { batch, authorization } of validation.scopes) {
+  const mergePublishBatches = process.env.DOUDIAN_PUBLISH_MERGE_BATCHES !== 'false';
+  const rawPublishSize = process.env.DOUDIAN_PUBLISH_BATCH_SIZE?.trim() ?? '';
+  const parsedPublishSize = /^\d+$/.test(rawPublishSize) ? Number(rawPublishSize) : 0;
+  const maxPublishChunkSize = parsedPublishSize >= 1 && parsedPublishSize <= 100 ? parsedPublishSize : 50;
+
+  type ScopeEntry = (typeof validation.scopes)[number];
+  type PreparedScope = ScopeEntry & {
+    approvedDraftIds: string[];
+    approvedSet: Set<string>;
+    mode: 'verify' | 'submit' | 'skip';
+    toVerify: string[];
+    eligibleToSubmit: string[];
+  };
+
+  const pendingScopes: PreparedScope[] = [];
+  for (const scope of validation.scopes) {
+    const { batch, authorization } = scope;
     const approvedDraftIds = authorization.draft_ids;
     const approvedSet = new Set(approvedDraftIds);
     if (batch.status === 'published') {
@@ -276,22 +406,7 @@ export async function runM5bPublish(
         continue;
       }
     }
-
-    if (batch.target_shop_id && web.matchedOfferTarget) {
-      let currentTarget: string;
-      try {
-        currentTarget = web.matchedOfferTarget();
-      } catch (error) {
-        deviceBlockedReason = error instanceof Error ? error.message : String(error);
-        break;
-      }
-      if (currentTarget !== batch.target_shop_id) {
-        deviceBlockedReason = `当前 ERP 目标店铺已变化（预期 ${batch.target_shop_id}，当前 ${currentTarget}），停止后续批次提交`;
-        break;
-      }
-    }
-
-    let items = store.ensurePublishItemResults(
+    const items = store.ensurePublishItemResults(
       job.job_id,
       batch.batch_id,
       batch.target_shop_id,
@@ -303,109 +418,38 @@ export async function runM5bPublish(
     const eligibleToSubmit = items
       .filter(item => item.status === 'pending' || (item.status === 'failed' && item.retryable))
       .map(item => item.draft_id);
-
-    const baseInput = {
-      jobId: job.job_id,
-      batchId: batch.batch_id,
-      shopId: batch.supplier_shop_id,
-      erp: batch.erp,
-      ...(batch.target_shop_id ? { targetShopId: batch.target_shop_id } : {}),
-    };
-
-    let detail = '';
-    let skippedBeforeSubmit = false;
     if (batch.status === 'publishing' || needsVerification.length > 0) {
       const toVerify = needsVerification.length > 0
         ? needsVerification
         : items.filter(item => !isPublishItemTerminal(item)).map(item => item.draft_id);
-      let verifiedCleanly = false;
-      if (toVerify.length > 0) {
-        try {
-          const rawVerify = await web.verifyPublished({ ...baseInput, draftIds: toVerify });
-          const outcomes = normalizePublishReceipts(toVerify, rawVerify, 'verify');
-          store.applyPublishItemReceipts(job.job_id, batch.batch_id, batch.target_shop_id, outcomes);
-          verifiedCleanly = true;
-        } catch (error) {
-          if (error instanceof CaptchaDetectedError) throw error;
-          detail = String(error);
-          store.markSubmittedItemsUnverified(
-            job.job_id,
-            batch.batch_id,
-            toVerify,
-            `核验失败，保持待核实：${detail}`,
-            'erp_verify_list',
-          );
-          if (isShopOrDeviceUnavailableError(error)) deviceBlockedReason = detail;
-        }
-      } else {
-        verifiedCleanly = true;
-      }
-
-      if (verifiedCleanly && !deviceBlockedReason) {
-        items = store.listBatchPublishItemResults(batch.batch_id).filter(item => approvedSet.has(item.draft_id));
-        const retryIds = items
-          .filter(item => (item.status === 'pending' && item.retryable) || (item.status === 'failed' && item.retryable))
-          .map(item => item.draft_id);
-        if (retryIds.length > 0) {
-          try {
-            const rawSubmit = await web.publishDraftBatch({
-              ...baseInput,
-              draftIds: retryIds,
-              beforeSubmit: () =>
-                store.recordPublishSubmitCheckpoint(job.job_id, batch.batch_id, batch.target_shop_id, retryIds),
-            });
-            const outcomes = normalizePublishReceipts(retryIds, rawSubmit, 'submit');
-            store.applyPublishItemReceipts(job.job_id, batch.batch_id, batch.target_shop_id, outcomes);
-          } catch (error) {
-            if (error instanceof CaptchaDetectedError) throw error;
-            detail = String(error);
-            store.markSubmittedItemsUnverified(
-              job.job_id,
-              batch.batch_id,
-              retryIds,
-              `重试提交未收到明确回执，等待核验：${detail}`,
-              'erp_submit_receipt',
-            );
-            if (isShopOrDeviceUnavailableError(error)) deviceBlockedReason = detail;
-          }
-        }
-      }
+      pendingScopes.push({ ...scope, approvedDraftIds, approvedSet, mode: 'verify', toVerify, eligibleToSubmit });
     } else if (eligibleToSubmit.length > 0) {
-      try {
-        const rawSubmit = await web.publishDraftBatch({
-          ...baseInput,
-          draftIds: eligibleToSubmit,
-          beforeSubmit: () =>
-            store.recordPublishSubmitCheckpoint(job.job_id, batch.batch_id, batch.target_shop_id, eligibleToSubmit),
-        });
-        const outcomes = normalizePublishReceipts(eligibleToSubmit, rawSubmit, 'submit');
-        store.applyPublishItemReceipts(job.job_id, batch.batch_id, batch.target_shop_id, outcomes);
-      } catch (error) {
-        if (error instanceof CaptchaDetectedError) throw error;
-        if (store.getPublishBatch(batch.batch_id)?.status === 'confirmed') {
-          if (!processedAnyBatch && unresolvedBatches.length === 0) {
-            // No submission was attempted on any batch yet. Keep approval and allow clean stage retry.
-            throw error;
-          }
-          detail = String(error);
-          skippedBeforeSubmit = true;
-          if (isShopOrDeviceUnavailableError(error)) deviceBlockedReason = detail;
-        } else {
-          detail = String(error);
-          store.markSubmittedItemsUnverified(
-            job.job_id,
-            batch.batch_id,
-            eligibleToSubmit,
-            `点击上架后未收到明确回执，等待核验：${detail}`,
-            'erp_submit_receipt',
-          );
-          if (isShopOrDeviceUnavailableError(error)) deviceBlockedReason = detail;
-        }
-      }
+      pendingScopes.push({ ...scope, approvedDraftIds, approvedSet, mode: 'submit', toVerify: [], eligibleToSubmit });
+    } else {
+      pendingScopes.push({ ...scope, approvedDraftIds, approvedSet, mode: 'skip', toVerify: [], eligibleToSubmit: [] });
     }
+  }
 
+  const checkTargetShopMatches = (targetShopId: string | null): boolean => {
+    if (!targetShopId || !web.matchedOfferTarget) return true;
+    let currentTarget: string;
+    try {
+      currentTarget = web.matchedOfferTarget();
+    } catch (error) {
+      deviceBlockedReason = error instanceof Error ? error.message : String(error);
+      return false;
+    }
+    if (currentTarget !== targetShopId) {
+      deviceBlockedReason = `当前 ERP 目标店铺已变化（预期 ${targetShopId}，当前 ${currentTarget}），停止后续批次提交`;
+      return false;
+    }
+    return true;
+  };
+
+  const finalizeScope = (entry: PreparedScope, detail: string, skippedBeforeSubmit: boolean) => {
     processedAnyBatch = true;
-    items = store.listBatchPublishItemResults(batch.batch_id).filter(item => approvedSet.has(item.draft_id));
+    const { batch, approvedSet } = entry;
+    const items = store.listBatchPublishItemResults(batch.batch_id).filter(item => approvedSet.has(item.draft_id));
     const published = items.filter(item => item.status === 'published');
     const terminalFailed = items.filter(item => item.status === 'failed' && !item.retryable);
     const retryableFailed = items.filter(item => item.status === 'failed' && item.retryable);
@@ -424,8 +468,7 @@ export async function runM5bPublish(
         missing_ids: missingIds,
         ...(detail && { detail }),
       });
-      if (deviceBlockedReason) break;
-      continue;
+      return;
     }
 
     store.updatePublishBatchStatus(
@@ -437,7 +480,189 @@ export async function runM5bPublish(
     publishedProducts += published.length;
     if (published.length > 0) publishedBatches += 1;
     completedBatches.push(batch.batch_id);
+  };
+
+  // Group compatible consecutive Doudian scopes sharing the same target shop and phase.
+  type ExecutionGroup = {
+    mode: PreparedScope['mode'];
+    erp: PreparedScope['batch']['erp'];
+    targetShopId: string | null;
+    entries: PreparedScope[];
+  };
+  const groups: ExecutionGroup[] = [];
+  for (const entry of pendingScopes) {
+    const entryIds = entry.mode === 'verify' ? entry.toVerify : entry.eligibleToSubmit;
+    const canMerge = mergePublishBatches &&
+      entry.batch.erp === 'doudian' &&
+      Boolean(entry.batch.target_shop_id) &&
+      (entry.mode === 'submit' || (entry.mode === 'verify' && entry.toVerify.length > 0));
+    const last = groups.at(-1);
+    const lastIds = last ? last.entries.flatMap(e => e.mode === 'verify' ? e.toVerify : e.eligibleToSubmit) : [];
+    const lastIdSet = new Set(lastIds);
+    const hasOverlap = entryIds.some(id => lastIdSet.has(id));
+    if (
+      canMerge &&
+      last &&
+      last.mode === entry.mode &&
+      last.erp === entry.batch.erp &&
+      last.targetShopId === entry.batch.target_shop_id &&
+      !hasOverlap &&
+      (entry.mode === 'verify' || lastIds.length + entryIds.length <= maxPublishChunkSize)
+    ) {
+      last.entries.push(entry);
+    } else {
+      groups.push({ mode: entry.mode, erp: entry.batch.erp, targetShopId: entry.batch.target_shop_id, entries: [entry] });
+    }
+  }
+
+  for (const group of groups) {
     if (deviceBlockedReason) break;
+    if (!checkTargetShopMatches(group.targetShopId)) break;
+
+    const first = group.entries[0]!;
+    const groupBatchId = group.entries.map(e => e.batch.batch_id).join(',');
+    const groupShopId = group.entries.length === 1 ? first.batch.supplier_shop_id : `${first.batch.supplier_shop_id}+${group.entries.length - 1}`;
+    const baseInput = {
+      jobId: job.job_id,
+      batchId: groupBatchId,
+      shopId: groupShopId,
+      erp: group.erp,
+      ...(group.targetShopId ? { targetShopId: group.targetShopId } : {}),
+    };
+
+    const details = new Map<string, string>();
+    const skippedBeforeSubmit = new Set<string>();
+
+    if (group.mode === 'verify') {
+      const verifyEntries = group.entries.filter(e => e.toVerify.length > 0);
+      const allToVerify = verifyEntries.flatMap(e => e.toVerify);
+      let verifiedCleanly = false;
+      if (allToVerify.length > 0) {
+        if (verifyEntries.length > 1) mergedVerifyChunks += 1;
+        try {
+          const rawVerify = await web.verifyPublished({ ...baseInput, draftIds: allToVerify });
+          const allOutcomes = normalizePublishReceipts(allToVerify, rawVerify, 'verify');
+          const byId = new Map(allOutcomes.map(outcome => [outcome.draft_id, outcome]));
+          for (const entry of verifyEntries) {
+            const batchOutcomes = entry.toVerify.map(id => byId.get(id)!);
+            store.applyPublishItemReceipts(job.job_id, entry.batch.batch_id, entry.batch.target_shop_id, batchOutcomes);
+          }
+          verifiedCleanly = true;
+        } catch (error) {
+          if (error instanceof CaptchaDetectedError) throw error;
+          const detail = String(error);
+          for (const entry of verifyEntries) {
+            details.set(entry.batch.batch_id, detail);
+            store.markSubmittedItemsUnverified(
+              job.job_id,
+              entry.batch.batch_id,
+              entry.toVerify,
+              `核验失败，保持待核实：${detail}`,
+              'erp_verify_list',
+            );
+          }
+          if (isShopOrDeviceUnavailableError(error)) deviceBlockedReason = detail;
+        }
+      } else {
+        verifiedCleanly = true;
+      }
+
+      if (verifiedCleanly && !deviceBlockedReason) {
+        const retryEntries = group.entries.map(entry => {
+          const freshItems = store.listBatchPublishItemResults(entry.batch.batch_id).filter(item => entry.approvedSet.has(item.draft_id));
+          const retryIds = freshItems
+            .filter(item => (item.status === 'pending' && item.retryable) || (item.status === 'failed' && item.retryable))
+            .map(item => item.draft_id);
+          return { entry, retryIds };
+        }).filter(item => item.retryIds.length > 0);
+        if (retryEntries.length > 0) {
+          const allRetryIds = retryEntries.flatMap(item => item.retryIds);
+          if (retryEntries.length > 1) mergedPublishChunks += 1;
+          try {
+            const rawSubmit = await web.publishDraftBatch({
+              ...baseInput,
+              batchId: retryEntries.map(item => item.entry.batch.batch_id).join(','),
+              draftIds: allRetryIds,
+              beforeSubmit: () => {
+                for (const { entry, retryIds } of retryEntries) {
+                  store.recordPublishSubmitCheckpoint(job.job_id, entry.batch.batch_id, entry.batch.target_shop_id, retryIds);
+                }
+              },
+            });
+            const allOutcomes = normalizePublishReceipts(allRetryIds, rawSubmit, 'submit');
+            const byId = new Map(allOutcomes.map(outcome => [outcome.draft_id, outcome]));
+            for (const { entry, retryIds } of retryEntries) {
+              store.applyPublishItemReceipts(job.job_id, entry.batch.batch_id, entry.batch.target_shop_id, retryIds.map(id => byId.get(id)!));
+            }
+          } catch (error) {
+            if (error instanceof CaptchaDetectedError) throw error;
+            const detail = String(error);
+            for (const { entry, retryIds } of retryEntries) {
+              details.set(entry.batch.batch_id, detail);
+              store.markSubmittedItemsUnverified(
+                job.job_id,
+                entry.batch.batch_id,
+                retryIds,
+                `重试提交未收到明确回执，等待核验：${detail}`,
+                'erp_submit_receipt',
+              );
+            }
+            if (isShopOrDeviceUnavailableError(error)) deviceBlockedReason = detail;
+          }
+        }
+      }
+    } else if (group.mode === 'submit') {
+      const allEligible = group.entries.flatMap(entry => entry.eligibleToSubmit);
+      if (group.entries.length > 1) mergedPublishChunks += 1;
+      try {
+        const rawSubmit = await web.publishDraftBatch({
+          ...baseInput,
+          draftIds: allEligible,
+          beforeSubmit: () => {
+            for (const entry of group.entries) {
+              store.recordPublishSubmitCheckpoint(job.job_id, entry.batch.batch_id, entry.batch.target_shop_id, entry.eligibleToSubmit);
+            }
+          },
+        });
+        const allOutcomes = normalizePublishReceipts(allEligible, rawSubmit, 'submit');
+        const byId = new Map(allOutcomes.map(outcome => [outcome.draft_id, outcome]));
+        for (const entry of group.entries) {
+          store.applyPublishItemReceipts(job.job_id, entry.batch.batch_id, entry.batch.target_shop_id, entry.eligibleToSubmit.map(id => byId.get(id)!));
+        }
+      } catch (error) {
+        if (error instanceof CaptchaDetectedError) throw error;
+        const allStillConfirmed = group.entries.every(entry => store.getPublishBatch(entry.batch.batch_id)?.status === 'confirmed');
+        if (allStillConfirmed) {
+          if (!processedAnyBatch && unresolvedBatches.length === 0) {
+            // No submission was attempted on any batch yet. Keep approval and allow clean stage retry.
+            throw error;
+          }
+          const detail = String(error);
+          for (const entry of group.entries) {
+            details.set(entry.batch.batch_id, detail);
+            skippedBeforeSubmit.add(entry.batch.batch_id);
+          }
+          if (isShopOrDeviceUnavailableError(error)) deviceBlockedReason = detail;
+        } else {
+          const detail = String(error);
+          for (const entry of group.entries) {
+            details.set(entry.batch.batch_id, detail);
+            store.markSubmittedItemsUnverified(
+              job.job_id,
+              entry.batch.batch_id,
+              entry.eligibleToSubmit,
+              `点击上架后未收到明确回执，等待核验：${detail}`,
+              'erp_submit_receipt',
+            );
+          }
+          if (isShopOrDeviceUnavailableError(error)) deviceBlockedReason = detail;
+        }
+      }
+    }
+
+    for (const entry of group.entries) {
+      finalizeScope(entry, details.get(entry.batch.batch_id) ?? '', skippedBeforeSubmit.has(entry.batch.batch_id));
+    }
   }
 
   const report = store.refreshPublishReport(job.job_id);
@@ -466,6 +691,8 @@ export async function runM5bPublish(
         unverified_count: (report?.counts.unverified ?? 0) + (report?.counts.pending ?? 0),
         missing_ids: allMissingIds,
         publish_report_status: report?.status ?? 'in_progress',
+        ...(mergedPublishChunks > 0 && { merged_publish_chunks: mergedPublishChunks }),
+        ...(mergedVerifyChunks > 0 && { merged_verify_chunks: mergedVerifyChunks }),
         ...(deviceBlockedReason && { device_blocked_reason: deviceBlockedReason }),
       },
       error_msg: errorMsg,
@@ -481,6 +708,8 @@ export async function runM5bPublish(
       confirmed_by: job.owner_id,
       published_batches: validation.scopes.length,
       published_products: publishedProducts,
+      ...(mergedPublishChunks > 0 && { merged_publish_chunks: mergedPublishChunks }),
+      ...(mergedVerifyChunks > 0 && { merged_verify_chunks: mergedVerifyChunks }),
       ...(report && { publish_report_status: report.status }),
     },
   };

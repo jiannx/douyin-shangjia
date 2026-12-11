@@ -1,6 +1,6 @@
 import sharp from 'sharp';
 import { describe, expect, it } from 'vitest';
-import { readDouyinDetail, readDouyinGrid, readDouyinHeroCrop, readRegularDouyinPrice } from '../../src/adapters/douyin-ocr.js';
+import { readDouyinDetail, readDouyinGrid, readRegularDouyinPrice } from '../../src/adapters/douyin-ocr.js';
 
 const size = { width: 1000, height: 2200 };
 const line = (text: string, left: number, right: number, top: number) => ({
@@ -56,7 +56,7 @@ describe('抖音本地 OCR', () => {
     expect(readRegularDouyinPrice('定金¥10')).toBeUndefined();
   });
 
-  it('在合并标签中定位「图集」点击坐标并兼容前缀与首字偏差', () => {
+  it('兼容商品标题前缀与首字偏差', () => {
     const hd = { width: 1440, height: 3200 };
     const merged = { text: '图集 评价 尺码', left: 1077, right: 1377, top: 1935, bottom: 1990, score: 0.96 };
     const detail = readDouyinDetail([
@@ -67,9 +67,6 @@ describe('抖音本地 OCR', () => {
     ], hd, '冬装秋冬季漂亮出片');
 
     expect(detail).toBeDefined();
-    expect(detail?.hasGalleryTab).toBe(true);
-    expect(detail?.galleryTap?.[0]).toBeCloseTo(1114.5, 1);
-    expect(detail?.galleryTap?.[1]).toBeCloseTo(1962.5, 1);
     expect(detail?.title).toBe('秋冬季漂亮出片灰色高领连衣裙子女2026新款');
 
     const activeGallery = readDouyinDetail([
@@ -78,26 +75,6 @@ describe('抖音本地 OCR', () => {
       { text: '已售11', left: 53, right: 199, top: 1739, bottom: 1802, score: 0.99 },
       { text: '抖音旗舰出片漂亮设计感小众针织连衣裙', left: 74, right: 1358, top: 2019, bottom: 2089, score: 0.99 },
     ], hd, '抖音旗舰出片漂亮设计感');
-    expect(activeGallery?.hasGalleryTab).toBe(false);
-    expect(activeGallery?.galleryTap).toBeUndefined();
-  });
-
-  it('通过状态栏和主图底边标签定位干净主图裁切框，缺失价格销量锚点时回退视觉模型', () => {
-    const hd = { width: 1440, height: 3200 };
-    const crop = readDouyinHeroCrop([
-      { text: '上午11:50', left: 230, right: 453, top: 68, bottom: 123, score: 0.99 },
-      { text: '找同款旗舰', left: 39, right: 312, top: 1437, bottom: 1510, score: 0.99 },
-      { text: '评他昼降', left: 1167, right: 1427, top: 1452, bottom: 1542, score: 0.67 },
-      { text: '最后1天¥145.9起', left: 106, right: 657, top: 1610, bottom: 1724, score: 0.99 },
-      { text: '已售500+', left: 55, right: 273, top: 1737, bottom: 1797, score: 0.99 },
-    ], hd);
-
-    expect(crop).toEqual({
-      left: 0,
-      top: 136,
-      width: 1440,
-      height: 1285,
-    });
-    expect(readDouyinHeroCrop([{ text: '上午11:50', left: 230, right: 453, top: 68, bottom: 123, score: 0.99 }], hd)).toBeUndefined();
+    expect(activeGallery).toMatchObject({ title: '出片漂亮设计感小众针织连衣裙', price: 189.8, salesCount: 11 });
   });
 });

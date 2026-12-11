@@ -11,9 +11,9 @@
 
 1. 业务主库采用单一 SQLite 文件（`data/shangjia.db`），与 n8n 自带运行库隔离。
 2. 数据库文件由本地 Node.js/TypeScript Worker 进程内的 `TaskStore` 模块**独占打开与读写**，建连时强制开启 `PRAGMA journal_mode = WAL;` 与 `PRAGMA busy_timeout = 5000;`。
-3. Worker 通过内部 HTTP 接受任务操作。飞书网关独立存储收件箱和卡片绑定，并通过通用任务接口与 Worker 交互，n8n 只访问飞书网关。见 [现行模块接口](../project-architecture.md)。
+3. n8n 通过 Worker 的内部 HTTP 接口读取任务、派发阶段并提交流转。看板集成在 Worker 内，直接读取当前状态和证据。见 [现行模块接口](../project-architecture.md)。
 
 ## 取舍与后果
 
-- **收益**：零数据库运维成本；单文件易于备份迁移；彻底消除跨进程 SQLite 文件锁冲突；`TaskStore` 成为清晰的可测接缝，便于离线单元测试。
-- **代价**：Worker 需多维护 4–5 个内部 CRUD 路由；若未来横向扩展到多机 [n8n Queue Mode](https://docs.n8n.io/deploy/host-n8n/configure-n8n/scaling/enable-queue-mode) 与多机 Worker，再将 `TaskStore` 内部实现切换为 PostgreSQL，外部契约不变。
+- Worker 集中管理业务数据，单机部署无需额外维护数据库服务。
+- n8n 经由 HTTP 访问业务数据。多机 Worker 部署需要重新评估存储方案。

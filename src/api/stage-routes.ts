@@ -13,6 +13,7 @@ import { stageDevice, stageDeviceLabel } from '../domain/stage-device.js';
 import type { DeviceRunner } from '../runner/device-runner.js';
 import { resolveCaptureImage } from '../store/capture-image.js';
 import type { TaskStore } from '../store/task-store.js';
+import type { ErpConfigValidator } from '../domain/erp-config.js';
 import type { JobTransition, PipelineStep, StageName, StageRunResult } from '../types.js';
 
 const VALID_STAGES = new Set<StageName>([
@@ -33,6 +34,7 @@ export interface StageApiRouterOptions {
   onCallbackEnqueued?: () => void;
   externalWebhookClients?: readonly ExternalWebhookClient[];
   internalToken?: string;
+  validateErpConfig?: ErpConfigValidator;
 }
 
 function isHttpUrl(value: unknown): value is string {
@@ -120,6 +122,9 @@ export function createStageApiRouter(
     } catch (error) {
       return res.status(400).json({ error: (error as Error).message });
     }
+
+    const configError = options.validateErpConfig?.(plan, { publishPolicy: policy });
+    if (configError) return res.status(400).json({ error: configError });
 
     const existing = store.getJob(resolvedJobId);
     if (existing) {
@@ -235,6 +240,9 @@ export function createStageApiRouter(
       }
     }
 
+    const configError = options.validateErpConfig?.(plan, { publishPolicy: policy });
+    if (configError) return res.status(400).json({ error: configError });
+
     const outcome = store.createOrDeduplicateWebhookJob({
       caller_id: caller.caller_id,
       event_id: cleanEventId,
@@ -305,6 +313,13 @@ export function createStageApiRouter(
     if (publish && !options.publishEnabled) {
       return res.status(409).json({ error: '当前环境停在草稿审批，未开启正式上架' });
     }
+    if (publish) {
+      const configError = options.validateErpConfig?.([
+        ...job.pipeline,
+        { module: 'M5b_Publish', params: {} },
+      ], { publishPolicy: job.publish_policy });
+      if (configError) return res.status(409).json({ error: configError });
+    }
     const targetBatchIds = parsedScopes
       ? Array.isArray(batch_ids)
         ? batch_ids.filter((id): id is string => typeof id === 'string')
@@ -357,6 +372,13 @@ export function createStageApiRouter(
 
     const job = store.getJob(job_id);
     if (!job) return res.status(404).json({ error: 'Job not found' });
+    if (moduleName === 'M5b_Publish') {
+      const configError = options.validateErpConfig?.([
+        ...job.pipeline,
+        { module: 'M5b_Publish', params: {} },
+      ], { publishPolicy: job.publish_policy });
+      if (configError) return res.status(409).json({ error: configError });
+    }
 
     let stageReq;
     try {
@@ -365,6 +387,7 @@ export function createStageApiRouter(
         moduleName,
         params as Record<string, unknown> | undefined,
         orchestrated ? { stepIndex: step_index, callbackUrl: resume_url } : undefined,
+        options.publishEnabled,
       );
     } catch (error) {
       return res.status(409).json({ error: (error as Error).message });
@@ -386,7 +409,7 @@ export function createStageApiRouter(
     if (stageReq.blocked_by_device) {
       if (sync) {
         return res.status(409).json({
-          error: `${stageDeviceLabel(stageReq.blocked_by_device)}正处于验证码暂停，等待原任务解除后继续`,
+          error: `${stageDeviceLabel(stageReq.blocked_by_device)}当前不可用，等待设备队列继续`,
           blocked_by_device: stageReq.blocked_by_device,
         });
       }

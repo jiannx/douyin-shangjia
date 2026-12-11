@@ -1,13 +1,19 @@
 import { DISCOVERY_TIMEOUT_MESSAGE } from '../domain/discovery-progress.js';
 import { runM5aDraft, runM5bPublish } from './publish-stages.js';
 import { calculateFloorPrice } from '../domain/floor-price.js';
-import { runEnrichFilter } from '../domain/enrich-engine.js';
-import { is1688OfferId, selectBest1688Supplier } from '../domain/sourcing-1688.js';
+import { runEnrichFilter, type EnrichResult } from '../domain/enrich-engine.js';
+import { parsePersisted1688Candidates } from '../domain/sourcing-1688.js';
+import { is1688OfferId } from '../domain/sourcing-1688.js';
 import { usesMatchedOfferCopy } from '../domain/pipeline.js';
 import { stageDevice } from '../domain/stage-device.js';
 import type { TaskStore } from '../store/task-store.js';
-import type { StageRunRequest, StageRunResult } from '../types.js';
+import type { CandidateItemRecord, StageRunRequest, StageRunResult } from '../types.js';
+import { persistSourcingCandidates, sourceItem, SourcingPrefetcher } from './sourcing-prefetch.js';
 import type { StageExecutor } from './device-runner.js';
+import {
+  discoveryMetrics, priceCheckMetrics, sourcingMetrics,
+  type DiscoveryMetrics, type PriceCheckMetrics, type SourcingMetrics,
+} from './stage-metrics.js';
 import {
   CaptchaDetectedError,
   normalizeCardTitle,
@@ -21,6 +27,7 @@ export interface PipelineExecutorDeps {
   mobile: MobileAutomationAdapter;
   web: WebAutomationAdapter;
   publishEnabled?: boolean;
+  sourcingPrefetchEnabled?: boolean;
 }
 
 /**
@@ -29,18 +36,45 @@ export interface PipelineExecutorDeps {
 export function createPipelineStageExecutor(deps: PipelineExecutorDeps): StageExecutor {
   const { store, mobile, web } = deps;
 
-  return async (req: StageRunRequest): Promise<StageRunResult> => {
+  const prefetcher = new SourcingPrefetcher(store, web);
+  const prefetchEnabled = deps.sourcingPrefetchEnabled ?? process.env.SOURCING_1688_PREFETCH !== 'false';
+
+  return async (req, context): Promise<StageRunResult> => {
+    const discovery = req.module === 'M1_Discover' ? discoveryMetrics() : undefined;
+    const priceCheck = req.module === 'M2_PriceCheck' ? priceCheckMetrics() : undefined;
+    const sourcing = req.module === 'M3_Sourcing' ? sourcingMetrics() : undefined;
     try {
+      if (req.module === 'M1_Discover' || req.module === 'M3_Sourcing') await prefetcher.discardTerminalJobs();
       switch (req.module) {
-        case 'M1_Discover':
-          return await runM1Discover(req, store, mobile);
+        case 'M1_Discover': {
+          const job = store.getJob(req.job_id);
+          const prefetch = context && prefetchEnabled && job?.status === 'running' &&
+            job.pipeline[req.step_index + 1]?.module === 'M3_Sourcing'
+            ? prefetcher.begin(req, context, usesMatchedOfferCopy(job.pipeline)) : undefined;
+          let succeeded = false;
+          try {
+            const result = await runM1Discover(req, store, mobile, discovery!, prefetch?.wake);
+            succeeded = result.status === 'done' && Number(result.summary.discovered_count) > 0;
+            return result;
+          } finally {
+            await prefetch?.finish(succeeded);
+          }
+        }
         case 'M2_PriceCheck':
-          return await runM2PriceCheck(req, store, mobile);
-        case 'M3_Sourcing':
-          return await runM3Sourcing(req, store, web);
+          return await runM2PriceCheck(req, store, mobile, priceCheck!);
+        case 'M3_Sourcing': {
+          const pausedItemId = await prefetcher.takeOver(req.job_id, sourcing!);
+          const result = await runM3Sourcing(req, store, web, sourcing!, pausedItemId);
+          prefetcher.complete(req.job_id);
+          return result;
+        }
         case 'M4_Enrich':
           return await runM4Enrich(req, store);
         case 'M5a_Draft': {
+          const job = store.getJob(req.job_id);
+          if (job && !job.pipeline.some(step => step.module === 'M4_Enrich')) {
+            prepareDraftSelectionWithoutEnrich(req.job_id, store);
+          }
           const result = await runM5aDraft(req, store, web);
           return {
             ...result,
@@ -74,12 +108,18 @@ export function createPipelineStageExecutor(deps: PipelineExecutorDeps): StageEx
           status: 'paused_captcha',
           device,
           summary: {
+            ...discovery, ...priceCheck, ...sourcing,
             message: err.message,
             ...(err.reason && { reason: err.reason }),
             ...(device && { device }),
           },
           screenshot_path: err.screenshotPath,
         };
+      }
+      if (sourcing) {
+        web.clearSourcingCache?.(req.job_id);
+        return { job_id: req.job_id, step_index: req.step_index, module: req.module,
+          status: 'failed', summary: sourcing, error_msg: err instanceof Error ? err.message : String(err) };
       }
       throw err;
     }
@@ -90,6 +130,8 @@ async function runM1Discover(
   req: StageRunRequest,
   store: TaskStore,
   mobile: MobileAutomationAdapter,
+  metrics: DiscoveryMetrics,
+  wakePrefetch?: () => void,
 ): Promise<StageRunResult> {
   const keyword = String(req.params.keyword ?? '男装');
   const salesMin = Number(req.params.sales_min ?? 10);
@@ -103,19 +145,21 @@ async function runM1Discover(
   const ids = new Set(existing.map(item => item.douyin_item_id).filter(Boolean));
   let discoveredCount = existing.length;
   const saveItem = (item: DiscoveredDouyinItem) => {
-    if (!withinTime()) return;
+    if (!withinTime()) return false;
     const title = normalizeCardTitle(item.title);
     const id = item.douyin_item_id;
-    if (!title || discoveredCount >= limit || titles.has(title) || (id && ids.has(id))) return;
+    if (!title || discoveredCount >= limit || titles.has(title) || (id && ids.has(id))) return false;
     store.insertCandidateItem({
       item_id: `${req.job_id}_item_${discoveredCount + 1}`, job_id: req.job_id, douyin_item_id: id ?? null,
       douyin_title: item.title, douyin_price: item.price, douyin_sales: item.sales, image_path: item.image_path,
       douyin_detail_screenshot_path: item.detail_screenshot_path,
     });
+    wakePrefetch?.();
     titles.add(title);
     if (id) ids.add(id);
     discoveredCount += 1;
     store.recordDiscoveryEvent(req.job_id, { kind: 'accepted', title: item.title });
+    return true;
   };
   const discovery = discoveredCount >= limit ? [] : await mobile.discoverDouyinItems({
     jobId: req.job_id,
@@ -125,6 +169,7 @@ async function runM1Discover(
     limit: limit - discoveredCount,
     existingTitles,
     deadlineMs,
+    metrics,
     onItem: saveItem,
     onProgress: event => {
       if (withinTime()) store.recordDiscoveryEvent(req.job_id, event);
@@ -143,8 +188,9 @@ async function runM1Discover(
     status: incomplete ? 'failed' : 'done',
     ...(incomplete && { error_msg: stopReason === 'time_limit_reached'
       ? DISCOVERY_TIMEOUT_MESSAGE : '抖音选品未达到目标，处理后可继续补足。' }),
-    summary: { keyword, target_count: limit, discovered_count: discoveredCount, stop_reason: stopReason,
+    summary: { keyword, target_count: limit, discovered_count: discoveredCount, stop_reason: stopReason, ...metrics,
       ...(!Array.isArray(discovery) && {
+        ...discovery.metrics,
         search_retries: discovery.searchRetries, logo_rejected_count: discovery.logoRejectedCount, detail: discovery.detail,
       }) },
   };
@@ -154,38 +200,75 @@ async function runM2PriceCheck(
   req: StageRunRequest,
   store: TaskStore,
   mobile: MobileAutomationAdapter,
+  metrics: PriceCheckMetrics,
 ): Promise<StageRunResult> {
   const minPriceRatio = Number(req.params.min_price_ratio ?? 0.15);
+  const job = store.getJob(req.job_id);
+  const scope = req.params.scope ?? 'all';
   const items = store.listJobItems(req.job_id);
-  let matchedCount = 0;
+  let fallbackCheckedCount = 0;
+  let qualifiedCheckedCount = 0;
+  const check = async (item: CandidateItemRecord) => {
+    const rawCandidates = await mobile.searchPddByImage({
+      jobId: req.job_id,
+      itemId: item.item_id,
+      localImagePath: item.image_path,
+      metrics,
+      ...(req.params.link_mode === 'floor_only' && {
+        link: { mode: 'floor_only', douyinPrice: item.douyin_price, minPriceRatio },
+      }),
+    });
+    const cleaned = calculateFloorPrice(item.douyin_price, rawCandidates, { minPriceRatio });
+    store.updateItemPddPrice(item.item_id, rawCandidates, cleaned.floorPrice);
+  };
 
   try {
-    for (const item of items) {
-      if (item.pdd_raw_prices_json !== null) {
-        if (item.pdd_floor_price !== null) matchedCount += 1;
-        continue;
+    if (scope !== 'deferred_enrich') {
+      for (const item of items) {
+        if (item.pdd_raw_prices_json === null) await check(item);
       }
-      const rawCandidates = await mobile.searchPddByImage({
-        jobId: req.job_id,
-        itemId: item.item_id,
-        localImagePath: item.image_path,
-      });
-      const cleaned = calculateFloorPrice(item.douyin_price, rawCandidates, { minPriceRatio });
-      store.updateItemPddPrice(item.item_id, rawCandidates, cleaned.floorPrice);
-      if (cleaned.floorPrice !== null) {
-        matchedCount += 1;
+    } else {
+      const enrich = job?.pipeline[req.step_index + 1];
+      if (job?.pipeline[req.step_index - 1]?.module !== 'M3_Sourcing' || enrich?.module !== 'M4_Enrich') {
+        throw new Error('deferred_enrich 仅用于 1688 图搜后、核算毛利前的拼多多比价');
+      }
+      const useMatchedOffers = usesMatchedOfferCopy(job.pipeline);
+      for (const item of items) {
+        if (item.supplier_shop_id !== null && (!useMatchedOffers || is1688OfferId(item.source_1688_offer_id)) &&
+          !(item.source_1688_price !== null && item.source_1688_price > 0) && item.pdd_raw_prices_json === null) {
+          await check(item);
+          fallbackCheckedCount += 1;
+        }
+      }
+
+      // Fill evidence for the initial qualified set, then re-evaluate after
+      // each pass because another job may have reserved a supplier shop.
+      for (let pass = 0; ; pass += 1) {
+        const missing = missingQualifiedQuotes(evaluateEnrich(req.job_id, store, enrich.params));
+        if (!missing.length) break;
+        if (pass === 3) throw new Error('供货店铺历史持续变化，请重试拼多多比价以补齐证据。');
+        for (const item of missing) {
+          await check(item);
+          qualifiedCheckedCount += 1;
+        }
       }
     }
   } finally {
     await mobile.releaseMobileSession?.();
   }
 
+  const checked = store.listJobItems(req.job_id).filter(item => item.pdd_raw_prices_json !== null);
   return {
     job_id: req.job_id,
     step_index: req.step_index,
     module: req.module,
     status: 'done',
-    summary: { checked_count: items.length, matched_floor_price_count: matchedCount },
+    summary: {
+      scope, checked_count: checked.length,
+      matched_floor_price_count: checked.filter(item => item.pdd_floor_price !== null).length,
+      fallback_checked_count: fallbackCheckedCount, qualified_checked_count: qualifiedCheckedCount,
+      skipped_count: items.length - checked.length, ...metrics,
+    },
   };
 }
 
@@ -193,60 +276,72 @@ async function runM3Sourcing(
   req: StageRunRequest,
   store: TaskStore,
   web: WebAutomationAdapter,
+  metrics: SourcingMetrics,
+  pausedItemId?: string,
 ): Promise<StageRunResult> {
   const items = store.listJobItems(req.job_id);
   const useMatchedOffers = usesMatchedOfferCopy(store.getJob(req.job_id)?.pipeline);
-  let sourcedCount = 0;
-
-  for (const item of items) {
-    if (item.supplier_shop_id !== null && (!useMatchedOffers || is1688OfferId(item.source_1688_offer_id))) {
-      sourcedCount += 1;
-      continue;
-    }
-    const candidates = await web.search1688ByImage({
-      jobId: req.job_id,
-      itemId: item.item_id,
-      localImagePath: item.image_path,
-    });
-    const eligible = useMatchedOffers ? candidates.filter(candidate => is1688OfferId(candidate?.offerId)) : candidates;
-    if (useMatchedOffers && candidates.length && !eligible.length) {
-      throw new Error('1688 图搜返回了货源，但未核验到商品链接，无法按商品复制。');
-    }
-    const best = selectBest1688Supplier(eligible, { requireDropshipping: true });
-    if (!best) {
-      store.updateItemSourcing(item.item_id, null, null);
-      continue;
-    }
-
-    store.upsertSupplierShop({
-      shop_id: best.shopId,
-      shop_name: best.shopName,
-      shop_url: best.shopUrl,
-      supports_dropshipping: best.supportsDropshipping,
-      repeat_buyer_rate: best.repeatBuyerRate,
-      rating_score: best.ratingScore,
-      last_job_id: req.job_id,
-    });
-    store.updateItemSourcing(item.item_id, best.shopId, best.unitPrice ?? null, best.offerId);
-    sourcedCount += 1;
+  const tail = items.filter(item => item.sourcing_status !== 'no_supplier' &&
+    (item.sourcing_status !== 'matched' || (useMatchedOffers && !is1688OfferId(item.source_1688_offer_id))));
+  // Re-enter the retained browser session before opening any other item.
+  const resumeIndex = tail.findIndex(item => item.item_id === pausedItemId);
+  if (resumeIndex >= 0) {
+    const [resumed] = tail.splice(resumeIndex, 1);
+    metrics.tail_count += 1;
+    await sourceItem(store, web, resumed, useMatchedOffers, metrics);
   }
+  if (tail.length > 1 && typeof web.search1688ByImagesBatch === 'function') {
+    const started = performance.now();
+    const detailBefore = metrics.detail_ms;
+    try {
+      await web.search1688ByImagesBatch({
+        jobId: req.job_id,
+        items: tail.map(item => ({ itemId: item.item_id, localImagePath: item.image_path })),
+        metrics,
+        onItemResult: (itemId, candidates) => {
+          const item = tail.find(candidate => candidate.item_id === itemId);
+          if (!item) throw new Error(`Unknown sourcing item: ${itemId}`);
+          persistSourcingCandidates(store, item, candidates, useMatchedOffers);
+          metrics.tail_count += 1;
+        },
+        onItemError: (itemId, error) => {
+          const item = tail.find(candidate => candidate.item_id === itemId);
+          if (!item) return;
+          store.recordItemSourcingResult(item.item_id, {
+            status: 'failed', error: error instanceof Error ? error.message : String(error),
+          });
+        },
+      });
+    } finally {
+      metrics.search_ms += Math.max(0, performance.now() - started - (metrics.detail_ms - detailBefore));
+    }
+  } else {
+    for (const item of tail) {
+      metrics.tail_count += 1;
+      await sourceItem(store, web, item, useMatchedOffers, metrics);
+    }
+  }
+  const sourcedCount = store.listJobItems(req.job_id).filter(item => item.sourcing_status === 'matched').length;
 
   return {
     job_id: req.job_id,
     step_index: req.step_index,
     module: req.module,
     status: 'done',
-    summary: { total_items: items.length, sourced_count: sourcedCount },
+    summary: { total_items: items.length, sourced_count: sourcedCount, ...metrics },
   };
 }
 
-async function runM4Enrich(req: StageRunRequest, store: TaskStore): Promise<StageRunResult> {
-  const minMargin = Number(req.params.min_margin ?? 0.35);
-  const maxShops =
-    req.params.max_shops !== undefined ? Number(req.params.max_shops) : undefined;
-
-  const useMatchedOffers = usesMatchedOfferCopy(store.getJob(req.job_id)?.pipeline);
-  const items = store.listJobItems(req.job_id);
+function evaluateEnrich(
+  jobId: string,
+  store: TaskStore,
+  params: StageRunRequest['params'],
+  options: { ignoreMargin?: boolean } = {},
+) {
+  const minMargin = Number(params.min_margin ?? 0.35);
+  const maxShops = params.max_shops === undefined ? undefined : Number(params.max_shops);
+  const useMatchedOffers = usesMatchedOfferCopy(store.getJob(jobId)?.pipeline);
+  const items = store.listJobItems(jobId);
   const enrichInput = items.map((item) => {
     const shop = item.supplier_shop_id ? store.getSupplierShop(item.supplier_shop_id) : null;
     return {
@@ -258,18 +353,65 @@ async function runM4Enrich(req: StageRunRequest, store: TaskStore): Promise<Stag
       source_1688_offer_id: item.source_1688_offer_id,
       supplier_shop_name: shop?.shop_name ?? null,
       supplier_shop_url: shop?.shop_url ?? null,
+      sourcing_candidates: parsePersisted1688Candidates(item.sourcing_candidates_json),
     };
   });
 
-  const result = runEnrichFilter(enrichInput, store, { minMargin, maxShops, useMatchedOffers });
-  for (const decision of result.decisions) {
-    store.updateItemEnrichDecision(
-      decision.item_id,
-      decision.decision,
-      decision.estimated_margin,
-      decision.reason ?? null,
-    );
-  }
+  return {
+    items,
+    result: runEnrichFilter(enrichInput, store, { minMargin, maxShops, useMatchedOffers, ignoreMargin: options.ignoreMargin }),
+  };
+}
+
+function toStoreEnrichDecisions(jobId: string, result: EnrichResult) {
+  const promotedCount = result.decisions.filter(decision => decision.selected_supplier?.promoted_from_pool).length;
+  return {
+    ...result,
+    promoted_from_pool_count: promotedCount,
+    decisions: result.decisions.map(({ selected_supplier, ...decision }) => ({
+      ...decision,
+      ...(selected_supplier?.promoted_from_pool && { selected_supplier: {
+        shop: { shop_id: selected_supplier.shop_id, shop_name: selected_supplier.shop_name,
+          shop_url: selected_supplier.shop_url, supports_dropshipping: selected_supplier.supports_dropshipping,
+          repeat_buyer_rate: selected_supplier.repeat_buyer_rate, rating_score: selected_supplier.rating_score,
+          last_job_id: jobId },
+        price: selected_supplier.unit_price, offer_id: selected_supplier.offer_id,
+      } }),
+    })),
+  } as unknown as EnrichResult & { promoted_from_pool_count: number };
+}
+
+function prepareDraftSelectionWithoutEnrich(jobId: string, store: TaskStore): void {
+  store.evaluateAndApplyEnrichDecisions<EnrichResult & { promoted_from_pool_count: number }>(() => {
+    const items = store.listJobItems(jobId);
+    if (!items.some(item => item.filter_decision === 'pending')) return null;
+    if (store.listJobPublishBatches(jobId).length || store.listPendingDraftAttempts(jobId).length) return null;
+    const evaluation = evaluateEnrich(jobId, store, {}, { ignoreMargin: true });
+    return toStoreEnrichDecisions(jobId, evaluation.result);
+  });
+}
+
+function missingQualifiedQuotes({ items, result }: ReturnType<typeof evaluateEnrich>): CandidateItemRecord[] {
+  const qualified = new Set(result.decisions.filter(item => item.decision === 'qualified').map(item => item.item_id));
+  return items.filter(item => item.pdd_raw_prices_json === null && qualified.has(item.item_id));
+}
+
+async function runM4Enrich(req: StageRunRequest, store: TaskStore): Promise<StageRunResult> {
+  const priceCheck = store.getJob(req.job_id)?.pipeline[req.step_index - 1];
+  const deferred = priceCheck?.module === 'M2_PriceCheck' && priceCheck.params.scope === 'deferred_enrich';
+  let writeStarted = 0;
+  const result = store.evaluateAndApplyEnrichDecisions<EnrichResult & { promoted_from_pool_count: number }>(() => {
+    const evaluation = evaluateEnrich(req.job_id, store, req.params);
+    writeStarted = performance.now();
+    if (deferred && missingQualifiedQuotes(evaluation).length) return null;
+    return toStoreEnrichDecisions(req.job_id, evaluation.result);
+  });
+  if (!result) return {
+    job_id: req.job_id, step_index: req.step_index, module: req.module, status: 'failed',
+    summary: { stop_reason: 'missing_deferred_price_evidence' },
+    error_msg: '供货店铺历史已变化，重试任务可补齐新入围商品的拼多多证据。',
+  };
+  const dbWriteMs = performance.now() - writeStarted;
 
   return {
     job_id: req.job_id,
@@ -278,6 +420,8 @@ async function runM4Enrich(req: StageRunRequest, store: TaskStore): Promise<Stag
     status: 'done',
     summary: {
       ...result.stats,
+      promoted_from_pool_count: result.promoted_from_pool_count,
+      db_write_ms: dbWriteMs,
       qualified_shop_ids: result.qualifiedShops.map((s) => s.shop_id),
     },
   };

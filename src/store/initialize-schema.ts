@@ -63,8 +63,18 @@ export function initializeSchema(db: DatabaseSync, schema: string): void {
         UPDATE stage_executions SET claimed_at = datetime('now');
       `);
     }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('candidate_items') WHERE name='sourcing_status'").get()) {
+      db.exec(`
+        ALTER TABLE candidate_items ADD COLUMN sourcing_status TEXT NOT NULL DEFAULT 'pending'
+          CHECK (sourcing_status IN ('pending', 'matched', 'no_supplier', 'failed'));
+        UPDATE candidate_items SET sourcing_status = 'matched' WHERE supplier_shop_id IS NOT NULL;
+      `);
+    }
     if (!db.prepare("SELECT 1 FROM pragma_table_info('candidate_items') WHERE name='source_1688_offer_id'").get()) {
       db.exec('ALTER TABLE candidate_items ADD COLUMN source_1688_offer_id TEXT');
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('candidate_items') WHERE name='sourcing_candidates_json'").get()) {
+      db.exec('ALTER TABLE candidate_items ADD COLUMN sourcing_candidates_json TEXT');
     }
     if (!db.prepare("SELECT 1 FROM pragma_table_info('candidate_items') WHERE name='douyin_detail_screenshot_path'").get()) {
       db.exec('ALTER TABLE candidate_items ADD COLUMN douyin_detail_screenshot_path TEXT');

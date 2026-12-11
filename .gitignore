@@ -4,7 +4,9 @@ data/
 .env
 .env.acceptance
 .env.acceptance.*
-!.env.acceptance.example
+.env.test
+.env.test.*
+!.env.test.example
 *.db
 *.db-wal
 *.db-shm

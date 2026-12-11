@@ -63,6 +63,7 @@ function getDirectTargets(workflow: N8nWorkflow, sourceName: string): string[] {
 export function lintN8nWorkflows(dir = path.resolve('n8n')): { files: number; webhooks: string[]; errors: string[] } {
   const errors: string[] = [];
   const webhookOwners = new Map<string, string>();
+  const workflowNames = new Map<string, string>();
 
   if (!fs.existsSync(dir)) {
     return { files: 0, webhooks: [], errors: [`目录不存在: ${dir}（修复：确认仓库根目录包含 n8n/）`] };
@@ -95,8 +96,15 @@ export function lintN8nWorkflows(dir = path.resolve('n8n')): { files: number; we
       continue;
     }
 
-    if (!workflow.name || typeof workflow.name !== 'string') {
+    const workflowName = typeof workflow.name === 'string' ? workflow.name.trim() : '';
+    if (!workflowName) {
       errors.push(`${file}: 缺少工作流 name 字段（修复：在顶层添加 "name"）`);
+    } else if (workflowNames.has(workflowName)) {
+      errors.push(
+        `${file}: 工作流名称 "${workflowName}" 与 ${workflowNames.get(workflowName)} 重复（修复：保证每个工作流 name 唯一以支持幂等导入）`,
+      );
+    } else {
+      workflowNames.set(workflowName, file);
     }
     if (!Array.isArray(workflow.nodes) || workflow.nodes.length === 0) {
       errors.push(`${file}: nodes 必须是非空数组`);

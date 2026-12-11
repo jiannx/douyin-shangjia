@@ -25,13 +25,6 @@ function screenLines(lines: OcrLine[], size: Size): ScreenLine[] {
   return filterValidLines(lines, size, .88);
 }
 
-function locateSubstring(line: OcrLine, keyword: string): Point {
-  const index = line.text.indexOf(keyword);
-  if (index < 0 || !line.text.length) return center(line);
-  const x = line.left + (line.right - line.left) * ((index + keyword.length / 2) / line.text.length);
-  return [x, (line.top + line.bottom) / 2];
-}
-
 function parseSales(text: string): number | undefined {
   const match = text.match(salesPattern);
   if (!match) return;
@@ -120,52 +113,9 @@ export function readDouyinDetail(lines: OcrLine[], size: Size, expectedTitle: st
   if (!title || data.some(line => Math.abs(line.y - title.y) < .04 && /已减平台券|剩\s*\d\d:\d\d/.test(line.text))) return;
   const continuation = data.find(line => line.y - title.y > .012 && line.y - title.y < .036 && line.x < .10 &&
     line.right - line.left > size.width * .17 && /[\u3400-\u9fff]/.test(line.text) && !promotion.test(line.text));
-  const galleryLine = data.find(line =>
-    line.x > .45 && line.y > .30 && line.y < sold.y &&
-    /图集/.test(line.text) && !/图集\s*\d+\s*\/\s*\d+/.test(line.text),
-  );
   return {
     title: title.text.replace(badgePrefix, '') + (continuation?.text ?? ''),
     price,
     salesCount: parseSales(sold.text)!,
-    hasGalleryTab: Boolean(galleryLine),
-    ...(galleryLine && { galleryTap: locateSubstring(galleryLine, '图集') }),
   };
-}
-
-export function readDouyinHeroCrop(lines: OcrLine[], size: Size): {
-  left: number; top: number; width: number; height: number;
-} | undefined {
-  if (size.width < 200 || size.height <= 0) return;
-  const data = screenLines(lines, size);
-  const sold = data.filter(line => line.y > .40 && line.y < .87 && parseSales(line.text) !== undefined)[0];
-  const price = data.find(line => line.x < .5 && line.y > .35 && line.y <= (sold ? sold.y + .025 : .85) &&
-    pricePattern.test(line.text));
-  const lowerAnchorTop = price?.top ?? sold?.top;
-  if (lowerAnchorTop === undefined) return;
-
-  const statusBottom = data.reduce((max, line) =>
-    line.bottom < size.height * .055 ? Math.max(max, line.bottom) : max, 0);
-  const top = Math.max(Math.round(size.height * .042), Math.ceil(statusBottom + size.height * .004));
-
-  const overlays = filterValidLines(lines, size, .60).filter(line =>
-    line.top >= size.height * .30 &&
-    line.bottom <= lowerAnchorTop &&
-    line.top < lowerAnchorTop &&
-    (line.top >= lowerAnchorTop - size.height * .09 || /图集|视频|评价|找同款|直播同款|运费|尺码/.test(line.text)),
-  );
-  const bottom = overlays.length
-    ? Math.floor(Math.min(...overlays.map(line => line.top)) - size.height * .005)
-    : Math.floor(lowerAnchorTop - size.height * .055);
-
-  const cropHeight = bottom - top;
-  if (
-    cropHeight < Math.max(200, Math.round(size.width * .55)) ||
-    cropHeight > Math.round(size.height * .65) ||
-    top < 0 ||
-    top + cropHeight > size.height
-  ) {
-    return;
-  }
-  return { left: 0, top, width: size.width, height: cropHeight };
 }

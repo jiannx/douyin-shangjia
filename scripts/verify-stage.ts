@@ -1,6 +1,8 @@
 import { mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { parseArgs } from 'node:util';
+import { pathToFileURL } from 'node:url';
+import { parseArgs, promisify } from 'node:util';
+import { execFile } from 'node:child_process';
 import { calculateFloorPrice } from '../src/domain/floor-price.js';
 import { normalizeNewStep } from '../src/domain/pipeline.js';
 import { is1688OfferId, parse1688ShopId } from '../src/domain/sourcing-1688.js';
@@ -9,12 +11,24 @@ import { createPipelineStageExecutor } from '../src/runner/real-stage-executor.j
 import { TaskStore } from '../src/store/task-store.js';
 import type { StageName } from '../src/types.js';
 import { acceptanceRoot, required } from './acceptance-env.js';
+import { resolveAdbDeviceId } from './stack.js';
 import { fixtureAdapters, sample, stages, type StageFixture } from './stage-fixture.js';
 
-const usage = 'pnpm test:stage <M1|M2|M3|M4|M5a|M5b> [--fixture file.json] [--live] [--env .env.acceptance] [--approve-publish] [--resume run-id] [--draft-receipt file.json]';
+const usage = 'pnpm test:stage <M1|M2|M3|M4|M5a|M5b> [--fixture file.json] [--live] [--env .env.test] [--approve-publish] [--resume run-id] [--draft-receipt file.json]';
 const runRoot = path.join(acceptanceRoot, 'runs');
 const jobId = 'acceptance';
 const owner = 'local-acceptance';
+const execFileAsync = promisify(execFile);
+
+export async function resolveVerifyAndroidDevice(env: NodeJS.ProcessEnv = process.env,
+  readAdbDevices: () => Promise<string> = async () => {
+    const { stdout } = await execFileAsync('adb', ['devices'], { timeout: 5_000 });
+    return String(stdout);
+  }): Promise<string> {
+  const configured = env.ANDROID_DEVICE_ID?.trim();
+  if (configured) return resolveAdbDeviceId(configured, '');
+  return resolveAdbDeviceId(undefined, await readAdbDevices());
+}
 
 function uniqueIds(value: unknown): value is string[] {
   return Array.isArray(value) && value.every(id => typeof id === 'string' && id.trim()) &&
@@ -79,7 +93,7 @@ async function main() {
   const live = Boolean(values.live);
   if (live && process.env.ACCEPTANCE_STACK !== 'true') throw new Error('请通过 pnpm test:stage 启动真机验收');
   if (live && stage === 'M5b_Publish' && (!values['approve-publish'] || process.env.ACCEPTANCE_PUBLISH !== 'true')) {
-    throw new Error('上架测试需要 ACCEPTANCE_PUBLISH=true 和 --approve-publish');
+    throw new Error('上架测试需要 TEST_PUBLISH=true 和 --approve-publish');
   }
   if (live && stage !== 'M4_Enrich') required(process.env, 'MIDSCENE_MODEL_API_KEY');
   if (values.resume && (values.fixture || !/^run-[a-zA-Z0-9]+$/.test(values.resume))) throw new Error('请用原验收运行 ID 续跑');
@@ -94,7 +108,7 @@ async function main() {
   if (previous && (previous.stage !== stage || previous.live !== live)) throw new Error('续跑需要原阶段和运行模式');
   const fixture: StageFixture = previous?.fixture ?? (values.fixture ? JSON.parse(await readFile(values.fixture, 'utf8')) : sample);
   let resource: string | undefined;
-  if (live && ['M1_Discover', 'M2_PriceCheck'].includes(stage)) resource = required(process.env, 'ANDROID_DEVICE_ID');
+  if (live && ['M1_Discover', 'M2_PriceCheck'].includes(stage)) resource = await resolveVerifyAndroidDevice();
   if (live && (stage === 'M5a_Draft' || stage === 'M5b_Publish')) {
     const erp = stage === 'M5a_Draft'
       ? normalizeNewStep(stage, fixture.params ?? {}).params.erp : fixture.batch?.erp;
@@ -135,7 +149,7 @@ async function main() {
     let runner: DeviceRunner;
     if (live && stage !== 'M4_Enrich') {
       const { createLiveRunner } = await import('../src/runner/live-runner.js');
-      ({ runner, disconnect } = createLiveRunner(store, { acceptance: true, captureDir }));
+      ({ runner, disconnect } = await createLiveRunner(store, { acceptance: true, captureDir }));
     } else {
       runner = new DeviceRunner(store, createPipelineStageExecutor({ store, ...fixtureAdapters(fixture) }));
     }
@@ -166,4 +180,6 @@ async function main() {
   }
 }
 
-main().catch(error => { console.error(error instanceof Error ? error.message : error); process.exitCode = 1; });
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  main().catch(error => { console.error(error instanceof Error ? error.message : error); process.exitCode = 1; });
+}

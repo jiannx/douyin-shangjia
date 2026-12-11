@@ -4,6 +4,7 @@ import type { Alibaba1688ShopCandidate } from '../domain/sourcing-1688.js';
 import type { StageName } from '../types.js';
 import type { OfferCopyReceipt } from '../domain/offer-copy.js';
 import type { PublishBatchExecutionResult, VerifyPublishedResult } from '../domain/publish-verification.js';
+import type { DiscoveryMetrics, PriceCheckMetrics, SourcingMetrics } from './stage-metrics.js';
 
 export const ANDROID_SCREEN_ASLEEP_MESSAGE = 'Android 屏幕处于休眠，请唤醒并解锁设备后重试';
 export type ManualPauseReason = 'login_required' | 'security_verification' | 'android_unlock_required';
@@ -40,6 +41,7 @@ export interface DouyinDiscoveryResult {
   searchRetries: number;
   logoRejectedCount: number;
   detail?: string;
+  metrics?: DiscoveryMetrics;
 }
 
 export interface DouyinDiscoveryInput {
@@ -50,7 +52,8 @@ export interface DouyinDiscoveryInput {
   limit: number;
   existingTitles?: readonly string[];
   deadlineMs?: number;
-  onItem?: (item: DiscoveredDouyinItem) => void;
+  metrics?: DiscoveryMetrics;
+  onItem?: (item: DiscoveredDouyinItem) => boolean | void;
   onProgress?: (event: DiscoveryEvent) => void;
 }
 
@@ -70,9 +73,12 @@ export interface MobileAutomationAdapter {
     jobId: string;
     itemId: string;
     localImagePath: string;
+    metrics?: PriceCheckMetrics;
+    link?: { mode: 'floor_only'; douyinPrice: number; minPriceRatio: number };
   }): Promise<PddPriceCandidate[]>;
 
   releaseMobileSession?(): Promise<void>;
+  close?(): Promise<void>;
 }
 
 export interface PublishInput {
@@ -85,11 +91,23 @@ export interface PublishInput {
 }
 
 export interface WebAutomationAdapter {
+  list1688ShopTopOffers?(input: { jobId: string; shopId: string; shopUrl: string; topN: number }): Promise<string[]>;
+  clearSourcingCache?(jobId: string): void;
+  abandonSourcing?(jobId: string): Promise<void>;
+  canPrefetchSourcing?(): boolean;
   search1688ByImage(input: {
     jobId: string;
     itemId: string;
     localImagePath: string;
+    metrics?: SourcingMetrics;
   }): Promise<Alibaba1688ShopCandidate[]>;
+  search1688ByImagesBatch?(input: {
+    jobId: string;
+    items: Array<{ itemId: string; localImagePath: string }>;
+    metrics?: SourcingMetrics;
+    onItemResult?: (itemId: string, candidates: Alibaba1688ShopCandidate[]) => Promise<void> | void;
+    onItemError?: (itemId: string, error: unknown) => Promise<void> | void;
+  }): Promise<Map<string, Alibaba1688ShopCandidate[]>>;
 
   draftTopProducts(input: {
     jobId: string;
@@ -105,6 +123,7 @@ export interface WebAutomationAdapter {
     jobId: string;
     sourceIds: string[];
     targetShopId: string;
+    targetStatus?: 'draft' | 'off_shelf';
     beforeSave: () => void;
   }): Promise<OfferCopyReceipt[]>;
 

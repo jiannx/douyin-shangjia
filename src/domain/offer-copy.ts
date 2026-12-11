@@ -7,7 +7,68 @@ export interface OfferCopyReceipt {
   detail?: string;
 }
 
-export function matchedDraftResult(targetShopId: string, sources: string[], value: unknown) {
+export interface MatchedOfferEntry {
+  shopId: string;
+  sourceIds: readonly string[];
+}
+
+export class MatchedDraftPreSubmitConflictError extends Error {
+  constructor(readonly kind: 'shop' | 'source', readonly id: string) {
+    super(kind === 'shop'
+      ? `供货店铺 ${id} 已处理或有导入待核对`
+      : `来源商品 ${id} 已复制或提交待核对`);
+    this.name = 'MatchedDraftPreSubmitConflictError';
+  }
+}
+
+export function planMatchedOfferChunks(entries: readonly MatchedOfferEntry[], maxChunkOffers: number, mergeShops: boolean) {
+  const chunks: MatchedOfferEntry[][] = [];
+  const shops = new Set<string>();
+  const sources = new Set<string>();
+  let chunk: MatchedOfferEntry[] = [];
+  let offers = 0;
+  for (const entry of entries) {
+    if (shops.has(entry.shopId)) throw new Error(`重复供货店铺 ${entry.shopId}`);
+    shops.add(entry.shopId);
+    for (const id of entry.sourceIds) {
+      if (sources.has(id)) throw new Error(`重复来源商品 ${id}`);
+      sources.add(id);
+    }
+    if (!entry.sourceIds.length) continue;
+    if (!mergeShops || !chunk.length || offers + entry.sourceIds.length > maxChunkOffers) {
+      chunk = [];
+      chunks.push(chunk);
+      offers = 0;
+    }
+    chunk.push(entry);
+    offers += entry.sourceIds.length;
+  }
+  return chunks;
+}
+
+export function splitMatchedOfferReceipts(chunk: readonly MatchedOfferEntry[], items: readonly OfferCopyReceipt[]) {
+  const shopBySource = new Map(chunk.flatMap(({ shopId, sourceIds }) => sourceIds.map(id => [id, shopId] as const)));
+  const itemsByShop = new Map(chunk.map(({ shopId }) => [shopId, [] as OfferCopyReceipt[]]));
+  const seenSources = new Set<string>();
+  const shopByProduct = new Map<string, string>();
+  for (const item of items) {
+    const shopId = shopBySource.get(item?.source_id);
+    if (!shopId || seenSources.has(item.source_id)) throw new Error('复制回执包含未知或重复来源商品');
+    // An online receipt invalidates the submission's draft-only guarantee.
+    if (String(item.status) === 'online') throw new Error('复制回执包含意外上架商品');
+    seenSources.add(item.source_id);
+    const productId = typeof item.product_id === 'string' ? item.product_id.trim() : '';
+    if (productId) {
+      const previousShop = shopByProduct.get(productId);
+      if (previousShop && previousShop !== shopId) throw new Error(`不同供货店铺的复制回执包含重复商品 ID：${productId}`);
+      shopByProduct.set(productId, shopId);
+    }
+    itemsByShop.get(shopId)!.push(item);
+  }
+  return itemsByShop;
+}
+
+export function matchedDraftResult(targetShopId: string, sources: readonly string[], value: unknown) {
   if (!targetShopId.trim() || !sources.length || !sources.every(is1688OfferId) ||
       new Set(sources).size !== sources.length || !Array.isArray(value) || value.length !== sources.length) return null;
   const items: OfferCopyReceipt[] = [];

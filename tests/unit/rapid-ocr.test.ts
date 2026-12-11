@@ -8,7 +8,7 @@ vi.mock('node:child_process', async importOriginal => {
   return { ...actual, spawn: spawnMock };
 });
 
-import { openRapidOcr } from '../../src/adapters/rapid-ocr.js';
+import { OcrPool, openRapidOcr } from '../../src/adapters/rapid-ocr.js';
 
 function createFakeChild() {
   const child = new EventEmitter() as EventEmitter & {
@@ -91,5 +91,48 @@ describe('RapidOCR 子进程管理', () => {
     child.stderr.write('\ncrash-stderr');
     child.emit('exit', 1);
     await expect(exitRead).rejects.toThrow('RapidOCR 进程已停止（bad-json-stderr\ncrash-stderr）');
+  });
+
+  it('串行复用进程，空闲崩溃后重建，释放时拒绝在途和排队请求', async () => {
+    const first = createFakeChild();
+    const second = createFakeChild();
+    spawnMock.mockReturnValueOnce(first).mockReturnValueOnce(second);
+    const pool = new OcrPool(() => openRapidOcr('/fake/python'));
+    const write = vi.spyOn(first.stdin, 'write');
+    const active = pool.read(Buffer.from('first'));
+    const queued = pool.read(Buffer.from('second'));
+    expect(write).toHaveBeenCalledTimes(1);
+    first.stdout.write('{"lines":[]}\n');
+    await expect(active).resolves.toEqual([]);
+    expect(write).toHaveBeenCalledTimes(2);
+    first.stdout.write('{"lines":[]}\n');
+    await expect(queued).resolves.toEqual([]);
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    first.emit('exit', 1);
+    const afterExit = pool.read(Buffer.from('third'));
+    const waiting = pool.read(Buffer.from('fourth'));
+    expect(spawnMock).toHaveBeenCalledTimes(2);
+    pool.close();
+    await expect(afterExit).rejects.toThrow('RapidOCR 进程已停止');
+    await expect(waiting).rejects.toThrow('RapidOCR 进程已停止');
+    await expect(pool.read(Buffer.from('after close'))).rejects.toThrow('RapidOCR 进程已停止');
+    expect(spawnMock).toHaveBeenCalledTimes(2);
+    expect(second.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it('队列等待有上限，识别超时后下次识别透明重建', async () => {
+    const first = createFakeChild();
+    const second = createFakeChild();
+    spawnMock.mockReturnValueOnce(first).mockReturnValueOnce(second);
+    const pool = new OcrPool(() => openRapidOcr('/fake/python', { coldTimeoutMs: 10 }), 5);
+    const active = expect(pool.read(Buffer.from('first'))).rejects.toThrow('RapidOCR 识别超时');
+    const queued = expect(pool.read(Buffer.from('second'))).rejects.toThrow('RapidOCR 等待识别超时');
+    await vi.advanceTimersByTimeAsync(10);
+    await Promise.all([active, queued]);
+    const afterTimeout = pool.read(Buffer.from('third'));
+    second.stdout.write('{"lines":[]}\n');
+    await expect(afterTimeout).resolves.toEqual([]);
+    expect(spawnMock).toHaveBeenCalledTimes(2);
+    pool.close();
   });
 });
