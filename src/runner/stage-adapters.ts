@@ -9,12 +9,20 @@ import type { DiscoveryMetrics, PriceCheckMetrics, SourcingMetrics } from './sta
 export const ANDROID_SCREEN_ASLEEP_MESSAGE = 'Android 屏幕处于休眠，请唤醒并解锁设备后重试';
 export type ManualPauseReason = 'login_required' | 'security_verification' | 'android_unlock_required';
 
+export class StageCancelledError extends Error {
+  constructor(message = '任务已手动终止') {
+    super(message);
+    this.name = 'StageCancelledError';
+  }
+}
+
 export class CaptchaDetectedError extends Error {
   constructor(
     public readonly stage: StageName,
     public readonly screenshotPath: string | undefined,
     message = `Captcha or risk popup detected during ${stage}`,
     public readonly reason?: ManualPauseReason,
+    public readonly resourceKey?: string,
   ) {
     super(message);
     this.name = 'CaptchaDetectedError';
@@ -52,6 +60,7 @@ export interface DouyinDiscoveryInput {
   limit: number;
   existingTitles?: readonly string[];
   deadlineMs?: number;
+  signal?: AbortSignal;
   metrics?: DiscoveryMetrics;
   onItem?: (item: DiscoveredDouyinItem) => boolean | void;
   onProgress?: (event: DiscoveryEvent) => void;
@@ -73,6 +82,7 @@ export interface MobileAutomationAdapter {
     jobId: string;
     itemId: string;
     localImagePath: string;
+    signal?: AbortSignal;
     metrics?: PriceCheckMetrics;
     link?: { mode: 'floor_only'; douyinPrice: number; minPriceRatio: number };
   }): Promise<PddPriceCandidate[]>;
@@ -99,11 +109,13 @@ export interface WebAutomationAdapter {
     jobId: string;
     itemId: string;
     localImagePath: string;
+    signal?: AbortSignal;
     metrics?: SourcingMetrics;
   }): Promise<Alibaba1688ShopCandidate[]>;
   search1688ByImagesBatch?(input: {
     jobId: string;
     items: Array<{ itemId: string; localImagePath: string }>;
+    signal?: AbortSignal;
     metrics?: SourcingMetrics;
     onItemResult?: (itemId: string, candidates: Alibaba1688ShopCandidate[]) => Promise<void> | void;
     onItemError?: (itemId: string, error: unknown) => Promise<void> | void;
@@ -118,15 +130,22 @@ export interface WebAutomationAdapter {
     erp: 'miaoshou' | 'doudian';
   }): Promise<DraftShopResult>;
 
-  matchedOfferTarget?(): string;
+  matchedOfferTarget?(targetShopId?: string): string;
   draftMatchedOffers?(input: {
     jobId: string;
     sourceIds: string[];
     targetShopId: string;
     targetStatus?: 'draft' | 'off_shelf';
-    beforeSave: () => void;
+    beforeSave: (baseline?: string[], skipped?: OfferCopyReceipt[]) => void;
+  }): Promise<OfferCopyReceipt[]>;
+  checkMatchedOffersStatus?(input: {
+    baseline?: string[];
+    jobId: string;
+    targetShopId: string;
+    targetStatus?: 'draft' | 'off_shelf';
+    items: Array<{ sourceId: string; productId?: string }>;
   }): Promise<OfferCopyReceipt[]>;
 
-  publishDraftBatch(input: PublishInput & { beforeSubmit(): void }): Promise<PublishBatchExecutionResult>;
+  publishDraftBatch(input: PublishInput & { beforeSubmit(submittedIds?: string[]): void }): Promise<PublishBatchExecutionResult>;
   verifyPublished(input: PublishInput): Promise<VerifyPublishedResult>;
 }

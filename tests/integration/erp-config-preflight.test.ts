@@ -20,21 +20,24 @@ const pipeline: PipelineStep[] = [
 describe('ERP configuration preflight', () => {
   const servers: http.Server[] = [];
   const stores: TaskStore[] = [];
+  const schedulers: Array<() => void> = [];
 
-  async function start(options: { mock?: boolean; dashboard?: boolean } = {}) {
+  async function start(options: { mock?: boolean; dashboard?: boolean; seed?: (store: TaskStore) => void } = {}) {
     const store = new TaskStore(':memory:');
     stores.push(store);
-    const app = createApp(store, new DeviceRunner(store, mockStageExecutor), {
+    options.seed?.(store);
+    const executor = vi.fn(mockStageExecutor);
+    const app = createApp(store, new DeviceRunner(store, executor), {
       token, mock: options.mock ?? false, dashboardEnabled: options.dashboard ?? false,
-      publishEnabled: true, runScheduler: false, agyBridgeEnabled: false,
+      publishEnabled: true, runScheduler: Boolean(options.seed), agyBridgeEnabled: false,
       externalWebhookClients: [{ caller_id: 'outside', token: 'outside-token', allow_auto_publish: false }],
-      n8nTrigger: async () => undefined,
     });
+    if (app.locals.stopWorker) schedulers.push(app.locals.stopWorker);
     const server = await new Promise<http.Server>(resolve => {
       const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
     });
     servers.push(server);
-    return { store, base: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+    return { store, executor, base: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
   }
 
   const apiPost = (base: string, route: string, body: unknown, external = false) => fetch(`${base}/api${route}`, {
@@ -46,6 +49,7 @@ describe('ERP configuration preflight', () => {
   });
 
   afterEach(async () => {
+    schedulers.splice(0).forEach(stop => stop());
     await Promise.all(servers.splice(0).map(server => new Promise<void>(resolve => server.close(() => resolve()))));
     stores.splice(0).forEach(store => store.close());
     vi.unstubAllEnvs();
@@ -68,10 +72,6 @@ describe('ERP configuration preflight', () => {
     const approve = await apiPost(base, `/jobs/${pendingPublish.job_id}/approve-publish`, { publish: true });
     expect(approve.status).toBe(409);
     expect((await approve.json()).error).toContain('DOUDIAN_TARGET_SHOP_NAME');
-    const publishStage = await apiPost(base, `/stages/M5b_Publish`, { job_id: pendingPublish.job_id, sync: true });
-    expect(publishStage.status).toBe(409);
-    expect((await publishStage.json()).error).toContain('DOUDIAN_TARGET_SHOP_NAME');
-
     const external = await apiPost(base, '/external/jobs', {
       event_id: 'missing-target', keyword: '外套', pipeline,
     }, true);
@@ -90,6 +90,29 @@ describe('ERP configuration preflight', () => {
       publish_policy: 'draft_only',
     });
     expect(draftOnly.status).toBe(201);
+  });
+
+  it('rechecks ERP configuration before dispatching an approved Job at startup', async () => {
+    vi.stubEnv('DOUDIAN_TARGET_SHOP_NAME', '');
+    vi.stubEnv('DOUDIAN_TARGET_SHOP_ID', '');
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const jobId = 'recover-approved';
+    try {
+      const { store, executor } = await start({ seed(store) {
+        store.createJob({ job_id: jobId, owner_id: 'outside', source: 'integration', raw_prompt: '待上架', pipeline });
+        store.upsertSupplierShop({ shop_id: 'supply', shop_url: 'https://supply.1688.com/' });
+        store.createPublishBatch({ batch_id: 'approved', job_id: jobId, supplier_shop_id: 'supply',
+          draft_success_count: 1, draft_failed_count: 0, report_json: { erp: 'doudian', draft_ids: ['draft-1'] } });
+        store.updateJobStatus(jobId, 'awaiting_publish_confirm', { current_step: pipeline.length });
+        expect(store.resolveDraftApproval(jobId, ['approved'], 'outside', true)).toBe(true);
+      } });
+      expect(errorLog).toHaveBeenCalledWith(expect.stringContaining('M5b_Publish'),
+        expect.objectContaining({ message: expect.stringContaining('DOUDIAN_TARGET_SHOP_NAME') }));
+      expect(executor).not.toHaveBeenCalled();
+      expect(store.getJob(jobId)?.status).toBe('running');
+    } finally {
+      errorLog.mockRestore();
+    }
   });
 
   it('leaves mock API creation unrestricted when target shop config is absent', async () => {

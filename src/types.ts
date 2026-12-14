@@ -1,3 +1,4 @@
+import type { OfferCopyActualLocation, OfferCopyStatus } from './domain/offer-copy.js';
 import type { PublishPolicy } from './domain/publish-policy.js';
 import type { StageDevice } from './domain/stage-device.js';
 export type { BatchId, DraftId, JobId, OfferId, SupplierShopId } from './domain/ids.js';
@@ -66,13 +67,23 @@ export interface PipelineStep {
   params: Record<string, unknown>;
 }
 
+export interface FanoutConfig {
+  target_shop_ids: string[];
+  downstream_pipeline: PipelineStep[];
+  publish_policy: PublishPolicy;
+}
+
 export interface JobRecord {
+  copy_monitoring?: boolean;
   job_id: string;
   source: 'dashboard' | 'integration';
   owner_id: string;
   raw_prompt: string;
   pipeline: PipelineStep[];
   publish_policy: PublishPolicy | null;
+  parent_job_id: string | null;
+  target_shop_id: string | null;
+  fanout_config: FanoutConfig | null;
   current_step: number;
   status: JobStatus;
   error_msg: string | null;
@@ -86,7 +97,10 @@ export interface CreateJobInput {
   owner_id: string;
   raw_prompt: string;
   pipeline: PipelineStep[];
-  publish_policy?: PublishPolicy;
+  publish_policy?: PublishPolicy | null;
+  parent_job_id?: string | null;
+  target_shop_id?: string | null;
+  fanout_config?: FanoutConfig | null;
 }
 
 export type SourcingStatus = 'pending' | 'matched' | 'no_supplier' | 'failed';
@@ -94,6 +108,7 @@ export type SourcingStatus = 'pending' | 'matched' | 'no_supplier' | 'failed';
 export interface CandidateItemRecord {
   item_id: string;
   job_id: string;
+  source_item_id: string | null;
   douyin_item_id: string | null;
   douyin_title: string;
   douyin_price: number;
@@ -117,6 +132,7 @@ export interface CandidateItemRecord {
 export interface InsertCandidateItemInput {
   item_id: string;
   job_id: string;
+  source_item_id?: string | null;
   douyin_item_id?: string | null;
   douyin_title: string;
   douyin_price: number;
@@ -162,6 +178,16 @@ export interface PublishBatchRecord {
   error_msg: string | null;
 }
 
+export interface DraftReportCopyItem {
+  source_id: string;
+  shop_id: string;
+  shop_name: string | null;
+  status: OfferCopyStatus;
+  product_id?: string;
+  detail?: string;
+  actual_location?: OfferCopyActualLocation;
+}
+
 export interface DraftReport {
   job_id: string;
   batch_ids: string[];
@@ -173,7 +199,11 @@ export interface DraftReport {
   avg_margin_pct: number;
   warnings: string[];
   copy_off_shelf_count?: number;
+  copy_audit_rejected_count?: number;
+  copy_under_review_count?: number;
+  copy_unverified_count?: number;
   copy_failed_count?: number;
+  copy_items?: DraftReportCopyItem[];
 }
 
 export interface StageRunRequest {
@@ -209,11 +239,6 @@ export interface StageRunResult {
   publish_policy?: PublishPolicy;
   publish_enabled?: boolean;
   error_msg?: string;
-}
-
-export interface StageCallback {
-  url: string;
-  payload: (result: StageRunResult) => unknown;
 }
 
 export interface JobTransition {

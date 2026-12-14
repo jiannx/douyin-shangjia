@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import { createCallbackDispatcher } from '../../src/api/callback-dispatcher.js';
 import { parseBatchId, parseDraftId, parseJobId, parseOfferId, parseSupplierShopId } from '../../src/domain/ids.js';
 import { TaskStore } from '../../src/store/task-store.js';
 
@@ -56,7 +55,7 @@ describe('P0: State-machine invariants (seeded randomized property tests)', () =
       expect(store.listRecoverableStages(true).map(stage => stage.job_id)).toEqual(['other-owner', 'compute']);
       store.updateJobStatus('device-owner', 'done');
       expect(store.listRecoverableStages(true).map(stage => stage.job_id)).toEqual(['other-owner', 'first-waiting', 'compute']);
-      expect(store.prepareAtomicStage('second-waiting', module, undefined, { stepIndex: 0 }).blocked_by_device)
+      expect(store.reserveStage({ job_id: 'second-waiting', module, step_index: 0 }).blocked_by_device)
         .toBeDefined();
       expect(store.dequeueNextJob()?.job_id).toBe('first-waiting');
       expect(store.getJob('second-waiting')?.status).toBe('queued');
@@ -81,7 +80,8 @@ describe('P0: State-machine invariants (seeded randomized property tests)', () =
         }
 
         const unresolvedShop = new Set<string>();
-        const committedShop = new Set<string>();
+        const committedWholeShop = new Set<string>();
+        const committedMatchedShop = new Set<string>();
         const attemptByKey = new Map<string, { mode: 'whole' | 'matched'; sourceIds: string[] }>();
 
         for (let step = 0; step < 30; step += 1) {
@@ -101,26 +101,32 @@ describe('P0: State-machine invariants (seeded randomized property tests)', () =
           if (op < 0.45) {
             const useMatched = rand() < 0.5;
             const picked = [offers[Math.floor(rand() * offers.length)]];
-            const shouldBlock = unresolvedShop.has(shopId) || committedShop.has(shopId);
+            const blockedForMatched = unresolvedShop.has(shopId) || committedWholeShop.has(shopId);
+            const blockedForWhole = blockedForMatched || committedMatchedShop.has(shopId);
 
-            if (shouldBlock) {
-              expect(store.isShopAlreadyPublishedOrDrafted(shopId)).toBe(true);
-              if (useMatched) {
+            if (useMatched) {
+              expect(store.isShopAlreadyPublishedOrDrafted(shopId, targetShop, 'matched_offers')).toBe(blockedForMatched);
+              if (blockedForMatched || store.isOfferCopyBlocked(targetShop, picked[0])) {
                 expect(() => store.beginMatchedDraft(jobId, shopId, targetShop, picked)).toThrow();
               } else {
-                expect(() => store.beginDraft(jobId, shopId, picked)).toThrow();
+                store.beginMatchedDraft(jobId, shopId, targetShop, picked);
+                unresolvedShop.add(shopId);
+                attemptByKey.set(`${jobId}:${shopId}`, { mode: 'matched', sourceIds: picked });
+                expect(store.isShopAlreadyPublishedOrDrafted(shopId, targetShop, 'matched_offers')).toBe(true);
+                expect(store.isOfferCopyBlocked(targetShop, picked[0])).toBe(true);
+                expect(store.isOfferCopyBlocked('doudian_target_2', picked[0])).toBe(false);
               }
-            } else if (useMatched && !store.isOfferCopyBlocked(targetShop, picked[0])) {
-              store.beginMatchedDraft(jobId, shopId, targetShop, picked);
-              unresolvedShop.add(shopId);
-              attemptByKey.set(`${jobId}:${shopId}`, { mode: 'matched', sourceIds: picked });
-              expect(store.isShopAlreadyPublishedOrDrafted(shopId)).toBe(true);
-              expect(store.isOfferCopyBlocked(targetShop, picked[0])).toBe(true);
-            } else if (!useMatched) {
-              store.beginDraft(jobId, shopId, picked);
-              unresolvedShop.add(shopId);
-              attemptByKey.set(`${jobId}:${shopId}`, { mode: 'whole', sourceIds: picked });
-              expect(store.isShopAlreadyPublishedOrDrafted(shopId)).toBe(true);
+            } else {
+              expect(store.isShopAlreadyPublishedOrDrafted(shopId)).toBe(blockedForWhole);
+              if (blockedForWhole) {
+                expect(() => store.beginDraft(jobId, shopId, picked)).toThrow();
+              } else {
+                store.beginDraft(jobId, shopId, picked);
+                unresolvedShop.add(shopId);
+                attemptByKey.set(`${jobId}:${shopId}`, { mode: 'whole', sourceIds: picked });
+                expect(store.isShopAlreadyPublishedOrDrafted(shopId)).toBe(true);
+                expect(store.isShopAlreadyPublishedOrDrafted(shopId, targetShop, 'matched_offers')).toBe(true);
+              }
             }
           } else if (attemptByKey.size > 0) {
             const entries = [...attemptByKey.entries()];
@@ -148,12 +154,22 @@ describe('P0: State-machine invariants (seeded randomized property tests)', () =
             }
             attemptByKey.delete(key);
             unresolvedShop.delete(attemptShopId);
-            if (!allFailed) committedShop.add(attemptShopId);
+            if (!allFailed) {
+              if (info.mode === 'whole') committedWholeShop.add(attemptShopId);
+              else committedMatchedShop.add(attemptShopId);
+            }
 
             // Invariant check immediately after reconciliation
             expect(store.isShopAlreadyPublishedOrDrafted(attemptShopId)).toBe(
-              unresolvedShop.has(attemptShopId) || committedShop.has(attemptShopId),
+              unresolvedShop.has(attemptShopId) || committedWholeShop.has(attemptShopId) || committedMatchedShop.has(attemptShopId),
             );
+            expect(store.isShopAlreadyPublishedOrDrafted(attemptShopId, targetShop, 'matched_offers')).toBe(
+              unresolvedShop.has(attemptShopId) || committedWholeShop.has(attemptShopId),
+            );
+            // Completed matched_offers attempts on targetShop never leak to an unrelated target shop.
+            if (!unresolvedShop.has(attemptShopId) && !committedWholeShop.has(attemptShopId)) {
+              expect(store.isShopAlreadyPublishedOrDrafted(attemptShopId, 'doudian_target_2', 'matched_offers')).toBe(false);
+            }
           }
         }
       } finally {
@@ -196,7 +212,7 @@ describe('P0: State-machine invariants (seeded randomized property tests)', () =
         store.updateJobStatus(jobId, 'awaiting_publish_confirm', { current_step: 1 });
         expect(store.resolveDraftApproval(jobId, batchIds, 'n8n', true)).toBe(true);
 
-        const req = store.prepareAtomicStage(jobId, 'M5b_Publish');
+        const req = store.reserveStage({ job_id: jobId, module: 'M5b_Publish', step_index: 1 });
         const { attempt } = store.startStage(req);
 
         // Publish a strict subset first -> completing M5b_Publish MUST throw!
@@ -232,54 +248,6 @@ describe('P0: State-machine invariants (seeded randomized property tests)', () =
     }
   });
 
-  it('Invariant 3: callback_outbox always converges (delivered or dead-letter pruned) and respects backoff windows', async () => {
-    for (let seed = 1; seed <= 25; seed += 1) {
-      const rand = createRng(seed + 2000);
-      const store = new TaskStore(':memory:');
-      try {
-        const jobId = `job_20000000-0000-4000-8000-${String(seed).padStart(12, '0')}`;
-        store.createJob({
-          job_id: jobId,
-          source: 'integration',
-          owner_id: 'n8n',
-          raw_prompt: '卫衣',
-          pipeline: [{ module: 'M1_Discover', params: { keyword: '卫衣' } }],
-        });
-
-        const totalCallbacks = 2 + Math.floor(rand() * 5);
-        for (let i = 0; i < totalCallbacks; i += 1) {
-          store.enqueueCallback(jobId, 'M1_Discover', `https://n8n.example.test/resume/${seed}/${i}`, { i });
-        }
-
-        const attemptsPerUrl = new Map<string, number>();
-        const maxAttempts = 4;
-        const dispatcher = createCallbackDispatcher(store, {
-          maxAttempts,
-          baseDelaySec: 2,
-          send: async url => {
-            const count = (attemptsPerUrl.get(url) ?? 0) + 1;
-            attemptsPerUrl.set(url, count);
-            if (rand() < 0.6) throw new Error('flaky network');
-          },
-        });
-
-        let now = 1_700_000_000;
-        for (let tick = 0; tick < 40; tick += 1) {
-          await dispatcher.flush(now);
-          now += 2;
-        }
-
-        // Every callback must have converged (empty outbox) and never exceeded maxAttempts
-        expect(store.listDueCallbacks(50, now + 10_000)).toEqual([]);
-        for (const count of attemptsPerUrl.values()) {
-          expect(count).toBeLessThanOrEqual(maxAttempts);
-        }
-      } finally {
-        store.close();
-      }
-    }
-  });
-
   it('Invariant 4: M1 discovery timeout and cancelled jobs never leave stale running/paused locks', () => {
     const store = new TaskStore(':memory:');
     try {
@@ -291,7 +259,8 @@ describe('P0: State-machine invariants (seeded randomized property tests)', () =
         raw_prompt: '夹克',
         pipeline: [{ module: 'M1_Discover', params: { keyword: '夹克', time_limit_minutes: 1 } }],
       });
-      const req = store.prepareAtomicStage(jobId, 'M1_Discover');
+      store.enqueueOrStartJob(jobId);
+      const req = store.reserveStage({ job_id: jobId, module: 'M1_Discover', step_index: 0 });
       const { attempt } = store.startStage(req);
       store.beginDiscoveryProgress(jobId, 0); // immediately expired deadline
 
@@ -312,7 +281,7 @@ describe('P0: State-machine invariants (seeded randomized property tests)', () =
       expect(store.getJob(jobId)?.status).toBe('failed');
       expect(store.getDiscoveryProgress(jobId)?.finished_at_ms).not.toBeNull();
 
-      // Cancelled job must never be re-entered via prepareAtomicStage
+      // Cancelled job must never be re-entered via stage reservation
       const cancelledId = 'job_30000000-0000-4000-8000-000000000002';
       store.createJob({
         job_id: cancelledId,
@@ -322,7 +291,7 @@ describe('P0: State-machine invariants (seeded randomized property tests)', () =
         pipeline: [{ module: 'M1_Discover', params: { keyword: '衬衫' } }],
       });
       store.updateJobStatus(cancelledId, 'cancelled');
-      expect(() => store.prepareAtomicStage(cancelledId, 'M1_Discover')).toThrow('任务已取消');
+      expect(() => store.reserveStage({ job_id: cancelledId, module: 'M1_Discover', step_index: 0 })).toThrow('任务已取消');
     } finally {
       store.close();
     }

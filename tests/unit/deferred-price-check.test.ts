@@ -145,22 +145,22 @@ it('requires new PDD evidence if a shop is reserved after M2 and retries from M2
   store.createJob({ job_id: 'other', owner_id: 'test', raw_prompt: '', pipeline: normalizePipeline([discover]) });
   store.beginDraft('other', 'B', ['offer-b']);
   store.updateJobStatus(jobId, 'running', { current_step: 3 });
-  const stage = store.prepareAtomicStage(jobId, 'M4_Enrich', undefined, { stepIndex: 3 });
+  const stage = store.reserveStage({ job_id: jobId, module: 'M4_Enrich', step_index: 3 });
   const { attempt } = store.startStage(stage);
   const result = await run('M4_Enrich');
   expect(result).toMatchObject({ status: 'failed', summary: { stop_reason: 'missing_deferred_price_evidence' } });
   expect(store.listJobItems(jobId).every(item => item.filter_decision === 'pending')).toBe(true);
   store.completeStage(result, false, attempt);
-  const job = store.commitJobTransition(jobId, { ...stage, execution_id: attempt, action: 'failed' })!;
+  const job = store.getJob(jobId)!;
   expect(store.applyJobAction(job, 'retry_failed', { review_id: store.currentFailureId(job) }, false)).toBe(true);
   expect(store.getJob(jobId)).toMatchObject({ status: 'running', current_step: 2 });
-  const retry = store.prepareAtomicStage(jobId, 'M2_PriceCheck', undefined, { stepIndex: 2 });
+  const retry = store.reserveStage({ job_id: jobId, module: 'M2_PriceCheck', step_index: 2 });
   const resumed = store.startStage(retry);
   store.completeStage(await run('M2_PriceCheck'), false, resumed.attempt);
-  expect(store.commitJobTransition(jobId, { ...retry, execution_id: resumed.attempt, action: 'continue' })).toMatchObject({
+  expect(store.getJob(jobId)).toMatchObject({
     status: 'running', current_step: 3, pipeline,
   });
-  expect(store.prepareAtomicStage(jobId, 'M4_Enrich', undefined, { stepIndex: 3 }).execution_id).not.toBe(attempt);
+  expect(store.reserveStage({ job_id: jobId, module: 'M4_Enrich', step_index: 3 }).execution_id).not.toBe(attempt);
   expect(search.mock.calls.at(-1)?.[0].itemId).toBe('A');
 });
 

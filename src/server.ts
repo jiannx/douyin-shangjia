@@ -3,9 +3,8 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import express from 'express';
 import { createAgyOpenAiBridge } from './adapters/agy-openai-bridge.js';
-import { createCallbackDispatcher, type CallbackDispatcherOptions } from './api/callback-dispatcher.js';
-import { createStageApiRouter } from './api/stage-routes.js';
-import { createDashboard, type DashboardN8nOptions } from './dashboard/router.js';
+import { createExternalJobHandler, createStageApiRouter } from './api/stage-routes.js';
+import { createDashboard } from './dashboard/router.js';
 import {
   authenticateExternalWebhookCaller,
   extractExternalWebhookToken,
@@ -13,23 +12,27 @@ import {
   type ExternalWebhookClient,
 } from './domain/webhook-auth.js';
 import { parseExecutionMode, type ExecutionMode } from './domain/execution-mode.js';
+import type { ErpConfigValidator, ErpConfigValidationOptions } from './domain/erp-config.js';
 import { validateErpConfigForSteps } from './domain/erp-config.js';
+import { TargetShopStore, type SyncedShopIdentity, type TargetShopConfig } from './domain/target-shops.js';
+import { ShopChromeManager } from './adapters/shop-chrome-manager.js';
 import type { BrowserAuthSite, BrowserAuthStatus } from './domain/browser-auth.js';
 import { matchesInternalToken, requireInternalToken } from './internal-token.js';
 import { DeviceRunner, mockStageExecutor } from './runner/device-runner.js';
 import { createLiveRunner } from './runner/live-runner.js';
+import { createJobOrchestrator } from './runner/job-orchestrator.js';
 import { TaskStore, WorkerDatabaseInUseError } from './store/task-store.js';
 
-config({ path: process.env.STACK_ENV_FILE || process.env.DOTENV_CONFIG_PATH || '.env', override: false });
+config({ path: process.env.DOTENV_CONFIG_PATH || '.env', override: false });
 
 const PORT = Number(process.env.WORKER_PORT ?? 3100);
 const DB_PATH = process.env.DB_PATH ?? './data/shangjia.db';
-function isTestStack() {
+function isAcceptanceRun() {
   return process.env.TEST_STACK === 'true' || process.env.ACCEPTANCE_STACK === 'true';
 }
 
 function canPublish(mode: ExecutionMode) {
-  return mode === 'mock' || !isTestStack() ||
+  return mode === 'mock' || !isAcceptanceRun() ||
     process.env.TEST_PUBLISH === 'true' || process.env.ACCEPTANCE_PUBLISH === 'true';
 }
 
@@ -38,20 +41,20 @@ interface WorkerOptions {
   mock?: boolean;
   executionMode?: ExecutionMode;
   runScheduler?: boolean;
-  n8nWebhookBaseUrl?: string;
-  n8nTrigger?: DashboardN8nOptions['trigger'];
   publishEnabled?: boolean;
   dashboardEnabled?: boolean;
   captureDir?: string;
   openSourcingBrowser?: (jobId: string) => Promise<void>;
   checkBrowserAuth?: () => Promise<BrowserAuthStatus>;
-  openBrowserLogin?: (site: BrowserAuthSite, jobId?: string) => Promise<void>;
+  openBrowserLogin?: (site: BrowserAuthSite, jobId?: string, shopId?: string) => Promise<void>;
+  syncShopIdentity?: (shop: TargetShopConfig) => Promise<SyncedShopIdentity>;
+  shopStore?: TargetShopStore;
+  chromeManager?: ShopChromeManager;
   agyBridgeEnabled?: boolean;
   agyBridgeToken?: string;
   agyBin?: string;
   agyDefaultModel?: string;
   startupId?: string;
-  callbackSend?: CallbackDispatcherOptions['send'];
   externalWebhookClients?: ExternalWebhookClient[];
   verifyTestShop?: boolean;
 }
@@ -66,32 +69,39 @@ export function createApp(store: TaskStore, runner: DeviceRunner, options: Worke
     : options.executionMode ?? parseExecutionMode(process.env.EXECUTION_MODE);
   const mock = executionMode === 'mock';
   const publishEnabled = options.publishEnabled ?? canPublish(executionMode);
-  const validateErpConfig = (steps: readonly import('./types.js').PipelineStep[], validationOptions?: { publishPolicy?: import('./domain/publish-policy.js').PublishPolicy | null }) => mock ? undefined :
+  const shopStore = options.shopStore ?? (
+    store.dbPath && store.dbPath !== ':memory:'
+      ? new TargetShopStore({ dataDir: path.dirname(path.resolve(store.dbPath)) })
+      : process.env.SHOPS_CONFIG_PATH?.trim()
+        ? new TargetShopStore({ configPath: process.env.SHOPS_CONFIG_PATH.trim() })
+        : new TargetShopStore({ configPath: '', envFallback: true })
+  );
+  store.setShopCdpResolver(id => shopStore.getShop(id)?.chrome_cdp_url);
+  store.setShopPermissionChecker((id, policy) => {
+    if (!shopStore.hasPersistedConfig() && !shopStore.getShop(id)) return { ok: true };
+    return shopStore.canWriteToShop(id, policy, publishEnabled);
+  });
+  const validateErpConfig: ErpConfigValidator = (steps, validationOptions?: ErpConfigValidationOptions) => mock ? undefined :
     validateErpConfigForSteps(steps, process.env, {
+      shopStore,
       ...validationOptions,
-      verifyTestShop: options.verifyTestShop ?? isTestStack(),
+      verifyTestShop: options.verifyTestShop ?? isAcceptanceRun(),
     });
   const dashboardEnabled = options.dashboardEnabled ?? process.env.DASHBOARD_ENABLED !== 'false';
   const agyBridgeEnabled = options.agyBridgeEnabled ?? process.env.AGY_BRIDGE_ENABLED !== 'false';
   const agyBridgeToken = options.agyBridgeToken ?? process.env.AGY_BRIDGE_TOKEN ?? options.token ?? process.env.INTERNAL_API_TOKEN ?? '';
   const captureDir = path.resolve(options.captureDir ?? process.env.CAPTURE_DIR ?? 'data/captures');
-  const callbackDispatcher = createCallbackDispatcher(store, {
-    token: rawToken || undefined,
-    send: options.callbackSend,
-  });
-  app.locals.flushCallbacks = () => callbackDispatcher.flush();
-  if (options.runScheduler) {
-    app.locals.stopWorker = callbackDispatcher.start();
-  }
+  const orchestrator = createJobOrchestrator(store, runner, { publishEnabled, validateErpConfig });
+  if (options.runScheduler !== false) app.locals.stopWorker = orchestrator.start();
 
   app.get('/health', (_req, res) => res.json({
     ok: true,
     mode: executionMode,
+    job_orchestrator: 'worker',
     dashboard: dashboardEnabled,
     ...(options.startupId && { startup_id: options.startupId }),
   }));
   if (dashboardEnabled) {
-    const n8nWebhookBaseUrl = options.n8nWebhookBaseUrl ?? process.env.N8N_WEBHOOK_BASE_URL ?? 'http://localhost:5678/webhook';
     app.get('/', (_req, res) => res.redirect(302, '/dashboard'));
     app.use('/dashboard', createDashboard(store, {
       mock,
@@ -101,8 +111,12 @@ export function createApp(store: TaskStore, runner: DeviceRunner, options: Worke
       openSourcingBrowser: options.openSourcingBrowser,
       checkBrowserAuth: options.checkBrowserAuth,
       openBrowserLogin: options.openBrowserLogin,
+      syncShopIdentity: options.syncShopIdentity,
+      shopStore,
+      chromeManager: options.chromeManager,
       validateErpConfig,
-      n8n: { webhookBaseUrl: n8nWebhookBaseUrl, token: rawToken, trigger: options.n8nTrigger },
+      wakeJobs: orchestrator.wake,
+      cancelJob: orchestrator.cancelJob,
     }));
   }
   if (agyBridgeEnabled && agyBridgeToken) {
@@ -118,14 +132,20 @@ export function createApp(store: TaskStore, runner: DeviceRunner, options: Worke
     if (!matchesInternalToken(token, req.get('X-Worker-Token'))) return res.sendStatus(401);
     next();
   });
-  app.use('/api', createStageApiRouter(store, runner, {
+  const stageApiOptions = {
     captureDir,
+    mock,
     publishEnabled,
-    onCallbackEnqueued: () => { void callbackDispatcher.flush(); },
+    wakeJobs: orchestrator.wake,
+    cancelJob: orchestrator.cancelJob,
     externalWebhookClients,
     internalToken: rawToken,
     validateErpConfig,
-  }));
+    shopStore,
+  };
+  app.use('/api', createStageApiRouter(store, stageApiOptions));
+  app.post(['/webhooks/start-pipeline', '/webhook/external/start-pipeline'], express.json({ limit: '5mb' }),
+    createExternalJobHandler(store, stageApiOptions, true));
   app.get('/webhooks/jobs/:jobId', (req, res) => {
     const supplied = extractExternalWebhookToken({
       webhookToken: req.get('X-Webhook-Token'),
@@ -139,8 +159,11 @@ export function createApp(store: TaskStore, runner: DeviceRunner, options: Worke
     if (!details || details.job.owner_id !== `webhook:${caller.caller_id}`) {
       return res.status(404).json({ error: 'Job not found' });
     }
+    const ownerId = `webhook:${caller.caller_id}`;
     return res.status(200).json({
       ...details,
+      child_jobs: details.child_jobs.filter(child => child.job.owner_id === ownerId),
+      effective_publish_policy: details.job.fanout_config?.publish_policy ?? details.job.publish_policy,
       caller_id: caller.caller_id,
       publish_enabled: publishEnabled,
     });
@@ -169,6 +192,7 @@ export function createApp(store: TaskStore, runner: DeviceRunner, options: Worke
       if (!validIds(source_ids) || !validIds(draft_ids)) return res.sendStatus(400);
       if (!store.reconcileDraftReceipt(req.params.jobId, shop_id, source_ids, draft_ids)) return res.sendStatus(409);
     }
+    orchestrator.wake();
     return res.sendStatus(202);
   });
 
@@ -178,41 +202,86 @@ export function createApp(store: TaskStore, runner: DeviceRunner, options: Worke
 async function startServer() {
   const dashboardEnabled = process.env.DASHBOARD_ENABLED !== 'false';
   if (process.env.INTERNAL_API_TOKEN) requireInternalToken();
-  const executionMode = parseExecutionMode(process.env.EXECUTION_MODE, isTestStack() ? 'mock' : 'live');
-  const store = TaskStore.openWorker(DB_PATH, executionMode);
+  const executionMode = parseExecutionMode(process.env.EXECUTION_MODE, isAcceptanceRun() ? 'mock' : 'live');
+  const shopStore = new TargetShopStore({ dataDir: path.dirname(path.resolve(DB_PATH)) });
+  const chromeManager = new ShopChromeManager();
+  const store = TaskStore.openWorker(DB_PATH, executionMode, {
+    legacyDefaultTargetShopId: shopStore.getDefaultLegacyTargetShopId(),
+  });
   const publishEnabled = canPublish(executionMode);
   const live = executionMode === 'mock' ? undefined : await createLiveRunner(store, {
-    mode: executionMode, acceptance: isTestStack(), publishEnabled,
+    mode: executionMode, acceptance: isAcceptanceRun(), publishEnabled, shopStore, chromeManager,
   });
   const runner = live?.runner ?? new DeviceRunner(store, mockStageExecutor);
   const app = createApp(store, runner, {
-    runScheduler: true,
     executionMode,
     publishEnabled,
-    startupId: process.env.STACK_WORKER_START_ID,
+    startupId: process.env.WORKER_START_ID,
+    shopStore,
+    chromeManager,
     openSourcingBrowser: live?.openSourcingBrowser,
     checkBrowserAuth: live?.checkBrowserAuth,
     openBrowserLogin: live?.openBrowserLogin,
+    syncShopIdentity: live?.syncShopIdentity,
   });
   const server = app.listen(PORT, () => {
     console.log(
       `[douyin-shangjia] Worker listening on port ${PORT} (mode=${executionMode}, dashboard=${dashboardEnabled ? '/dashboard' : 'off'})`,
     );
   });
-  const shutdown = () => {
+  let shuttingDown = false;
+  const shutdown = (signal: NodeJS.Signals) => {
+    const forceCode = signal === 'SIGINT' ? 130 : 143;
+    if (shuttingDown) {
+      process.exit(forceCode);
+    }
+    shuttingDown = true;
+    const forceTimer = setTimeout(() => {
+      process.exit(forceCode);
+    }, 5_000);
     app.locals.stopAgyBridge?.();
     app.locals.stopWorker?.();
-    server.close(async () => {
+    const wait = (ms: number) => new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, ms);
+      timer.unref();
+    });
+    const closeServer = new Promise<void>(resolve => {
+      server.close(() => resolve());
+      server.closeIdleConnections?.();
+      server.closeAllConnections?.();
+    });
+    void (async () => {
       try {
-        await live?.disconnect();
+        await Promise.race([closeServer, wait(1_500)]);
+        if (live) await Promise.race([live.disconnect().catch(() => undefined), wait(2_500)]);
+        await Promise.race([chromeManager.stopAll().catch(() => undefined), wait(2_000)]);
       } finally {
+        try {
+          store.close();
+        } catch {
+          // Ignore close errors if database is already closing.
+        }
+        clearTimeout(forceTimer);
         process.exit(0);
       }
-    });
-    server.closeAllConnections?.();
+    })();
   };
-  process.once('SIGINT', shutdown);
-  process.once('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+  const parentPid = Number(process.env.WORKER_PARENT_PID);
+  if (Number.isInteger(parentPid) && parentPid > 1) {
+    const parentWatch = setInterval(() => {
+      try {
+        process.kill(parentPid, 0);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
+          clearInterval(parentWatch);
+          shutdown('SIGTERM');
+        }
+      }
+    }, 1_000);
+    parentWatch.unref();
+  }
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

@@ -45,7 +45,7 @@ export class FixtureMobileAdapter implements MobileAutomationAdapter {
     const directory = path.resolve(this.captureDir, input.jobId);
     await mkdir(directory, { recursive: true });
     const items: DiscoveredDouyinItem[] = [];
-    const expired = () => input.deadlineMs !== undefined && Date.now() >= input.deadlineMs;
+    const expired = () => Boolean(input.signal?.aborted) || (input.deadlineMs !== undefined && Date.now() >= input.deadlineMs);
 
     input.onProgress?.({ kind: 'searching' });
     for (const [index, item] of fixtures.entries()) {

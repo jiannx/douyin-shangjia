@@ -2,8 +2,10 @@ import path from 'node:path';
 import { FixtureMobileAdapter } from '../adapters/fixture-mobile-adapter.js';
 import type { MobileAutomationAdapter } from './stage-adapters.js';
 import { MidsceneWebAdapter } from '../adapters/midscene-web-adapter.js';
+import type { ShopChromeManager } from '../adapters/shop-chrome-manager.js';
 import { openRapidOcr } from '../adapters/rapid-ocr.js';
 import { createVisionHttpClient } from '../adapters/vision-http.js';
+import type { TargetShopConfig, TargetShopStore } from '../domain/target-shops.js';
 import type { TaskStore } from '../store/task-store.js';
 import { DeviceRunner } from './device-runner.js';
 import { createPipelineStageExecutor } from './real-stage-executor.js';
@@ -14,6 +16,8 @@ export async function createLiveRunner(store: TaskStore, options: {
   acceptance?: boolean;
   publishEnabled?: boolean;
   captureDir?: string;
+  shopStore?: TargetShopStore;
+  chromeManager?: ShopChromeManager;
 } = {}) {
   const captureDir = path.resolve(options.captureDir ?? process.env.CAPTURE_DIR ?? 'data/captures');
   const ocrPython = process.env.DOUYIN_OCR_PYTHON?.trim();
@@ -24,7 +28,13 @@ export async function createLiveRunner(store: TaskStore, options: {
         ocrPython ? () => openRapidOcr(ocrPython) : undefined,
         createVisionHttpClient(),
       );
-  const web = new MidsceneWebAdapter(captureDir, { verifyTestShop: options.acceptance, recordEvidence: options.acceptance, captureDiagnostics: true });
+  const web = new MidsceneWebAdapter(captureDir, {
+    verifyTestShop: options.acceptance,
+    recordEvidence: options.acceptance,
+    captureDiagnostics: true,
+    shopStore: options.shopStore,
+    chromeManager: options.chromeManager,
+  });
   const execute = createPipelineStageExecutor({ store, mobile, web, publishEnabled: options.publishEnabled });
   const runner = new DeviceRunner(store, async (stage, context) => {
     // Enforce the draft-only setting even for approved work recovered from SQLite.
@@ -37,7 +47,9 @@ export async function createLiveRunner(store: TaskStore, options: {
   return {
     runner,
     checkBrowserAuth: () => web.checkBrowserAuth(),
-    openBrowserLogin: (site: import('../domain/browser-auth.js').BrowserAuthSite, jobId?: string) => web.openBrowserLogin(site, jobId),
+    openBrowserLogin: (site: import('../domain/browser-auth.js').BrowserAuthSite, jobId?: string, shopId?: string) =>
+      web.openBrowserLogin(site, jobId, shopId),
+    syncShopIdentity: (shop: TargetShopConfig) => web.syncShopIdentity(shop),
     openSourcingBrowser: (jobId: string) => web.openSourcingBrowser(jobId),
     disconnect: async () => {
       await Promise.allSettled([web.disconnect(), mobile.close?.()]);

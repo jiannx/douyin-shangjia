@@ -1,16 +1,18 @@
 # Glossary（领域词汇表）
 
-本项目所有代码变量、SQLite 表/字段、n8n 工作流、HTTP 契约与看板文案统一使用以下术语，避免同义词混用。
+本项目所有代码变量、SQLite 表/字段、HTTP 契约与看板文案统一使用以下术语，避免同义词混用。
 
 | 术语（英文标识） | 中文含义 | 精确定义与边界 |
 | :--- | :--- | :--- |
 | **`Job`** | 任务 | 经由本地看板、定时任务或外部 Webhook 发起的一次自动化选品/铺货跑批，对应 `jobs` 表。 |
-| **`Pipeline`** | 执行流水线 | `Job` 内的有序 `Stage` 数组（声明式 JSON），由 n8n `workflow-orchestrator` 按顺序动态调度。 |
+| **`Pipeline`** | 执行流水线 | `Job` 内按顺序派发的 `Stage` 数组。 |
 | **`Stage`** | 阶段 / 模块 | 单个执行单元，包含 `M1_Discover`、`M2_PriceCheck`、`M3_Sourcing`、`M4_Enrich`、`M5a_Draft`（保存草稿并生成草稿汇总报告）和 `M5b_Publish`（正式上架并核验结果）。 |
-| **`Orchestrator`** | 动态主调度流 | `n8n/workflow-orchestrator.json`，负责建单并按 `Pipeline` 循环调用各独立阶段 Webhook，统一处理早退与异常汇合。 |
+| **`Orchestrator`** | 任务编排器 | 按 `Pipeline` 派发阶段，依据阶段结果推进、暂停或结束任务，并恢复中断的流转。 |
 | **`CandidateItem`** | 候选商品 | 从抖音详情页核验通过的商品。普通售价、销量和详情页原始截图供后续比价、寻源和人工核价。 |
 | **`FloorPrice`** | 有效底价 | `M2_PriceCheck` 在拼多多以图搜款结果中，剔除异常低价（配件/空盒/低于抖音价 15% 的引流 SKU）后取到的最低有效价格。 |
 | **`SupplierShop`** | 供货店铺 | 在 1688 图搜结果中身份可核验且支持一件代发的店铺。商品的已选货源可在毛利筛选时换为另一家符合条件的店铺。 |
+| **`TargetShop`** | 目标店铺 | 承接选品草稿与正式上架的抖店店铺，由看板扫码同步生成内部稳定 `id`，并不可变地绑定抖店平台身份（`erp_shop_name` / `erp_shop_id` / `cjdz_shop_id`），配置于运行数据目录下的 `shops.json`。 |
+| **`ShopProfile`** | 店铺浏览器配置 | 每个 **`TargetShop`** 独占的本机 Chromium 用户数据目录（`chrome_profile_dir`）与本机回环 CDP 端口（`chrome_cdp_url`），确保抖店后台、超级店长搬家登录态及验证码暂停互不串店。 |
 | **`PublishBatch`** | 铺货批次 | 同一任务中归在一起的一组已复制商品，对应同一供货店，用于核对复制、上架和逐件结果。 |
 | **`DraftReport`** | 草稿汇总报告 | 汇总草稿保存结果、价格带、预估毛利和异常，供正式上架前核对。 |
 | **上架策略** | 正式上架规则 | 每个 **任务** 对商品草稿的处理约定，可仅保留草稿、人工审批后上架或自动上架。 |
@@ -20,5 +22,4 @@
 | **上架结果报表** | 正式上架结果 | 每个正式上架 **任务** 的实际结果，按目标店铺和 **铺货批次** 汇总，逐件列出结果、抖店商品 ID 或未上架原因。 |
 | **`DeviceRunner`** | 设备执行器 | 本地 Worker 内封装单机 Android ADB / Chrome CDP 串行互斥锁、M1 总时限控制与视觉执行的深模块。 |
 | **`TaskStore`** | 任务存储层 | 本地 Worker 内独占 SQLite（WAL 模式）读写、历史去重与 ERP 提交前检查点事务的深模块。 |
-| **`CallbackOutbox`** | 异步回调重试队列 | SQLite `callback_outbox` 表与 `CallbackDispatcher`，负责在阶段完成后向 n8n `resume_url` 投递结果并在瞬断时按指数退避重试。 |
 | **`CaptchaPause`** | 验证暂停 | 设备遇到需要人工处理的验证、登录或锁屏时，阶段保留现场并暂停。处理后可从原任务的暂停处继续。 |

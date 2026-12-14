@@ -20,7 +20,8 @@ export interface EnrichCandidate {
 }
 
 export interface ShopHistoryLookup {
-  isShopAlreadyPublishedOrDrafted(shopId: string): boolean;
+  isShopAlreadyPublishedOrDrafted(shopId: string, targetShopId?: string | null, copyMode?: string): boolean;
+  isOfferCopyBlocked?(targetShopId: string, sourceId: string): boolean;
 }
 
 export interface EnrichOptions {
@@ -31,6 +32,8 @@ export interface EnrichOptions {
   useMatchedOffers?: boolean;
   /** 跳过毛利核算直接复制草稿时启用：保留货源校验、候选替补与历史店铺去重，不做毛利门槛过滤 */
   ignoreMargin?: boolean;
+  targetShopId?: string | null;
+  copyMode?: 'matched_offers' | 'shop_top_offers' | 'whole_shop';
 }
 
 export interface EnrichItemDecision {
@@ -81,6 +84,8 @@ export function runEnrichFilter(
 ): EnrichResult {
   const minMargin = options.minMargin ?? 0.35;
   const maxShops = options.maxShops ?? Number.POSITIVE_INFINITY;
+  const targetShopId = options.targetShopId ?? null;
+  const copyMode = options.copyMode ?? (options.useMatchedOffers ? 'matched_offers' : 'shop_top_offers');
 
   const prepared = items.map(item => {
     const rawOptions: Array<Ranked1688Shop> = item.sourcing_candidates?.length
@@ -106,9 +111,17 @@ export function runEnrichFilter(
         (!options.useMatchedOffers || is1688OfferId(option.offerId));
       return { option, costBasis, estimatedMargin, valid };
     });
-    const feasibleOptions = evaluated.filter(option => option.valid &&
-      !shopHistory.isShopAlreadyPublishedOrDrafted(option.option.shopId) &&
-      (options.ignoreMargin || (option.costBasis !== null && option.estimatedMargin !== null && option.estimatedMargin >= minMargin)));
+    const feasibleOptions = evaluated.filter(option => {
+      if (!option.valid) return false;
+      if (shopHistory.isShopAlreadyPublishedOrDrafted(option.option.shopId, targetShopId, copyMode)) {
+        return false;
+      }
+      if (options.useMatchedOffers && targetShopId && option.option.offerId &&
+          shopHistory.isOfferCopyBlocked?.(targetShopId, option.option.offerId)) {
+        return false;
+      }
+      return options.ignoreMargin || (option.costBasis !== null && option.estimatedMargin !== null && option.estimatedMargin >= minMargin);
+    });
     const uniqueFeasibleShopCount = new Set(feasibleOptions.map(option => option.option.shopId)).size;
     return { item, evaluated, feasibleOptions, uniqueFeasibleShopCount,
       bestFeasibleMargin: Math.max(...feasibleOptions.map(option => option.estimatedMargin ?? -Infinity), -Infinity) };

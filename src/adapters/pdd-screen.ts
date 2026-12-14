@@ -10,12 +10,39 @@ export interface PddResultCard {
   tap?: ScreenBounds;
 }
 
+// PDD greys out visited titles. Only unchanged, unvisited cards can supply the next tap.
+export async function samePddCards(before: Buffer, after: Buffer, cards: PddResultCard[]): Promise<boolean> {
+  if (!cards.length || cards.some(card => !card.tap)) return false;
+  try {
+    const original = sharp(before);
+    const current = sharp(after);
+    const size = await original.metadata();
+    const next = await current.metadata();
+    if (size.width !== next.width || size.height !== next.height) return false;
+    const pixels = await original.ensureAlpha().raw().toBuffer();
+    const updated = await current.ensureAlpha().raw().toBuffer();
+    for (const { tap } of cards) {
+      if (!tap || tap.left + tap.width > size.width || tap.top + tap.height > size.height) return false;
+      for (let y = tap.top; y < tap.top + tap.height; y++) {
+        const start = (y * size.width + tap.left) * 4;
+        for (let offset = start; offset < start + tap.width * 4; offset++) {
+          // Android can dither individual colour channels by one level on redraw.
+          if (Math.abs(pixels[offset] - updated[offset]) > 1) return false;
+        }
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export type PddScreen =
   | { state: 'home'; camera: ScreenBounds }
   | { state: 'camera_timeout'; cancel: ScreenBounds }
   | { state: 'camera'; album: ScreenBounds }
-  | { state: 'gallery'; photos: ScreenBounds[] }
-  | { state: 'results'; items?: PddPriceCandidate[]; cards?: PddResultCard[]; sourcePhoto?: ScreenBounds }
+  | { state: 'gallery'; header: ScreenBounds; photos: ScreenBounds[] }
+  | { state: 'results'; items?: PddPriceCandidate[]; cards?: PddResultCard[]; sourcePhoto?: ScreenBounds; sheet?: ScreenBounds }
   | { state: 'photo_permission' | 'security_verification' | 'login_required' | 'unknown' };
 
 const pddPackage = 'com.xunmeng.pinduoduo';
@@ -88,6 +115,10 @@ export function readPddScreen(output: string): PddScreen {
     const photo = original && Array.from(original).find(node => node.getAttribute('class') === 'android.widget.ImageView');
     const sourcePhoto = photo && bounds(photo);
     const result: PddScreen = { state: 'results', ...(sourcePhoto && { sourcePhoto }) };
+    if (!sourcePhoto && titleBar && nodes.some(node => node.getAttribute('class') === 'android.widget.ScrollView' &&
+      node.getElementsByTagName('node').length && bounds(node)!.height > bounds(titleBar)!.height * 3)) {
+      result.sheet = bounds(titleBar);
+    }
     const prices = nodes.filter(node => label(node) === '¥' || label(node) === '￥').map(nativePrice);
     const cards = prices.filter(card => card !== undefined).slice(0, 10);
     if (cards.some(card => card.tap)) result.cards = cards;
@@ -109,7 +140,7 @@ export function readPddScreen(output: string): PddScreen {
         area.top >= albumBounds.top && area.width >= 32 && area.height >= 32 &&
         Math.abs(area.width / area.height - 1) <= 0.2;
     }).map(node => bounds(node)!).sort((a, b) => a.top - b.top || a.left - b.left);
-    return { state: 'gallery', photos };
+    return { state: 'gallery', header: bounds(album)!, photos };
   }
   if (album) return { state: 'camera', album: bounds(album)! };
 
@@ -141,25 +172,51 @@ function photoSample(image: ReturnType<typeof sharp>, options: ResizeOptions) {
 
 export async function findPddAlbumPhoto(
   screenshot: Buffer, source: Buffer, photos: readonly ScreenBounds[],
+  differences?: number[],
 ): Promise<ScreenBounds | undefined> {
+  const matches = (actual: Buffer, expected: Buffer) => {
+    const difference = averagePixelDifference(actual, expected);
+    differences?.push(Math.round(difference * 100) / 100);
+    return difference <= 12;
+  };
   const { width = 0, height = 0 } = await sharp(screenshot).metadata();
   const original = sharp(source);
-  const expected = await photoSample(original.clone(), { fit: 'cover' });
+  const samples = new Map<string, Buffer>();
   const thumbnails = [];
   for (const photo of photos.slice(0, 4)) {
     if (photo.left + photo.width > width || photo.top + photo.height > height) continue;
+    // Reproduce the gallery's crop before downsampling. A direct 24px crop shifts tall images.
+    const key = `${photo.width}x${photo.height}`;
+    let expected = samples.get(key);
+    if (!expected) {
+      const tile = await original.clone().resize(photo.width, photo.height, { fit: 'cover' }).png().toBuffer();
+      expected = await photoSample(sharp(tile), { fit: 'cover' });
+      samples.set(key, expected);
+    }
     const actual = await photoSample(sharp(screenshot).extract(photo), { fit: 'cover' });
-    if (averagePixelDifference(actual, expected) <= 12) return photo;
+    if (matches(actual, expected)) return photo;
     thumbnails.push({ photo, actual });
   }
   const sourceSize = await original.metadata();
   if (sourceSize.height <= sourceSize.width * 1.25) return;
   const expectedTop = await photoSample(original, { fit: 'cover', position: 'top' });
-  return thumbnails.find(({ actual }) => averagePixelDifference(actual, expectedTop) <= 12)?.photo;
+  return thumbnails.find(({ actual }) => matches(actual, expectedTop))?.photo;
 }
 
 function averagePixelDifference(a: Buffer, b: Buffer): number {
   return a.reduce((sum, value, i) => sum + Math.abs(value - b[i]), 0) / a.length;
+}
+
+export async function matchesExpandedPddPhoto(screenshot: Buffer, source: Buffer): Promise<boolean> {
+  const { width, height } = await sharp(source).metadata();
+  const size = await sharp(screenshot).metadata();
+  if (width !== size.width || height !== size.height || height < width * 1.6) return false;
+  // In the expanded sheet the original screenshot is shown at device scale.
+  // Compare the product interior, excluding system bars, crop handles and sheet controls.
+  const area = { left: Math.round(width * 0.05), top: Math.round(width * 0.25),
+    width: Math.round(width * 0.9), height: Math.round(width * 0.9) };
+  const sample = (image: Buffer) => sharp(image).extract(area).resize(96, 96).removeAlpha().toColourspace('srgb').raw().toBuffer();
+  return averagePixelDifference(await sample(screenshot), await sample(source)) <= 4;
 }
 
 export async function matchesPddResultPhoto(screenshot: Buffer, source: Buffer, photo: ScreenBounds): Promise<boolean> {
@@ -194,6 +251,14 @@ export async function matchesPddResultPhoto(screenshot: Buffer, source: Buffer, 
       });
       if (await matchesCrop(crop)) return true;
     }
+  }
+  // The product crop can be letterboxed instead of filling the result thumbnail.
+  if (sourceHeight * 0.6 > sourceWidth * photo.height / photo.width) {
+    const padded = await original.extract({
+      left: 0, top: Math.round(sourceHeight * 0.04), width: sourceWidth, height: Math.round(sourceHeight * 0.6),
+    }).resize(photo.width, photo.height, { fit: 'contain', background: '#fff' }).png().toBuffer();
+    const expected = await photoSample(sharp(padded).extract(interior), { fit: 'fill' });
+    return averagePixelDifference(actual, expected) <= 15;
   }
   return false;
 }

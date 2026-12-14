@@ -1,6 +1,6 @@
-import { pipelineModules, type JobRecord, type PipelineStep } from '../types.js';
+import { pipelineModules, type FanoutConfig, type JobRecord, type PipelineStep } from '../types.js';
 import { DEFAULT_DISCOVERY_MINUTES, MAX_DISCOVERY_MINUTES } from './discovery-progress.js';
-import { resolvePublishPolicy } from './publish-policy.js';
+import { resolvePublishPolicy, type PublishPolicy } from './publish-policy.js';
 
 function numberParam(value: unknown, key: string, min: number, max: number, integer = false): number {
   if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) throw new Error(key + ' 必须是数字');
@@ -105,6 +105,140 @@ export function normalizeNewStep(module: Module, input: Record<string, unknown>)
   return { module, params };
 }
 
+const childModules = ['M4_Enrich', 'M5a_Draft'] as const;
+
+/** Internal validator for child distribution jobs fanned out after shared discovery/sourcing. */
+export function normalizeChildPipeline(input: unknown): PipelineStep[] {
+  if (!Array.isArray(input) || !input.length) throw new Error('缺少子任务执行步骤');
+  const seen = new Set<string>();
+  let previous = -1;
+  const steps = input.map(step => {
+    const module = step?.module as typeof childModules[number];
+    const position = childModules.indexOf(module);
+    if (position < 0 || seen.has(module) || position <= previous ||
+        !step?.params || typeof step.params !== 'object' || Array.isArray(step.params)) {
+      throw new Error('子任务步骤顺序或参数格式无效');
+    }
+    previous = position;
+    seen.add(module);
+    return normalizeNewStep(module, step.params as Record<string, unknown>);
+  });
+  if (!seen.has('M5a_Draft')) throw new Error('子任务必须包含草稿步骤 M5a_Draft');
+  return steps;
+}
+
+export interface PlannedMultiShopJob {
+  mode: 'single' | 'multi';
+  pipeline: PipelineStep[];
+  publish_policy: PublishPolicy | null;
+  target_shop_id: string | null;
+  fanout_config: FanoutConfig | null;
+  target_shop_ids: string[];
+}
+
+export function normalizeTargetShopIdList(raw: unknown): string[] {
+  if (raw === undefined || raw === null) return [];
+  const items = Array.isArray(raw) ? raw : [raw];
+  const result: string[] = [];
+  for (const item of items) {
+    if (typeof item !== 'string' || !item.trim()) {
+      throw new Error('target_shop_ids 必须是非空字符串数组');
+    }
+    result.push(item.trim());
+  }
+  if (new Set(result).size !== result.length) {
+    throw new Error('target_shop_ids 不能包含重复店铺');
+  }
+  return result;
+}
+
+export function planMultiShopJob(input: {
+  pipeline: unknown;
+  targetShopIds?: readonly string[];
+  publishPolicy?: unknown;
+}): PlannedMultiShopJob {
+  const fullPipeline = normalizePipeline(input.pipeline);
+  const resolvedPolicy = resolvePublishPolicy(fullPipeline, input.publishPolicy);
+  const draftStep = fullPipeline.find(step => step.module === 'M5a_Draft');
+  const stepTarget = typeof draftStep?.params.target_shop_id === 'string' && draftStep.params.target_shop_id.trim()
+    ? draftStep.params.target_shop_id.trim()
+    : undefined;
+
+  let shopIds: string[] = [];
+  if (input.targetShopIds !== undefined) {
+    shopIds = normalizeTargetShopIdList([...input.targetShopIds]);
+    if (shopIds.length === 0) {
+      throw new Error('请至少选择一个目标店铺');
+    }
+    if (!draftStep) {
+      throw new Error('指定目标店铺需要先选择草稿阶段');
+    }
+    if (draftStep.params.erp !== 'doudian' || draftStep.params.copy_mode === 'whole_shop') {
+      throw new Error('指定目标店铺暂仅支持抖店「按商品链接复制」或「供货店销量前 N 款」，不支持整店采集或妙手');
+    }
+    if (stepTarget && (shopIds.length > 1 || shopIds[0] !== stepTarget)) {
+      throw new Error('target_shop_ids 与草稿阶段 target_shop_id 参数不一致');
+    }
+  } else if (stepTarget) {
+    shopIds = [stepTarget];
+  }
+
+  if (shopIds.length <= 1) {
+    const pipeline = fullPipeline.map(step => {
+      if (step.module !== 'M5a_Draft' || shopIds.length !== 1) return { module: step.module, params: { ...step.params } };
+      return { module: step.module, params: { ...step.params, target_shop_id: shopIds[0] } };
+    });
+    return {
+      mode: 'single',
+      pipeline,
+      publish_policy: resolvedPolicy,
+      target_shop_id: shopIds[0] ?? null,
+      fanout_config: null,
+      target_shop_ids: shopIds,
+    };
+  }
+
+  if (!draftStep || draftStep.params.erp !== 'doudian' || draftStep.params.copy_mode === 'whole_shop') {
+    throw new Error('多店铺上架暂仅支持抖店「按商品链接复制」或「供货店销量前 N 款」，不支持整店采集或妙手');
+  }
+
+  const m1 = fullPipeline.find(step => step.module === 'M1_Discover');
+  const m2 = fullPipeline.find(step => step.module === 'M2_PriceCheck');
+  const m3 = fullPipeline.find(step => step.module === 'M3_Sourcing');
+  const m4 = fullPipeline.find(step => step.module === 'M4_Enrich');
+
+  const parentSteps: PipelineStep[] = [];
+  if (m1) parentSteps.push({ module: m1.module, params: { ...m1.params } });
+  if (m2) {
+    const m2Params = { ...m2.params };
+    // Multi-shop fanout always completes price check before splitting across target shops.
+    if (m2Params.scope === 'deferred_enrich') delete m2Params.scope;
+    parentSteps.push({ module: 'M2_PriceCheck', params: m2Params });
+  }
+  if (m3) parentSteps.push({ module: m3.module, params: { ...m3.params } });
+
+  const downstreamSteps: PipelineStep[] = [];
+  if (m4) downstreamSteps.push({ module: m4.module, params: { ...m4.params } });
+  const draftParams = { ...draftStep.params };
+  delete draftParams.target_shop_id;
+  downstreamSteps.push({ module: 'M5a_Draft', params: draftParams });
+
+  const parentPipeline = normalizePipeline(parentSteps);
+  const downstreamPipeline = normalizeChildPipeline(downstreamSteps);
+  return {
+    mode: 'multi',
+    pipeline: parentPipeline,
+    publish_policy: null,
+    target_shop_id: null,
+    fanout_config: {
+      target_shop_ids: [...shopIds],
+      downstream_pipeline: downstreamPipeline,
+      publish_policy: resolvedPolicy ?? 'manual_review',
+    },
+    target_shop_ids: [...shopIds],
+  };
+}
+
 export interface ContinueJobValues {
   price_check?: unknown;
   sourcing?: unknown;
@@ -114,14 +248,18 @@ export interface ContinueJobValues {
   publish_policy?: unknown;
   copy_mode?: unknown;
   top_n?: unknown;
+  target_shop_id?: unknown;
 }
 
 /** Build a validated suffix for a completed Job without changing its Pipeline prefix. */
 export function continueJobPlan(
-  job: JobRecord,
+  job: Pick<JobRecord, 'pipeline'> & Partial<Pick<JobRecord, 'parent_job_id' | 'fanout_config'>>,
   values: ContinueJobValues,
   publishEnabled: boolean,
 ): { addedSteps: PipelineStep[]; pipeline: PipelineStep[]; publish_policy: ReturnType<typeof resolvePublishPolicy> } {
+  if ((job.fanout_config ?? null) !== null || (job.parent_job_id ?? null) !== null) {
+    throw new Error('多店铺任务或铺货子任务不支持继续追加后续阶段。');
+  }
   const done = new Set(job.pipeline.map(step => step.module));
   const requested = (name: 'price_check' | 'sourcing' | 'enrich' | 'draft') => values[name] === 'yes' || values[name] === true;
   const price = requested('price_check');
@@ -165,8 +303,12 @@ export function continueJobPlan(
     const topN = values.top_n === undefined
       ? Math.min(Number.isFinite(limit) ? limit : 30, 30)
       : numberParam(values.top_n, '每家供货店复制数量', 1, 100, true);
+    const targetShopId = typeof values.target_shop_id === 'string' && values.target_shop_id.trim()
+      ? values.target_shop_id.trim()
+      : undefined;
     addedSteps.push({ module: 'M5a_Draft', params: {
       erp: 'doudian', copy_mode: copyMode, top_n: topN,
+      ...(targetShopId ? { target_shop_id: targetShopId } : {}),
     } });
   }
   const combined = normalizePipeline([...job.pipeline, ...addedSteps]);
@@ -174,6 +316,37 @@ export function continueJobPlan(
   return { addedSteps: combined.slice(job.pipeline.length), pipeline: combined, publish_policy: policy };
 }
 
-export function usesMatchedOfferCopy(pipeline: readonly PipelineStep[] | undefined): boolean {
-  return pipeline?.find(step => step.module === 'M5a_Draft')?.params.copy_mode === 'matched_offers';
+export function effectiveCopyMode(
+  source: Pick<JobRecord, 'pipeline' | 'fanout_config'> | readonly PipelineStep[] | null | undefined,
+): 'matched_offers' | 'shop_top_offers' | 'whole_shop' | undefined {
+  if (!source) return undefined;
+  const pipeline = 'pipeline' in source ? source.pipeline : source;
+  const fromPipeline = pipeline.find(step => step.module === 'M5a_Draft')?.params.copy_mode;
+  if (fromPipeline === 'matched_offers' || fromPipeline === 'shop_top_offers' || fromPipeline === 'whole_shop') {
+    return fromPipeline;
+  }
+  if ('pipeline' in source) {
+    const fromFanout = source.fanout_config?.downstream_pipeline.find(step => step.module === 'M5a_Draft')?.params.copy_mode;
+    if (fromFanout === 'matched_offers' || fromFanout === 'shop_top_offers' || fromFanout === 'whole_shop') {
+      return fromFanout;
+    }
+  }
+  return undefined;
+}
+
+export function effectiveMinMargin(
+  source: Pick<JobRecord, 'pipeline' | 'fanout_config'> | null | undefined,
+  fallback = 0.35,
+): number {
+  if (!source) return fallback;
+  const raw = source.pipeline.find(step => step.module === 'M4_Enrich')?.params.min_margin
+    ?? source.fanout_config?.downstream_pipeline.find(step => step.module === 'M4_Enrich')?.params.min_margin;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+export function usesMatchedOfferCopy(
+  source: Pick<JobRecord, 'pipeline' | 'fanout_config'> | readonly PipelineStep[] | null | undefined,
+): boolean {
+  return effectiveCopyMode(source) === 'matched_offers';
 }

@@ -4,7 +4,7 @@ import { calculateFloorPrice } from '../domain/floor-price.js';
 import { runEnrichFilter, type EnrichResult } from '../domain/enrich-engine.js';
 import { parsePersisted1688Candidates } from '../domain/sourcing-1688.js';
 import { is1688OfferId } from '../domain/sourcing-1688.js';
-import { usesMatchedOfferCopy } from '../domain/pipeline.js';
+import { effectiveCopyMode, usesMatchedOfferCopy } from '../domain/pipeline.js';
 import { stageDevice } from '../domain/stage-device.js';
 import type { TaskStore } from '../store/task-store.js';
 import type { CandidateItemRecord, StageRunRequest, StageRunResult } from '../types.js';
@@ -16,6 +16,7 @@ import {
 } from './stage-metrics.js';
 import {
   CaptchaDetectedError,
+  StageCancelledError,
   normalizeCardTitle,
   type DiscoveredDouyinItem,
   type MobileAutomationAdapter,
@@ -50,32 +51,37 @@ export function createPipelineStageExecutor(deps: PipelineExecutorDeps): StageEx
           const job = store.getJob(req.job_id);
           const prefetch = context && prefetchEnabled && job?.status === 'running' &&
             job.pipeline[req.step_index + 1]?.module === 'M3_Sourcing'
-            ? prefetcher.begin(req, context, usesMatchedOfferCopy(job.pipeline)) : undefined;
-          let succeeded = false;
+            ? prefetcher.begin(req, context, usesMatchedOfferCopy(job)) : undefined;
+          let result: StageRunResult | undefined;
           try {
-            const result = await runM1Discover(req, store, mobile, discovery!, prefetch?.wake);
-            succeeded = result.status === 'done' && Number(result.summary.discovered_count) > 0;
+            result = await runM1Discover(req, store, mobile, discovery!, prefetch?.wake, context?.signal);
             return result;
           } finally {
-            await prefetch?.finish(succeeded);
+            if (prefetch) {
+              const started = performance.now();
+              await prefetch.finish(result?.status === 'done' && Number(result.summary.discovered_count) > 0);
+              if (result) result.summary.prefetch_wait_ms = Math.round(performance.now() - started);
+            }
           }
         }
         case 'M2_PriceCheck':
-          return await runM2PriceCheck(req, store, mobile, priceCheck!);
+          return await runM2PriceCheck(req, store, mobile, priceCheck!, context?.signal);
         case 'M3_Sourcing': {
           const pausedItemId = await prefetcher.takeOver(req.job_id, sourcing!);
-          const result = await runM3Sourcing(req, store, web, sourcing!, pausedItemId);
+          const result = await runM3Sourcing(req, store, web, sourcing!, pausedItemId, context?.signal);
           prefetcher.complete(req.job_id);
           return result;
         }
         case 'M4_Enrich':
+          if (context?.signal.aborted) throw new StageCancelledError();
           return await runM4Enrich(req, store);
         case 'M5a_Draft': {
+          if (context?.signal.aborted) throw new StageCancelledError();
           const job = store.getJob(req.job_id);
           if (job && !job.pipeline.some(step => step.module === 'M4_Enrich')) {
             prepareDraftSelectionWithoutEnrich(req.job_id, store);
           }
-          const result = await runM5aDraft(req, store, web);
+          const result = await runM5aDraft(req, store, web, context);
           return {
             ...result,
             ...(deps.publishEnabled !== undefined && { publish_enabled: deps.publishEnabled }),
@@ -92,13 +98,17 @@ export function createPipelineStageExecutor(deps: PipelineExecutorDeps): StageEx
               error_msg: '当前环境未开启正式上架，已阻止向抖店提交。',
             };
           }
-          return await runM5bPublish(req, store, web);
+          return await runM5bPublish(req, store, web, context);
         default: {
           const exhaustive: never = req.module;
           throw new Error(`Unsupported stage module: ${String(exhaustive)}`);
         }
       }
     } catch (err) {
+      if (err instanceof StageCancelledError || context?.signal.aborted) {
+        if (sourcing) web.clearSourcingCache?.(req.job_id);
+        throw err instanceof StageCancelledError ? err : new StageCancelledError();
+      }
       if (err instanceof CaptchaDetectedError) {
         const device = stageDevice(req.module);
         return {
@@ -112,14 +122,15 @@ export function createPipelineStageExecutor(deps: PipelineExecutorDeps): StageEx
             message: err.message,
             ...(err.reason && { reason: err.reason }),
             ...(device && { device }),
+            ...(err.resourceKey && { resource_key: err.resourceKey }),
           },
           screenshot_path: err.screenshotPath,
         };
       }
-      if (sourcing) {
-        web.clearSourcingCache?.(req.job_id);
+      if (sourcing || priceCheck) {
+        if (sourcing) web.clearSourcingCache?.(req.job_id);
         return { job_id: req.job_id, step_index: req.step_index, module: req.module,
-          status: 'failed', summary: sourcing, error_msg: err instanceof Error ? err.message : String(err) };
+          status: 'failed', summary: { ...sourcing, ...priceCheck }, error_msg: err instanceof Error ? err.message : String(err) };
       }
       throw err;
     }
@@ -132,13 +143,14 @@ async function runM1Discover(
   mobile: MobileAutomationAdapter,
   metrics: DiscoveryMetrics,
   wakePrefetch?: () => void,
+  signal?: AbortSignal,
 ): Promise<StageRunResult> {
   const keyword = String(req.params.keyword ?? '男装');
   const salesMin = Number(req.params.sales_min ?? 10);
   const salesMax = Number(req.params.sales_max ?? 1000);
   const limit = Number(req.params.limit ?? 10);
   const deadlineMs = store.getDiscoveryProgress(req.job_id)?.deadline_ms;
-  const withinTime = () => deadlineMs === undefined || Date.now() < deadlineMs;
+  const withinTime = () => !signal?.aborted && (deadlineMs === undefined || Date.now() < deadlineMs);
   const existing = store.listJobItems(req.job_id);
   const existingTitles = existing.map(item => item.douyin_title);
   const titles = new Set(existingTitles.map(normalizeCardTitle));
@@ -161,6 +173,7 @@ async function runM1Discover(
     store.recordDiscoveryEvent(req.job_id, { kind: 'accepted', title: item.title });
     return true;
   };
+  if (signal?.aborted) throw new StageCancelledError();
   const discovery = discoveredCount >= limit ? [] : await mobile.discoverDouyinItems({
     jobId: req.job_id,
     keyword,
@@ -169,12 +182,14 @@ async function runM1Discover(
     limit: limit - discoveredCount,
     existingTitles,
     deadlineMs,
+    signal,
     metrics,
     onItem: saveItem,
     onProgress: event => {
       if (withinTime()) store.recordDiscoveryEvent(req.job_id, event);
     },
   });
+  if (signal?.aborted) throw new StageCancelledError();
   for (const item of Array.isArray(discovery) ? discovery : discovery.items) saveItem(item);
   const stopReason = discoveredCount >= limit ? 'target_reached'
     : Array.isArray(discovery) ? (discoveredCount ? 'search_exhausted' : 'no_qualified_items') : discovery.stopReason;
@@ -201,6 +216,7 @@ async function runM2PriceCheck(
   store: TaskStore,
   mobile: MobileAutomationAdapter,
   metrics: PriceCheckMetrics,
+  signal?: AbortSignal,
 ): Promise<StageRunResult> {
   const minPriceRatio = Number(req.params.min_price_ratio ?? 0.15);
   const job = store.getJob(req.job_id);
@@ -209,15 +225,18 @@ async function runM2PriceCheck(
   let fallbackCheckedCount = 0;
   let qualifiedCheckedCount = 0;
   const check = async (item: CandidateItemRecord) => {
+    if (signal?.aborted) throw new StageCancelledError();
     const rawCandidates = await mobile.searchPddByImage({
       jobId: req.job_id,
       itemId: item.item_id,
       localImagePath: item.image_path,
+      signal,
       metrics,
       ...(req.params.link_mode === 'floor_only' && {
         link: { mode: 'floor_only', douyinPrice: item.douyin_price, minPriceRatio },
       }),
     });
+    if (signal?.aborted) throw new StageCancelledError();
     const cleaned = calculateFloorPrice(item.douyin_price, rawCandidates, { minPriceRatio });
     store.updateItemPddPrice(item.item_id, rawCandidates, cleaned.floorPrice);
   };
@@ -278,17 +297,21 @@ async function runM3Sourcing(
   web: WebAutomationAdapter,
   metrics: SourcingMetrics,
   pausedItemId?: string,
+  signal?: AbortSignal,
 ): Promise<StageRunResult> {
+  if (signal?.aborted) throw new StageCancelledError();
+  const canWrite = () => !signal?.aborted;
   const items = store.listJobItems(req.job_id);
-  const useMatchedOffers = usesMatchedOfferCopy(store.getJob(req.job_id)?.pipeline);
+  const useMatchedOffers = usesMatchedOfferCopy(store.getJob(req.job_id));
   const tail = items.filter(item => item.sourcing_status !== 'no_supplier' &&
     (item.sourcing_status !== 'matched' || (useMatchedOffers && !is1688OfferId(item.source_1688_offer_id))));
   // Re-enter the retained browser session before opening any other item.
   const resumeIndex = tail.findIndex(item => item.item_id === pausedItemId);
   if (resumeIndex >= 0) {
+    if (signal?.aborted) throw new StageCancelledError();
     const [resumed] = tail.splice(resumeIndex, 1);
     metrics.tail_count += 1;
-    await sourceItem(store, web, resumed, useMatchedOffers, metrics);
+    await sourceItem(store, web, resumed, useMatchedOffers, metrics, canWrite);
   }
   if (tail.length > 1 && typeof web.search1688ByImagesBatch === 'function') {
     const started = performance.now();
@@ -297,14 +320,17 @@ async function runM3Sourcing(
       await web.search1688ByImagesBatch({
         jobId: req.job_id,
         items: tail.map(item => ({ itemId: item.item_id, localImagePath: item.image_path })),
+        signal,
         metrics,
         onItemResult: (itemId, candidates) => {
+          if (signal?.aborted) throw new StageCancelledError();
           const item = tail.find(candidate => candidate.item_id === itemId);
           if (!item) throw new Error(`Unknown sourcing item: ${itemId}`);
           persistSourcingCandidates(store, item, candidates, useMatchedOffers);
           metrics.tail_count += 1;
         },
         onItemError: (itemId, error) => {
+          if (signal?.aborted || error instanceof StageCancelledError) return;
           const item = tail.find(candidate => candidate.item_id === itemId);
           if (!item) return;
           store.recordItemSourcingResult(item.item_id, {
@@ -317,8 +343,9 @@ async function runM3Sourcing(
     }
   } else {
     for (const item of tail) {
+      if (signal?.aborted) throw new StageCancelledError();
       metrics.tail_count += 1;
-      await sourceItem(store, web, item, useMatchedOffers, metrics);
+      await sourceItem(store, web, item, useMatchedOffers, metrics, canWrite);
     }
   }
   const sourcedCount = store.listJobItems(req.job_id).filter(item => item.sourcing_status === 'matched').length;
@@ -340,7 +367,11 @@ function evaluateEnrich(
 ) {
   const minMargin = Number(params.min_margin ?? 0.35);
   const maxShops = params.max_shops === undefined ? undefined : Number(params.max_shops);
-  const useMatchedOffers = usesMatchedOfferCopy(store.getJob(jobId)?.pipeline);
+  const job = store.getJob(jobId);
+  const useMatchedOffers = usesMatchedOfferCopy(job);
+  const draftStepTarget = job?.pipeline.find(step => step.module === 'M5a_Draft')?.params.target_shop_id;
+  const targetShopId = job?.target_shop_id ?? (typeof draftStepTarget === 'string' && draftStepTarget.trim() ? draftStepTarget.trim() : null);
+  const copyMode = effectiveCopyMode(job);
   const items = store.listJobItems(jobId);
   const enrichInput = items.map((item) => {
     const shop = item.supplier_shop_id ? store.getSupplierShop(item.supplier_shop_id) : null;
@@ -359,7 +390,14 @@ function evaluateEnrich(
 
   return {
     items,
-    result: runEnrichFilter(enrichInput, store, { minMargin, maxShops, useMatchedOffers, ignoreMargin: options.ignoreMargin }),
+    result: runEnrichFilter(enrichInput, store, {
+      minMargin,
+      maxShops,
+      useMatchedOffers,
+      ignoreMargin: options.ignoreMargin,
+      targetShopId,
+      copyMode,
+    }),
   };
 }
 

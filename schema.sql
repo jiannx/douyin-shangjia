@@ -17,7 +17,10 @@ CREATE TABLE IF NOT EXISTS jobs (
   error_msg TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-  publish_policy TEXT CHECK (publish_policy IN ('draft_only', 'manual_review', 'auto'))
+  publish_policy TEXT CHECK (publish_policy IN ('draft_only', 'manual_review', 'auto')),
+  parent_job_id TEXT REFERENCES jobs(job_id) ON DELETE CASCADE,
+  target_shop_id TEXT,
+  fanout_config_json TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs (status, created_at);
@@ -44,6 +47,7 @@ CREATE INDEX IF NOT EXISTS idx_supplier_shops_status ON supplier_shops (publish_
 CREATE TABLE IF NOT EXISTS candidate_items (
   item_id TEXT PRIMARY KEY,
   job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+  source_item_id TEXT,
   douyin_item_id TEXT,
   douyin_title TEXT NOT NULL,
   douyin_price REAL NOT NULL,
@@ -82,11 +86,10 @@ CREATE TABLE IF NOT EXISTS job_step_logs (
 
 CREATE INDEX IF NOT EXISTS idx_job_step_logs_job ON job_step_logs (job_id, step_index);
 
--- n8n commits the Job transition separately from the stage result.
+-- 持久化阶段执行记录、结果和任务流转。
 CREATE TABLE IF NOT EXISTS stage_executions (
   execution_id INTEGER PRIMARY KEY REFERENCES job_step_logs(id) ON DELETE CASCADE,
   claimed_at TEXT,
-  callback_url TEXT,
   result_json TEXT,
   transitioned_at TEXT,
   transition_json TEXT
@@ -121,6 +124,16 @@ CREATE TABLE IF NOT EXISTS draft_attempts (
   source_ids TEXT NOT NULL,
   receipt TEXT,
   PRIMARY KEY (job_id, shop_id)
+);
+
+CREATE TABLE IF NOT EXISTS copy_monitors (
+  job_id TEXT PRIMARY KEY REFERENCES jobs(job_id) ON DELETE CASCADE,
+  started_ms INTEGER NOT NULL,
+  deadline_ms INTEGER NOT NULL,
+  checked_ms INTEGER,
+  next_ms INTEGER,
+  baseline_json TEXT NOT NULL,
+  items_json TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS douyin_discovery_progress (
@@ -203,20 +216,6 @@ CREATE TABLE IF NOT EXISTS worker_notifications (
   payload_json TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS callback_outbox (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
-  module_name TEXT NOT NULL,
-  callback_url TEXT NOT NULL,
-  payload_json TEXT NOT NULL,
-  attempts INTEGER NOT NULL DEFAULT 0,
-  next_retry_at INTEGER NOT NULL DEFAULT (unixepoch()),
-  last_error TEXT,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
-CREATE INDEX IF NOT EXISTS idx_callback_outbox_due ON callback_outbox (next_retry_at, id);
-
 -- 11. 外部 Webhook 幂等去重记录（按经验证的调用方 + event_id 作用域防重与冲突检测）
 CREATE TABLE IF NOT EXISTS webhook_requests (
   caller_id TEXT NOT NULL,
@@ -229,3 +228,19 @@ CREATE TABLE IF NOT EXISTS webhook_requests (
 );
 
 CREATE INDEX IF NOT EXISTS idx_webhook_requests_job ON webhook_requests (job_id);
+
+-- 12. 目标店铺维度的供货店铺历史去重表（替代全局 supplier_shops.publish_status 拦截）
+CREATE TABLE IF NOT EXISTS shop_supplier_history (
+  target_shop_id TEXT NOT NULL,
+  supplier_shop_id TEXT NOT NULL REFERENCES supplier_shops(shop_id),
+  publish_status TEXT NOT NULL DEFAULT 'drafted'
+    CHECK (publish_status IN ('drafted', 'published')),
+  last_copy_mode TEXT NOT NULL DEFAULT 'shop_top_offers'
+    CHECK (last_copy_mode IN ('matched_offers', 'shop_top_offers', 'whole_shop')),
+  last_job_id TEXT REFERENCES jobs(job_id),
+  last_published_at TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (target_shop_id, supplier_shop_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_shop_supplier_history_supplier ON shop_supplier_history (supplier_shop_id);

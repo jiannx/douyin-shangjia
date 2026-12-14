@@ -1,50 +1,30 @@
 import { createHash, randomUUID } from 'node:crypto';
 import express from 'express';
 import { isJobId, parseJobId } from '../domain/ids.js';
-import { normalizePipeline } from '../domain/pipeline.js';
+import { normalizeTargetShopIdList, planMultiShopJob, type PlannedMultiShopJob } from '../domain/pipeline.js';
 import { parseScopeGrantInput } from '../domain/publish-authorization.js';
-import { resolvePublishPolicy, type PublishPolicy } from '../domain/publish-policy.js';
+import type { PublishPolicy } from '../domain/publish-policy.js';
 import {
   authenticateExternalWebhookCaller,
   extractExternalWebhookToken,
   type ExternalWebhookClient,
 } from '../domain/webhook-auth.js';
-import { stageDevice, stageDeviceLabel } from '../domain/stage-device.js';
-import type { DeviceRunner } from '../runner/device-runner.js';
+import type { TargetShopStore } from '../domain/target-shops.js';
 import { resolveCaptureImage } from '../store/capture-image.js';
 import type { TaskStore } from '../store/task-store.js';
 import type { ErpConfigValidator } from '../domain/erp-config.js';
-import type { JobTransition, PipelineStep, StageName, StageRunResult } from '../types.js';
-
-const VALID_STAGES = new Set<StageName>([
-  'M1_Discover',
-  'M2_PriceCheck',
-  'M3_Sourcing',
-  'M4_Enrich',
-  'M5a_Draft',
-  'M5b_Publish',
-]);
-const TRANSITION_ACTIONS = new Set<JobTransition['action']>([
-  'continue', 'done', 'paused_captcha', 'awaiting_reconciliation', 'awaiting_publish_confirm', 'failed',
-]);
+import type { PipelineStep, PublishReconciliationDecision } from '../types.js';
 
 export interface StageApiRouterOptions {
   captureDir: string;
+  mock?: boolean;
   publishEnabled: boolean;
-  onCallbackEnqueued?: () => void;
+  wakeJobs: () => void;
+  cancelJob?: (jobId: string) => void;
   externalWebhookClients?: readonly ExternalWebhookClient[];
   internalToken?: string;
   validateErpConfig?: ErpConfigValidator;
-}
-
-function isHttpUrl(value: unknown): value is string {
-  if (typeof value !== 'string' || !value.trim()) return false;
-  try {
-    const parsed = new URL(value);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
+  shopStore?: TargetShopStore;
 }
 
 function deterministicJobId(eventId: string): string {
@@ -62,32 +42,213 @@ function defaultFullPipeline(keyword: string): PipelineStep[] {
   ];
 }
 
-function sanitizeStageResult(result: StageRunResult) {
-  const { screenshot_path: _localPath, ...rest } = result;
-  return {
-    ...rest,
-    ...(result.status === 'paused_captcha' && { device: result.device ?? stageDevice(result.module) }),
-    ...(result.status === 'paused_captcha' && result.pause_id !== undefined
-      ? { pause_image_path: `/api/jobs/${encodeURIComponent(result.job_id)}/pause-image/${result.pause_id}` }
-      : {}),
+function resolveRequestPlan(
+  body: Record<string, unknown>,
+  prompt: string,
+  shopStore?: TargetShopStore,
+): {
+  planned: PlannedMultiShopJob;
+  fullSteps: PipelineStep[];
+  effectivePolicy: PublishPolicy | null;
+  hasDoudianDraft: boolean;
+  resolvedTargetsForAuth: string[];
+} {
+  const { keyword, pipeline, publish_policy, target_shop_id, target_shop_ids } = body;
+  const rawPipeline =
+    pipeline !== undefined
+      ? pipeline
+      : defaultFullPipeline(typeof keyword === 'string' && keyword.trim() ? keyword.trim() : prompt);
+
+  let topShopIds: string[] | undefined;
+  if (target_shop_ids !== undefined) {
+    topShopIds = normalizeTargetShopIdList(target_shop_ids);
+    if (topShopIds.length === 0) throw new Error('请至少选择一个目标店铺');
+  }
+  if (target_shop_id !== undefined && target_shop_id !== null) {
+    if (typeof target_shop_id !== 'string' || !target_shop_id.trim()) {
+      throw new Error('target_shop_id 必须是非空字符串');
+    }
+    const cleanSingle = target_shop_id.trim();
+    if (topShopIds) {
+      if (topShopIds.length !== 1 || topShopIds[0] !== cleanSingle) {
+        throw new Error('target_shop_ids 与 target_shop_id 参数不一致');
+      }
+    } else {
+      topShopIds = [cleanSingle];
+    }
+  }
+
+  const planned = planMultiShopJob({
+    pipeline: rawPipeline,
+    targetShopIds: topShopIds,
+    publishPolicy: publish_policy,
+  });
+  const fullSteps = planned.fanout_config
+    ? [...planned.pipeline, ...planned.fanout_config.downstream_pipeline]
+    : planned.pipeline;
+  const draftStep = fullSteps.find(step => step.module === 'M5a_Draft');
+  const hasDoudianDraft = Boolean(draftStep && draftStep.params.erp === 'doudian');
+  let resolvedTargetsForAuth = [...planned.target_shop_ids];
+
+  if (hasDoudianDraft && resolvedTargetsForAuth.length === 0 && shopStore) {
+    const active = shopStore.listShops({ includePending: false });
+    if (shopStore.hasPersistedConfig()) {
+      if (active.length > 1) {
+        throw new Error('已配置多个目标店铺，请明确指定 target_shop_ids');
+      }
+      if (active.length === 1 && draftStep?.params.copy_mode !== 'whole_shop') {
+        const onlyId = active[0]!.id;
+        draftStep!.params.target_shop_id = onlyId;
+        planned.target_shop_id = onlyId;
+        planned.target_shop_ids = [onlyId];
+        resolvedTargetsForAuth = [onlyId];
+      }
+    } else if (active.length === 1) {
+      resolvedTargetsForAuth = [active[0]!.id];
+    }
+  }
+
+  const effectivePolicy = planned.fanout_config ? planned.fanout_config.publish_policy : planned.publish_policy;
+  return { planned, fullSteps, effectivePolicy, hasDoudianDraft, resolvedTargetsForAuth };
+}
+
+export function createExternalJobHandler(store: TaskStore, options: StageApiRouterOptions, publicEndpoint = false) {
+  return (req: express.Request, res: express.Response) => {
+    const suppliedToken = extractExternalWebhookToken({
+      webhookToken: req.get('X-External-Webhook-Token') ?? req.get('X-Webhook-Token'),
+      authorization: req.get('X-External-Authorization') ?? req.get('Authorization'),
+    });
+    const caller = authenticateExternalWebhookCaller(
+      options.externalWebhookClients ?? [],
+      suppliedToken,
+      options.internalToken,
+    );
+    if (!caller) {
+      return res.status(401).json({ error: '外部 Webhook 凭证无效或未配置' });
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const { event_id, raw_prompt, keyword } = body;
+    const prompt =
+      typeof raw_prompt === 'string' && raw_prompt.trim()
+        ? raw_prompt.trim()
+        : typeof keyword === 'string' && keyword.trim()
+          ? keyword.trim()
+          : '';
+    if (!prompt) {
+      return res.status(400).json({ error: '缺少 raw_prompt 或 keyword' });
+    }
+
+    let cleanEventId: string | undefined;
+    if (event_id !== undefined) {
+      if (typeof event_id !== 'string' || !event_id.trim()) {
+        return res.status(400).json({ error: 'event_id 必须是非空字符串' });
+      }
+      cleanEventId = event_id.trim();
+    }
+
+    if (caller.allowed_target_shop_ids) {
+      try {
+        const rawIds: string[] = [];
+        if (body.target_shop_ids !== undefined) rawIds.push(...normalizeTargetShopIdList(body.target_shop_ids));
+        if (typeof body.target_shop_id === 'string' && body.target_shop_id.trim()) rawIds.push(body.target_shop_id.trim());
+        if (Array.isArray(body.pipeline)) {
+          for (const step of body.pipeline) {
+            const target = step && typeof step === 'object' && !Array.isArray(step)
+              ? (step as { params?: { target_shop_id?: unknown } }).params?.target_shop_id
+              : undefined;
+            if (typeof target === 'string' && target.trim()) rawIds.push(target.trim());
+          }
+        }
+        if (rawIds.some(id => !caller.allowed_target_shop_ids!.includes(id))) {
+          return res.status(403).json({ error: '当前外部调用方未获授权操作该目标店铺' });
+        }
+      } catch {
+        // Defer structural parameter errors to resolveRequestPlan below.
+      }
+    }
+
+    let planResult: ReturnType<typeof resolveRequestPlan>;
+    try {
+      planResult = resolveRequestPlan(body, prompt, options.shopStore);
+    } catch (error) {
+      return res.status(400).json({ error: (error as Error).message });
+    }
+    const { planned, fullSteps, effectivePolicy, hasDoudianDraft, resolvedTargetsForAuth } = planResult;
+
+    if (caller.allowed_target_shop_ids && resolvedTargetsForAuth.length > 0 &&
+        resolvedTargetsForAuth.some(id => !caller.allowed_target_shop_ids!.includes(id))) {
+      return res.status(403).json({ error: '当前外部调用方未获授权操作该目标店铺' });
+    }
+
+    if (effectivePolicy === 'auto') {
+      if (!caller.allow_auto_publish) {
+        return res.status(403).json({ error: '当前外部调用方未获授权使用自动上架策略' });
+      }
+      if (!options.publishEnabled) {
+        return res.status(409).json({ error: '当前环境未开启正式上架，无法创建自动上架任务' });
+      }
+      if (!cleanEventId) {
+        return res.status(400).json({ error: '自动上架请求必须提供稳定的 event_id' });
+      }
+    }
+
+    if (hasDoudianDraft && caller.allowed_target_shop_ids && resolvedTargetsForAuth.length === 0) {
+      return res.status(403).json({ error: '外部调用方受限于店铺白名单，请明确指定授权的目标店铺' });
+    }
+
+    const configError = options.validateErpConfig?.(fullSteps, {
+      publishPolicy: effectivePolicy,
+      targetShopIds: planned.target_shop_ids.length ? planned.target_shop_ids : undefined,
+    });
+    if (configError) return res.status(400).json({ error: configError });
+
+    const outcome = store.createOrDeduplicateWebhookJob({
+      caller_id: caller.caller_id,
+      event_id: cleanEventId,
+      raw_prompt: prompt,
+      pipeline: planned.pipeline,
+      publish_policy: planned.publish_policy,
+      target_shop_id: planned.target_shop_id,
+      target_shop_ids: planned.target_shop_ids,
+      fanout_config: planned.fanout_config,
+    }, options.publishEnabled);
+    if (outcome.status === 'conflict') {
+      return res.status(409).json({ error: outcome.error });
+    }
+    options.wakeJobs();
+    if (publicEndpoint) {
+      const deduplicated = outcome.status === 'deduplicated';
+      return res.status(deduplicated ? 200 : 202).json({
+        ok: true,
+        job_id: outcome.job.job_id,
+        caller_id: caller.caller_id,
+        publish_policy: outcome.job.fanout_config?.publish_policy ?? outcome.job.publish_policy,
+        target_shop_ids: planned.target_shop_ids,
+        pipeline: outcome.job.pipeline.map(step => step.module),
+        deduplicated,
+      });
+    }
+    if (outcome.status === 'deduplicated') {
+      return res.status(200).json({ ...outcome.job, caller_id: caller.caller_id, deduplicated: true });
+    }
+    return res.status(201).json({ ...outcome.job, caller_id: caller.caller_id, deduplicated: false });
   };
 }
 
 export function createStageApiRouter(
   store: TaskStore,
-  runner: DeviceRunner,
   options: StageApiRouterOptions,
 ) {
   const router = express.Router();
-  const activeExecutions = new Map<number, Promise<StageRunResult>>();
   router.use(express.json({ limit: '5mb' }));
 
   /**
    * 幂等建单：支持显式 job_id 或基于 event_id 生成确定性 job_id
    */
   router.post('/jobs', (req, res) => {
-    const { job_id, event_id, owner_id, raw_prompt, keyword, pipeline, publish_policy } = req.body ?? {};
-    const owner = typeof owner_id === 'string' && owner_id.trim() ? owner_id.trim() : 'n8n';
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const { job_id, event_id, owner_id, raw_prompt, keyword } = body;
     const prompt =
       typeof raw_prompt === 'string' && raw_prompt.trim()
         ? raw_prompt.trim()
@@ -110,155 +271,57 @@ export function createStageApiRouter(
       resolvedJobId = `job_${randomUUID()}`;
     }
 
-    let plan: PipelineStep[];
-    let policy: PublishPolicy | null;
+    let planResult: ReturnType<typeof resolveRequestPlan>;
     try {
-      const rawPipeline =
-        pipeline !== undefined
-          ? pipeline
-          : defaultFullPipeline(typeof keyword === 'string' && keyword.trim() ? keyword.trim() : prompt);
-      plan = normalizePipeline(rawPipeline);
-      policy = resolvePublishPolicy(plan, publish_policy);
+      planResult = resolveRequestPlan(body, prompt, options.shopStore);
     } catch (error) {
       return res.status(400).json({ error: (error as Error).message });
     }
+    const { planned, fullSteps, effectivePolicy } = planResult;
 
-    const configError = options.validateErpConfig?.(plan, { publishPolicy: policy });
+    const configError = options.validateErpConfig?.(fullSteps, {
+      publishPolicy: effectivePolicy,
+      targetShopIds: planned.target_shop_ids.length ? planned.target_shop_ids : undefined,
+    });
     if (configError) return res.status(400).json({ error: configError });
 
     const existing = store.getJob(resolvedJobId);
+    const owner = typeof owner_id === 'string' && owner_id.trim() ? owner_id.trim()
+      : existing?.source === 'integration' && existing.owner_id === 'n8n' ? existing.owner_id : 'worker';
     if (existing) {
       if (
         existing.owner_id !== owner ||
         existing.raw_prompt !== prompt ||
-        existing.publish_policy !== policy ||
-        JSON.stringify(existing.pipeline) !== JSON.stringify(plan)
+        existing.publish_policy !== planned.publish_policy ||
+        existing.target_shop_id !== planned.target_shop_id ||
+        JSON.stringify(existing.fanout_config) !== JSON.stringify(planned.fanout_config) ||
+        JSON.stringify(existing.pipeline) !== JSON.stringify(planned.pipeline)
       ) {
         return res.status(409).json({ error: '相同 job_id 已存在但任务参数不一致' });
       }
-      return res.status(200).json(existing);
+      if (existing.source === 'integration' && existing.status === 'pending_confirm') {
+        store.enqueueOrStartJob(resolvedJobId);
+        options.wakeJobs();
+      }
+      return res.status(200).json(store.getJob(resolvedJobId));
     }
 
-    const created = store.createJob({
+    const input = {
       job_id: resolvedJobId,
-      source: 'integration',
+      source: 'integration' as const,
       owner_id: owner,
       raw_prompt: prompt,
-      pipeline: plan,
-      publish_policy: policy ?? undefined,
-    });
+      pipeline: planned.pipeline,
+      publish_policy: planned.publish_policy ?? undefined,
+      target_shop_id: planned.target_shop_id,
+      fanout_config: planned.fanout_config,
+    };
+    const created = store.createAndStartJob(input);
+    options.wakeJobs();
     return res.status(201).json(created);
   });
 
-  /**
-   * 外部 Webhook 建单：使用独立外部凭证识别调用方，强校验自动上架权限、环境开关与 (caller_id, event_id) 去重
-   */
-  router.post('/external/jobs', (req, res) => {
-    const suppliedToken = extractExternalWebhookToken({
-      webhookToken: req.get('X-External-Webhook-Token') ?? req.get('X-Webhook-Token'),
-      authorization: req.get('X-External-Authorization') ?? req.get('Authorization'),
-    });
-    const caller = authenticateExternalWebhookCaller(
-      options.externalWebhookClients ?? [],
-      suppliedToken,
-      options.internalToken,
-    );
-    if (!caller) {
-      return res.status(401).json({ error: '外部 Webhook 凭证无效或未配置' });
-    }
-
-    const { event_id, raw_prompt, keyword, pipeline, publish_policy, target_shop_id } = req.body ?? {};
-    const prompt =
-      typeof raw_prompt === 'string' && raw_prompt.trim()
-        ? raw_prompt.trim()
-        : typeof keyword === 'string' && keyword.trim()
-          ? keyword.trim()
-          : '';
-    if (!prompt) {
-      return res.status(400).json({ error: '缺少 raw_prompt 或 keyword' });
-    }
-
-    let cleanEventId: string | undefined;
-    if (event_id !== undefined) {
-      if (typeof event_id !== 'string' || !event_id.trim()) {
-        return res.status(400).json({ error: 'event_id 必须是非空字符串' });
-      }
-      cleanEventId = event_id.trim();
-    }
-
-    let topTarget: string | undefined;
-    if (target_shop_id !== undefined && target_shop_id !== null) {
-      if (typeof target_shop_id !== 'string' || !target_shop_id.trim()) {
-        return res.status(400).json({ error: 'target_shop_id 必须是非空字符串' });
-      }
-      topTarget = target_shop_id.trim();
-    }
-
-    let plan: PipelineStep[];
-    let policy: PublishPolicy | null;
-    try {
-      const rawPipeline =
-        pipeline !== undefined
-          ? pipeline
-          : defaultFullPipeline(typeof keyword === 'string' && keyword.trim() ? keyword.trim() : prompt);
-      plan = normalizePipeline(rawPipeline);
-      policy = resolvePublishPolicy(plan, publish_policy);
-    } catch (error) {
-      return res.status(400).json({ error: (error as Error).message });
-    }
-
-    const draftStep = plan.find(step => step.module === 'M5a_Draft');
-    const stepTarget = typeof draftStep?.params.target_shop_id === 'string' ? draftStep.params.target_shop_id : undefined;
-    if (topTarget !== undefined) {
-      if (!draftStep) {
-        return res.status(400).json({ error: '指定 target_shop_id 需要先选择草稿阶段' });
-      }
-      if (stepTarget && stepTarget !== topTarget) {
-        return res.status(400).json({ error: 'target_shop_id 与草稿阶段参数不一致' });
-      }
-      draftStep.params.target_shop_id = topTarget;
-    }
-
-    const effectiveTargetShopId = topTarget ?? stepTarget ?? null;
-    if (
-      effectiveTargetShopId &&
-      caller.allowed_target_shop_ids &&
-      !caller.allowed_target_shop_ids.includes(effectiveTargetShopId)
-    ) {
-      return res.status(403).json({ error: '当前外部调用方未获授权操作该目标店铺' });
-    }
-
-    if (policy === 'auto') {
-      if (!caller.allow_auto_publish) {
-        return res.status(403).json({ error: '当前外部调用方未获授权使用自动上架策略' });
-      }
-      if (!options.publishEnabled) {
-        return res.status(409).json({ error: '当前环境未开启正式上架，无法创建自动上架任务' });
-      }
-      if (!cleanEventId) {
-        return res.status(400).json({ error: '自动上架请求必须提供稳定的 event_id' });
-      }
-    }
-
-    const configError = options.validateErpConfig?.(plan, { publishPolicy: policy });
-    if (configError) return res.status(400).json({ error: configError });
-
-    const outcome = store.createOrDeduplicateWebhookJob({
-      caller_id: caller.caller_id,
-      event_id: cleanEventId,
-      raw_prompt: prompt,
-      pipeline: plan,
-      publish_policy: policy,
-      target_shop_id: effectiveTargetShopId,
-    });
-    if (outcome.status === 'conflict') {
-      return res.status(409).json({ error: outcome.error });
-    }
-    if (outcome.status === 'deduplicated') {
-      return res.status(200).json({ ...outcome.job, caller_id: caller.caller_id, deduplicated: true });
-    }
-    return res.status(201).json({ ...outcome.job, caller_id: caller.caller_id, deduplicated: false });
-  });
+  router.post('/external/jobs', createExternalJobHandler(store, options));
 
   /**
    * 读取任务全量摘要、商品明细、货源店铺与草稿批次
@@ -273,30 +336,7 @@ export function createStageApiRouter(
     });
   });
 
-  router.get('/stage-recovery', (_req, res) => {
-    return res.json({ stages: store.listRecoverableStages(options.publishEnabled) });
-  });
-
-  router.post('/jobs/:jobId/transition', (req, res) => {
-    const { step_index, module, execution_id, action, reason } = req.body ?? {};
-    if (!Number.isSafeInteger(step_index) || step_index < 0 || !VALID_STAGES.has(module) ||
-        !Number.isSafeInteger(execution_id) || execution_id < 1 || !TRANSITION_ACTIONS.has(action) ||
-        (reason !== undefined && (typeof reason !== 'string' || !reason.trim()))) {
-      return res.status(400).json({ error: '任务流转请求无效' });
-    }
-    if (!store.getJob(req.params.jobId)) return res.status(404).json({ error: 'Job not found' });
-    const job = store.commitJobTransition(
-      req.params.jobId,
-      { step_index, module, execution_id, action, reason },
-      { publishEnabled: options.publishEnabled },
-    );
-    if (!job) return res.status(409).json({ error: '流转与当前任务阶段、执行记录或结果不符' });
-    return res.json({ job, action });
-  });
-
-  /**
-   * 审批草稿批次（支持 n8n M5b 上架流先审批再调用 /api/stages/M5b_Publish）
-   */
+  /** 保存草稿审批并唤醒上架阶段。 */
   router.post('/jobs/:jobId/approve-publish', (req, res) => {
     const job = store.getJob(req.params.jobId);
     if (!job) return res.status(404).json({ error: 'Job not found' });
@@ -317,7 +357,10 @@ export function createStageApiRouter(
       const configError = options.validateErpConfig?.([
         ...job.pipeline,
         { module: 'M5b_Publish', params: {} },
-      ], { publishPolicy: job.publish_policy });
+      ], {
+        publishPolicy: job.publish_policy,
+        targetShopIds: job.target_shop_id ? [job.target_shop_id] : undefined,
+      });
       if (configError) return res.status(409).json({ error: configError });
     }
     const targetBatchIds = parsedScopes
@@ -333,6 +376,7 @@ export function createStageApiRouter(
     if (!store.resolveDraftApproval(job.job_id, targetBatchIds, actor, Boolean(publish), parsedScopes)) {
       return res.status(409).json({ error: '当前任务状态或批次不符合审批条件' });
     }
+    options.wakeJobs();
     return res.json({
       accepted: true,
       job_id: job.job_id,
@@ -342,120 +386,88 @@ export function createStageApiRouter(
     });
   });
 
-  /**
-   * 原子阶段执行接口：由 n8n 主编排流或 M5b 流按阶段调用
-   * - sync=true: 同步等待阶段执行完毕并返回 200（适合快速阶段或本地调试）
-   * - sync=false（默认）: 立即返回 202 Accepted，后台经 DeviceRunner 串行锁执行完毕后回调 resume_url
-   */
-  router.post('/stages/:module', async (req, res, next) => {
-    const moduleName = req.params.module as StageName;
-    if (!VALID_STAGES.has(moduleName)) {
-      return res.status(400).json({ error: `不支持的阶段模块: ${req.params.module}` });
-    }
-    const { job_id, params, resume_url, sync = false, orchestrated = false, step_index } = req.body ?? {};
-    if (typeof job_id !== 'string' || !job_id.trim()) {
-      return res.status(400).json({ error: '缺少 job_id' });
-    }
-    if (resume_url !== undefined && !isHttpUrl(resume_url)) {
-      return res.status(400).json({ error: 'resume_url 必须是合法的 http/https URL' });
-    }
-    if (params !== undefined && (typeof params !== 'object' || params === null || Array.isArray(params))) {
-      return res.status(400).json({ error: 'params 必须是对象' });
-    }
-    if (typeof orchestrated !== 'boolean' ||
-        (step_index !== undefined && (!orchestrated || !Number.isSafeInteger(step_index) || step_index < 0))) {
-      return res.status(400).json({ error: '阶段调度参数无效' });
-    }
-    if (moduleName === 'M5b_Publish' && !options.publishEnabled) {
-      return res.status(409).json({ error: '当前环境未开启正式上架' });
-    }
-
-    const job = store.getJob(job_id);
+  /** 内部操作恢复接口：支持按原 owner_id 恢复集成任务或子任务（验证码、失败重试、取消、对账重查）。 */
+  router.post('/jobs/:jobId/action', (req, res) => {
+    const job = store.getJob(req.params.jobId);
     if (!job) return res.status(404).json({ error: 'Job not found' });
-    if (moduleName === 'M5b_Publish') {
-      const configError = options.validateErpConfig?.([
-        ...job.pipeline,
-        { module: 'M5b_Publish', params: {} },
-      ], { publishPolicy: job.publish_policy });
+    const { action, operator, step_index, pause_id, review_id, extra_minutes, batch_ids } = req.body ?? {};
+    if (typeof action !== 'string' || !action.trim()) {
+      return res.status(400).json({ error: '缺少 action 参数' });
+    }
+    const actor = typeof operator === 'string' && operator.trim()
+      ? operator.trim()
+      : job.source === 'dashboard'
+        ? ''
+        : job.owner_id;
+    if (actor !== job.owner_id) {
+      return res.status(403).json({ error: '操作者与任务归属不一致' });
+    }
+    if (['resume_captcha', 'retry_failed', 'reconcile_publish'].includes(action) &&
+        !options.publishEnabled && job.current_step === job.pipeline.length) {
+      return res.status(409).json({ error: '此环境停在草稿阶段，未开启正式上架。' });
+    }
+    if (['resume_captcha', 'retry_failed', 'reconcile_publish'].includes(action)) {
+      const remaining = job.current_step < job.pipeline.length
+        ? job.pipeline.slice(job.current_step)
+        : [
+          ...job.pipeline.filter(step => step.module === 'M5a_Draft'),
+          { module: 'M5b_Publish' as const, params: {} },
+        ];
+      const itemResults = store.listJobPublishItemResults(job.job_id);
+      const hasPendingOrRetryable = itemResults.some(item => item.status === 'pending' || (item.status === 'failed' && item.retryable));
+      const targetIds = job.target_shop_id ? [job.target_shop_id] : job.fanout_config?.target_shop_ids;
+      const stepsToValidate = job.fanout_config
+        ? [...remaining, ...job.fanout_config.downstream_pipeline]
+        : remaining;
+      const configError = options.validateErpConfig?.(stepsToValidate, {
+        publishPolicy: job.fanout_config?.publish_policy ?? job.publish_policy,
+        targetShopIds: targetIds?.length ? targetIds : undefined,
+        allowDisabledForReadOnly: action === 'reconcile_publish' && !hasPendingOrRetryable,
+      });
       if (configError) return res.status(409).json({ error: configError });
     }
-
-    let stageReq;
-    try {
-      stageReq = store.prepareAtomicStage(
-        job_id,
-        moduleName,
-        params as Record<string, unknown> | undefined,
-        orchestrated ? { stepIndex: step_index, callbackUrl: resume_url } : undefined,
-        options.publishEnabled,
-      );
-    } catch (error) {
-      return res.status(409).json({ error: (error as Error).message });
+    const applied = store.applyJobAction(job, action, {
+      ...(step_index !== undefined && { step_index: Number(step_index) }),
+      ...(pause_id !== undefined && { pause_id: Number(pause_id) }),
+      ...(review_id !== undefined && { review_id: Number(review_id) }),
+      ...(extra_minutes !== undefined && { extra_minutes: Number(extra_minutes) }),
+      ...(Array.isArray(batch_ids) && { batch_ids: batch_ids.filter((id): id is string => typeof id === 'string') }),
+    }, Boolean(options.mock));
+    if (!applied) {
+      return res.status(409).json({ error: '任务状态已变化或当前操作不可用' });
     }
+    if (action === 'cancel_job') options.cancelJob?.(job.job_id);
+    options.wakeJobs();
+    return res.json({ accepted: true, job: store.getJob(job.job_id) });
+  });
 
-    const resultPayload = (result: StageRunResult) => ({
-      ...sanitizeStageResult(result),
-      ...(stageReq.execution_id !== undefined && {
-        execution_id: stageReq.execution_id,
-        has_next_stage: stageReq.step_index + 1 < job.pipeline.length,
-        ...(moduleName === 'M5a_Draft' && {
-          ...(job.publish_policy && { publish_policy: job.publish_policy }),
-          publish_after_review: job.publish_policy === 'manual_review',
-          publish_enabled: options.publishEnabled,
-        }),
-      }),
-    });
-    if (stageReq.saved_result) return res.json(resultPayload(stageReq.saved_result));
-    if (stageReq.blocked_by_device) {
-      if (sync) {
-        return res.status(409).json({
-          error: `${stageDeviceLabel(stageReq.blocked_by_device)}当前不可用，等待设备队列继续`,
-          blocked_by_device: stageReq.blocked_by_device,
-        });
-      }
-      return res.status(202).json({
-        accepted: true,
-        queued: true,
-        job_id,
-        step_index: stageReq.step_index,
-        module: moduleName,
-        callback_configured: false,
-        blocked_by_device: stageReq.blocked_by_device,
-      });
+  /** 内部人工对账接口：支持集成/子任务提交人工最终上架结论。 */
+  router.post('/jobs/:jobId/reconcile-publish', (req, res) => {
+    const job = store.getJob(req.params.jobId);
+    if (!job) return res.status(404).json({ error: 'Job not found' });
+    const { batch_id, operator, items } = req.body ?? {};
+    const actor = typeof operator === 'string' && operator.trim()
+      ? operator.trim()
+      : job.source === 'dashboard'
+        ? ''
+        : job.owner_id;
+    if (actor !== job.owner_id) {
+      return res.status(403).json({ error: '操作者与任务归属不一致' });
     }
-
-    const executionId = stageReq.execution_id;
-    const callbackUrl = orchestrated ? stageReq.callback_url : resume_url;
-
-    let execution = executionId === undefined ? undefined : activeExecutions.get(executionId);
-    if (!execution && !stageReq.claimed) {
-      execution = runner.submitStage(stageReq, false, callbackUrl ? {
-        callback: { url: callbackUrl, payload: resultPayload },
-        onCallbackEnqueued: options.onCallbackEnqueued,
-      } : undefined);
-      if (executionId !== undefined) {
-        activeExecutions.set(executionId, execution);
-        const forget = () => activeExecutions.delete(executionId);
-        void execution.then(forget, forget);
-      }
-      if (!sync) void execution.catch(error => console.error('[StageApi]', error));
+    if (typeof batch_id !== 'string' || !batch_id.trim() || !Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ error: '缺少 batch_id 或 items 对账清单' });
     }
-    if (sync && execution) {
-      try {
-        return res.json(resultPayload(await execution));
-      } catch (error) {
-        return next(error);
-      }
+    const result = store.reconcilePublishItems(
+      job.job_id,
+      batch_id.trim(),
+      actor,
+      items as PublishReconciliationDecision[],
+    );
+    if (!result.ok) {
+      return res.status(409).json({ error: result.error });
     }
-
-    return res.status(202).json({
-      accepted: true,
-      job_id,
-      step_index: stageReq.step_index,
-      module: moduleName,
-      callback_configured: Boolean(resume_url && resume_url === callbackUrl && execution),
-      ...(executionId !== undefined && { execution_id: executionId }),
-    });
+    options.wakeJobs();
+    return res.json({ ok: true, finalized: result.finalized, report: result.report });
   });
 
   /**
