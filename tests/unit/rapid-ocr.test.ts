@@ -93,6 +93,16 @@ describe('RapidOCR 子进程管理', () => {
     await expect(exitRead).rejects.toThrow('RapidOCR 进程已停止（bad-json-stderr\ncrash-stderr）');
   });
 
+  it('Python 解释器不存在时在报错中提示路径与排查建议', async () => {
+    const child = createFakeChild();
+    spawnMock.mockReturnValueOnce(child);
+    const session = openRapidOcr('./data/ocr-venv/bin/python');
+    const read = session.read(Buffer.from('img-1'));
+    const enoent = Object.assign(new Error('spawn ./data/ocr-venv/bin/python ENOENT'), { code: 'ENOENT' });
+    child.emit('error', enoent);
+    await expect(read).rejects.toThrow('未找到 Python 解释器 ./data/ocr-venv/bin/python');
+  });
+
   it('串行复用进程，空闲崩溃后重建，释放时拒绝在途和排队请求', async () => {
     const first = createFakeChild();
     const second = createFakeChild();

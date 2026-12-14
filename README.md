@@ -1,66 +1,57 @@
 # douyin-shangjia
 
-基于 **n8n 动态编排中心 + 本地原子执行 Worker（Midscene.js / RapidOCR / Playwright CDP）+ SQLite** 的跨端电商选品与两阶段铺货系统。
+基于 **本地 Worker（Midscene.js / RapidOCR / Playwright CDP）和 SQLite** 的跨端电商选品与两阶段铺货系统。
 
 抖音选品（M1）产出候选商品，可按任务加跑拼多多比价（M2）、1688 寻源（M3）、毛利筛选（M4）、抖店或妙手复制（M5a）及正式上架（M5b）。
 
+店长搬家按商品复制后，Worker 会在后台同步批量复制日志并核验抖店商品。每批默认监测 30 分钟，可用 `DOUDIAN_COPY_MONITOR_MINUTES` 设置。第 1 分钟内约每 10 秒查询一次，之后在第 1、5、15 分钟分别调整为每 20、30、60 秒一次。等待期间可以关闭看板，Worker 重启后会按原截止时间继续监测。
+
+看板任务详情可「立即同步复制结果」。监测超时或旧任务已暂停时，点击「重新同步并继续监测」即可查询原商品并开启新一轮监测。已提交商品不会重复提交。结果明确后，系统按原上架策略继续处理成功商品，失败原因保留在报告中。如遇日志冲突或意外上架，请先核对平台记录。
+
 ## 本地启动
 
-需要 Node.js 24、pnpm 和 Docker（OrbStack / Docker Desktop）。日常环境使用 `.env`，测试环境使用 `.env.test`。`init` 从相应模板创建配置，在内部 Token 缺失时生成随机值，并保留现有设置。
+需要 Node.js 24 和 pnpm。日常环境使用 `.env`，验收环境使用 `.env.test`。`pnpm init:env` 从模板生成配置及内部 Token，并保留已有设置。
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm stack init
-pnpm stack up --watch
+pnpm init:env
+pnpm dev
 ```
 
-`stack up` 校验配置，通过 Docker 启动 n8n，幂等导入并发布全部 9 条工作流，然后启动本地 Worker。首次运行如提示未初始化 n8n 管理员，请访问 http://localhost:5678 完成注册，再重跑 `pnpm stack up --watch`。用 `pnpm stack status` 查看健康状态，按 Ctrl+C 停止本次命令启动的本地进程，再用 `pnpm stack down` 停止 n8n。添加 `--test` 或 `--env <path>` 可操作独立的测试环境。
+`pnpm dev` 会在 `src/` 或 `schema.sql` 变更后自动重启 Worker。重启会中断正在执行的操作，长时间实跑可用 `pnpm start` 关闭监听。修改 `.env` 后需要重新运行启动命令。
 
-### Docker / n8n 常用命令
+用 `pnpm status` 检查 Worker、Chrome CDP 和 Android 设备的就绪状态。实跑模式下，启动命令会复用配置端口的 Chrome，或启动项目专用 Chrome。按 Ctrl+C 停止本次命令启动的进程。
 
-通过 `pnpm stack n8n <子命令>` 管理选定环境，现有的 `pnpm n8n:*` 命令也可继续使用。
+日常环境默认使用 `live`，验收环境默认使用 `mock`。可通过 `EXECUTION_MODE` 或 `--mode` 选择 `mock`、`web-live` 或 `live`。实跑前填写模型配置，多台 Android 真机同时连接时用 `ANDROID_DEVICE_ID` 指定设备。切换日常环境的执行模式时，为每种模式配置独立的 `DB_PATH`。
 
-> 修改 `.env`（尤其是 `INTERNAL_API_TOKEN`）后，请运行 `pnpm n8n:up` 或 `pnpm n8n:restart` 重建容器以同步环境变量。
+运行 `pnpm init:env --test` 生成验收配置，再运行 `pnpm start --test`。使用单独配置时，给初始化、启动、状态和验收命令传入同一个 `--env <path>`。Worker 从 SQLite 中恢复未完成任务。
 
-| 命令 | 说明 |
-| :--- | :--- |
-| `pnpm n8n:setup` | 一键校验环境、启动容器、幂等导入并发布全部 9 条工作流 |
-| `pnpm n8n:up` | 启动或重建 n8n 容器并等待 `/healthz` 就绪 |
-| `pnpm n8n:down` | 停止并移除 Compose 容器 |
-| `pnpm n8n:restart` | 强制重建 n8n 容器以同步最新 `.env` 并等待就绪 |
-| `pnpm n8n:import` | 幂等导入 `n8n/` 下全部模板（不会产生重复副本），默认自动发布（加 `-- --no-publish` 仅导入） |
-| `pnpm n8n:publish` | 发布全部模板工作流、停用多余重复副本并重载激活状态 |
-| `pnpm n8n:status` | 检查 Docker、容器健康、Token 一致性与工作流导入/发布状态 |
-| `pnpm n8n:logs` | 查看容器日志（默认持续跟踪最后 100 行，传参即可单次查看，如 `pnpm n8n:logs -- --tail=50`） |
-| `pnpm n8n:pull` | 拉取最新 n8n Docker 镜像 |
-| `pnpm n8n:reset -- --yes` | 危险操作：停止容器并清空本地 `N8N_DATA_DIR`（需显式 `--yes`） |
+## API 建单
 
-日常 `.env` 默认以 `live` 模式启动，连接一台已授权 Android 真机时会自动识别；同时连接多台时，在 `.env` 填写 `ANDROID_DEVICE_ID` 指定目标设备。模型 API Key 需要在首次执行 `pnpm stack up` 前填写。测试环境 `.env.test` 默认以 `mock` 模式启动。也可通过 `EXECUTION_MODE` 或 `--mode` 显式选择 `mock`、`web-live` 或 `live`；切换日常环境模式时，为每种模式配置独立的 `DB_PATH`。
+外部集成可向 Worker 端口提交 `POST /webhooks/start-pipeline`。调用方凭证配置在 `EXTERNAL_WEBHOOK_CLIENTS_JSON`，请求通过 `X-Webhook-Token` 传入。自动上架需要调用方授权、启用正式上架的环境和稳定的 `event_id`。同一调用方以相同请求重试会获得原任务 ID，并可用同一凭证访问 `GET /webhooks/jobs/:jobId` 查询结果。旧路径 `/webhook/external/start-pipeline` 可在 Worker 端口继续使用。
 
-定时任务使用主调度流的 Schedule Trigger。给 n8n 配置 `N8N_PIPELINE_CRON`（例如每天 03:00 的 `0 3 * * *`）和 `N8N_PIPELINE_PRESET`（与 `start-pipeline` 请求体同格式的 JSON，例如 `{"keyword":"男士夹克","pipeline":[{"module":"M1_Discover","params":{"keyword":"男士夹克","limit":5}}]}`），然后重新发布主调度流。预设省略 `job_id` 和 `event_id` 时，每次触发都会创建新任务。
+预约执行可由系统定时器使用内部凭证调用 `POST /api/jobs`，通过 `X-Worker-Token` 传入。重试同一次触发时沿用同一个 `event_id`。
 
-包含草稿阶段的任务可在请求体或定时预设中设置 `publish_policy`，支持 `draft_only`（仅保留草稿）、`manual_review`（人工审批后上架）和 `auto`（自动上架）。例如 `{"keyword":"男士夹克","publish_policy":"draft_only"}` 使用默认流水线，生成草稿汇总报告后结束。请求省略策略时默认采用 `manual_review`，历史 `M5a_Draft.params.publish_after_review: false` 仍按仅保留草稿处理。
-
-外部集成通过 n8n 的 `POST /webhook/external/start-pipeline` 建单，凭证在 `EXTERNAL_WEBHOOK_CLIENTS_JSON` 配置，通过 `X-Webhook-Token` 头传入。自动上架需调用方具备权限、当前环境允许上架，并提供稳定的 `event_id`。同一调用方用同一 ID 重发相同请求会获得原任务 ID。可用同一凭证访问 Worker 的 `GET /webhooks/jobs/:jobId` 查询任务状态及逐件上架结果。
+包含草稿阶段的任务可设 `publish_policy` 为 `draft_only`（仅保留草稿）、`manual_review`（人工审批后上架）或 `auto`（自动上架）。例如 `{"keyword":"男士夹克","publish_policy":"draft_only"}` 使用默认流水线，在生成草稿报告后结束。请求省略策略时默认等待人工审批。已有任务的 `M5a_Draft.params.publish_after_review: false` 仍按仅保留草稿处理。
 
 ## 本地任务看板
 
-Worker 默认开启内置任务看板（`DASHBOARD_ENABLED=true`，`http://localhost:3100/dashboard`，仅接受本机连接，可通过 `DASHBOARD_ENABLED=false` 关闭）。看板负责证据查看、人工回执核对与触发 n8n Webhook：
+Worker 默认开启内置任务看板（`DASHBOARD_ENABLED=true`，`http://localhost:3100/dashboard`，仅接受本机连接，可通过 `DASHBOARD_ENABLED=false` 关闭）。看板负责建单、恢复、证据查看与人工对账：
 
 - **发起任务**。填写关键词、首轮候选目标、销量范围和抖音选品总时限，按需勾选后续阶段。看板默认仅保留草稿，允许上架的环境也可选人工审批或自动上架。
 - **监控与恢复**。按状态筛选任务，查看选品进度和暂停现场。处理验证后从原任务继续，也可重试失败阶段或延长选品时限。
 - **审批与对账**。查看商品截图、报价与复制回执。人工审批可按商品选择上架范围。提交结果不明时，可在看板逐件补录核验证据和结论。
 - **权限边界**：看板通过本机浏览器 Cookie 识别发起人，写操作需在同一浏览器与同一访问地址执行。
 
-## 三层测试与验收
+## 测试与验收
 
-运行 `pnpm stack test base` 执行 TypeScript 检查、n8n 工作流契约校验和 Vitest 测试。Docker 编排测试、网页实跑和 Android 真机验收的配置与命令见 [分阶段与真机验收](./docs/acceptance-testing.md)。
+运行 `pnpm check` 执行 TypeScript 检查和 Vitest 测试。Worker 编排、网页实跑和 Android 真机验收见 [分阶段与真机验收](./docs/acceptance-testing.md)。
 
 ## 真机与 ERP 配置
 
 `web-live` 与 `live` 都需要视觉模型密钥、已通过 CDP 连接且已登录 1688 与 ERP 的 Chrome，以及相应环境配置中的入口与选择器。`live` 还需要已授权的 Android ADB 设备；仅连接一台时自动识别，多台同时连接时需设置 `ANDROID_DEVICE_ID`。
 
-`pnpm stack up` 在实跑模式下会自动启动或复用配置端口上的 Chrome。需要手动启动时，可在 macOS 上从项目根目录运行：
+`pnpm start` 在实跑模式下会自动启动或复用配置端口上的 Chrome。需要手动启动时，可在 macOS 上从项目根目录运行：
 
 ```bash
 open -na 'Google Chrome' --args "--user-data-dir=$PWD/data/chrome" \

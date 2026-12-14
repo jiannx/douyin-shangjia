@@ -75,12 +75,13 @@ describe('DeviceRunner', () => {
       return { ...req, status: 'done' as const, summary: {} };
     });
     const runner = new DeviceRunner(store, executor);
-    const android = store.prepareAtomicStage('job_1', 'M1_Discover');
+    store.enqueueOrStartJob('job_1');
+    const android = store.reserveStage({ job_id: 'job_1', module: 'M1_Discover', step_index: 0 });
     const pending = runner.submitStage(android);
     try {
       for (const module of ['M3_Sourcing', 'M4_Enrich'] as const) {
-        store.createJob({ job_id: module, owner_id: 'test', raw_prompt: '', pipeline: [{ module, params: {} }] });
-        const result = await runner.submitStage(store.prepareAtomicStage(module, module));
+        store.createAndStartJob({ job_id: module, owner_id: 'test', raw_prompt: '', pipeline: [{ module, params: {} }] });
+        const result = await runner.submitStage(store.reserveStage({ job_id: module, module, step_index: 0 }));
         expect(result).toMatchObject({ status: 'done', summary: { device_queue_ms: expect.any(Number) } });
         expect(store.getJob('job_1')?.status).toBe('running');
       }
@@ -135,5 +136,110 @@ describe('DeviceRunner', () => {
     store.expireWaitingDiscovery(true);
     expect(store.getJob('job_1')).toMatchObject({ status: 'failed', current_step: 0, error_msg: '抖音选品超时' });
     expect(store.nextStageResult()?.result).toMatchObject({ status: 'failed', summary: { stop_reason: 'time_limit_reached' } });
+  });
+
+  it('aborts a running stage on cancelJob, preserves cancelled status, and lets queued work run after cleanup', async () => {
+    let signalAborted = false;
+    let releaseFirst!: () => void;
+    const firstCleanup = new Promise<void>(resolve => { releaseFirst = resolve; });
+    let firstStarted!: () => void;
+    const started = new Promise<void>(resolve => { firstStarted = resolve; });
+    const executed: string[] = [];
+
+    const runner = new DeviceRunner(store, async (req, context) => {
+      executed.push(req.job_id);
+      if (req.job_id === 'job_1') {
+        firstStarted();
+        context?.signal.addEventListener('abort', () => {
+          signalAborted = true;
+        }, { once: true });
+        await firstCleanup;
+        return { ...req, status: 'done', summary: {} };
+      }
+      return { ...req, status: 'done', summary: {} };
+    });
+
+    store.enqueueOrStartJob('job_1');
+    const firstStage = store.reserveStage({ job_id: 'job_1', module: 'M1_Discover', step_index: 0 });
+    const firstRun = runner.submitStage(firstStage);
+    await started;
+
+    store.createAndStartJob({
+      job_id: 'job_2',
+      owner_id: 'test',
+      raw_prompt: '夹克',
+      pipeline: [{ module: 'M1_Discover', params: { keyword: '夹克' } }],
+    });
+    expect(store.getJob('job_2')?.status).toBe('queued');
+
+    expect(store.applyJobAction(store.getJob('job_1')!, 'cancel_job', {}, false)).toBe(true);
+    runner.cancelJob('job_1');
+    expect(signalAborted).toBe(true);
+    expect(store.getJob('job_1')?.status).toBe('cancelled');
+
+    const secondStage = store.reserveStage({ job_id: 'job_2', module: 'M1_Discover', step_index: 0 });
+    const secondRun = runner.submitStage(secondStage);
+    await Promise.resolve();
+    expect(executed).toEqual(['job_1']);
+
+    releaseFirst();
+    await Promise.all([firstRun, secondRun]);
+    expect(store.getJob('job_1')?.status).toBe('cancelled');
+    expect(store.getJob('job_2')?.status).toBe('done');
+    expect(executed).toEqual(['job_1', 'job_2']);
+  });
+
+  it('serializes ERP writes via withErpWriteSlot across shops and releases write slot immediately on captcha pause', async () => {
+    const events: string[] = [];
+    let releaseAWrite!: () => void;
+    const aWriteStarted = new Promise<void>(resolve => { releaseAWrite = resolve; });
+    let finishAWrite!: () => void;
+    const aWriteHold = new Promise<void>(resolve => { finishAWrite = resolve; });
+
+    const isolatedStore = new TaskStore(':memory:', {
+      resolveShopCdpUrl: id => id === 'shop-a' ? 'http://127.0.0.1:9231' : 'http://127.0.0.1:9232',
+    });
+    try {
+      const runner = new DeviceRunner(isolatedStore, async (req, ctx) => {
+        if (req.job_id === 'job_a') {
+          await ctx!.withErpWriteSlot!(async () => {
+            events.push('a-write-start');
+            releaseAWrite();
+            await aWriteHold;
+            events.push('a-write-captcha');
+          });
+          return { ...req, status: 'paused_captcha', summary: { reason: 'login_required' } };
+        }
+        await ctx!.withErpWriteSlot!(async () => {
+          events.push('b-write');
+        });
+        return { ...req, status: 'done', summary: {} };
+      });
+
+      isolatedStore.createAndStartJob({
+        job_id: 'job_a', owner_id: 'op', raw_prompt: 'a', target_shop_id: 'shop-a',
+        pipeline: [{ module: 'M5a_Draft', params: { erp: 'doudian', copy_mode: 'matched_offers', target_shop_id: 'shop-a' } }],
+      });
+      isolatedStore.createAndStartJob({
+        job_id: 'job_b', owner_id: 'op', raw_prompt: 'b', target_shop_id: 'shop-b',
+        pipeline: [{ module: 'M5a_Draft', params: { erp: 'doudian', copy_mode: 'matched_offers', target_shop_id: 'shop-b' } }],
+      });
+
+      const runA = runner.submitStage(isolatedStore.currentStage(isolatedStore.getJob('job_a')!)!);
+      await aWriteStarted;
+      const runB = runner.submitStage(isolatedStore.currentStage(isolatedStore.getJob('job_b')!)!);
+      await Promise.resolve();
+      await Promise.resolve();
+      // Shop B waits while Shop A holds the single ERP write slot.
+      expect(events).toEqual(['a-write-start']);
+
+      finishAWrite();
+      const [resA, resB] = await Promise.all([runA, runB]);
+      expect(resA.status).toBe('paused_captcha');
+      expect(resB.status).toBe('done');
+      expect(events).toEqual(['a-write-start', 'a-write-captcha', 'b-write']);
+    } finally {
+      isolatedStore.close();
+    }
   });
 });

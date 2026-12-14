@@ -1,6 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
 
-export function initializeSchema(db: DatabaseSync, schema: string): void {
+export interface SchemaInitOptions {
+  legacyDefaultTargetShopId?: string | null;
+}
+
+export function initializeSchema(db: DatabaseSync, schema: string, options: SchemaInitOptions = {}): void {
   const table = db.prepare("SELECT sql FROM sqlite_master WHERE name='jobs' AND type='table'").get();
   const tableSql = String(table?.sql ?? '');
   const hasPublishPolicy = Boolean(table && db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='publish_policy'").get());
@@ -48,17 +52,44 @@ export function initializeSchema(db: DatabaseSync, schema: string): void {
     const hadPublishItemResults = Boolean(
       db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='publish_item_results'").get(),
     );
+    const hadShopSupplierHistory = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shop_supplier_history'").get(),
+    );
     db.exec(schema);
     if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='publish_policy'").get()) {
       db.exec("ALTER TABLE jobs ADD COLUMN publish_policy TEXT CHECK (publish_policy IN ('draft_only', 'manual_review', 'auto'))");
     }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='parent_job_id'").get()) {
+      db.exec('ALTER TABLE jobs ADD COLUMN parent_job_id TEXT REFERENCES jobs(job_id) ON DELETE CASCADE');
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='target_shop_id'").get()) {
+      db.exec('ALTER TABLE jobs ADD COLUMN target_shop_id TEXT');
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='fanout_config_json'").get()) {
+      db.exec('ALTER TABLE jobs ADD COLUMN fanout_config_json TEXT');
+    }
+    db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_parent_target
+        ON jobs (parent_job_id, target_shop_id)
+        WHERE parent_job_id IS NOT NULL AND target_shop_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_jobs_parent
+        ON jobs (parent_job_id)
+        WHERE parent_job_id IS NOT NULL;
+    `);
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('candidate_items') WHERE name='source_item_id'").get()) {
+      db.exec('ALTER TABLE candidate_items ADD COLUMN source_item_id TEXT');
+    }
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_candidate_items_source
+        ON candidate_items (source_item_id)
+        WHERE source_item_id IS NOT NULL;
+    `);
     if (!db.prepare("SELECT 1 FROM pragma_table_info('stage_executions') WHERE name='transition_json'").get()) {
       db.exec('ALTER TABLE stage_executions ADD COLUMN transition_json TEXT');
     }
     if (!db.prepare("SELECT 1 FROM pragma_table_info('stage_executions') WHERE name='claimed_at'").get()) {
       db.exec(`
         ALTER TABLE stage_executions ADD COLUMN claimed_at TEXT;
-        ALTER TABLE stage_executions ADD COLUMN callback_url TEXT;
         -- Older Workers did not record when an execution reached the device.
         UPDATE stage_executions SET claimed_at = datetime('now');
       `);
@@ -191,6 +222,109 @@ export function initializeSchema(db: DatabaseSync, schema: string): void {
             evidenceSource,
             evidenceDetail,
           );
+        }
+      }
+    }
+    if (!hadShopSupplierHistory) {
+      const legacyTarget = options.legacyDefaultTargetShopId?.trim() || null;
+      const upsertHistory = db.prepare(`
+        INSERT INTO shop_supplier_history (
+          target_shop_id, supplier_shop_id, publish_status, last_copy_mode, last_job_id, last_published_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(target_shop_id, supplier_shop_id) DO UPDATE SET
+          publish_status = CASE
+            WHEN shop_supplier_history.publish_status = 'published' OR excluded.publish_status = 'published' THEN 'published'
+            ELSE 'drafted'
+          END,
+          last_copy_mode = CASE
+            WHEN excluded.last_copy_mode IN ('shop_top_offers', 'whole_shop') THEN excluded.last_copy_mode
+            ELSE shop_supplier_history.last_copy_mode
+          END,
+          last_job_id = COALESCE(excluded.last_job_id, shop_supplier_history.last_job_id),
+          last_published_at = COALESCE(excluded.last_published_at, shop_supplier_history.last_published_at),
+          updated_at = datetime('now')
+      `);
+      const attempts = db.prepare(`
+        SELECT a.job_id, a.shop_id, a.target_shop_id, a.receipt, j.pipeline_json
+        FROM draft_attempts a
+        JOIN jobs j ON j.job_id = a.job_id
+        WHERE a.receipt IS NOT NULL
+      `).all() as Array<{
+        job_id: string;
+        shop_id: string;
+        target_shop_id: string | null;
+        receipt: string;
+        pipeline_json: string;
+      }>;
+      for (const row of attempts) {
+        const target = row.target_shop_id?.trim() || legacyTarget;
+        if (!target) continue;
+        let hasSuccess = false;
+        try {
+          const parsed = JSON.parse(row.receipt) as { draft_ids?: unknown[]; items?: Array<{ status?: unknown }> };
+          hasSuccess = (Array.isArray(parsed.draft_ids) && parsed.draft_ids.length > 0) ||
+            (Array.isArray(parsed.items) && parsed.items.some(i => i?.status === 'draft' || i?.status === 'off_shelf'));
+        } catch {
+          hasSuccess = false;
+        }
+        if (!hasSuccess) continue;
+        let copyMode: 'matched_offers' | 'shop_top_offers' | 'whole_shop' = row.target_shop_id ? 'matched_offers' : 'whole_shop';
+        try {
+          const steps = JSON.parse(row.pipeline_json) as Array<{ module?: string; params?: { copy_mode?: string } }>;
+          const rawMode = steps.find(s => s.module === 'M5a_Draft')?.params?.copy_mode;
+          if (rawMode === 'matched_offers' || rawMode === 'shop_top_offers' || rawMode === 'whole_shop') {
+            copyMode = rawMode;
+          }
+        } catch {
+          // Ignore malformed legacy pipeline JSON.
+        }
+        upsertHistory.run(target, row.shop_id, 'drafted', copyMode, row.job_id, null);
+      }
+
+      const batches = db.prepare(`
+        SELECT b.batch_id, b.job_id, b.supplier_shop_id, b.status, b.report_json, b.published_at,
+               a.target_shop_id AS auth_target
+        FROM publish_batches b
+        LEFT JOIN publish_authorizations a ON a.batch_id = b.batch_id
+        WHERE b.status IN ('drafted', 'confirmed', 'publishing', 'published')
+      `).all() as Array<{
+        batch_id: string;
+        job_id: string;
+        supplier_shop_id: string;
+        status: string;
+        report_json: string | null;
+        published_at: string | null;
+        auth_target: string | null;
+      }>;
+      for (const batch of batches) {
+        let reportTarget: string | null = null;
+        try {
+          const parsed = JSON.parse(batch.report_json ?? '{}') as { target_shop_id?: unknown };
+          if (typeof parsed.target_shop_id === 'string' && parsed.target_shop_id.trim()) {
+            reportTarget = parsed.target_shop_id.trim();
+          }
+        } catch {
+          // Ignore malformed report_json.
+        }
+        const target = batch.auth_target?.trim() || reportTarget || legacyTarget;
+        if (!target) continue;
+        const status = batch.status === 'published' ? 'published' : 'drafted';
+        upsertHistory.run(target, batch.supplier_shop_id, status, reportTarget ? 'matched_offers' : 'whole_shop', batch.job_id, batch.published_at);
+      }
+
+      if (legacyTarget) {
+        const legacyShops = db.prepare(`
+          SELECT shop_id, publish_status, last_job_id, last_published_at
+          FROM supplier_shops
+          WHERE publish_status IN ('drafted', 'published')
+        `).all() as Array<{
+          shop_id: string;
+          publish_status: 'drafted' | 'published';
+          last_job_id: string | null;
+          last_published_at: string | null;
+        }>;
+        for (const s of legacyShops) {
+          upsertHistory.run(legacyTarget, s.shop_id, s.publish_status, 'whole_shop', s.last_job_id, s.last_published_at);
         }
       }
     }

@@ -94,22 +94,18 @@ it('starts Chrome after the first SQLite checkpoint while Android discovers late
     }
     return [];
   });
-  const m1 = store.prepareAtomicStage(jobId, 'M1_Discover', undefined, { stepIndex: 0 });
+  const m1 = store.reserveStage({ job_id: jobId, module: 'M1_Discover', step_index: 0 });
   const discovery = runner.submitStage(m1);
   await started.ready;
   expect(store.listJobItems(jobId)[0].sourcing_status).toBe('pending');
   firstResult.release();
   expect(await discovery).toMatchObject({ status: 'done' });
   expect(search).toHaveBeenCalledTimes(1);
-  expect(store.getJob(jobId)?.current_step).toBe(0);
-  const advance = { ...m1, execution_id: m1.execution_id!, action: 'continue' } as const;
-  expect(store.commitJobTransition(jobId, advance)?.current_step).toBe(1);
-  expect(store.commitJobTransition(jobId, advance)?.current_step).toBe(1);
-  const m3 = store.prepareAtomicStage(jobId, 'M3_Sourcing', undefined, { stepIndex: 1 });
-  expect(await runner.submitStage(m3)).toMatchObject({ status: 'done', summary: { prefetched_count: 1, tail_count: 2 } });
   expect(store.getJob(jobId)?.current_step).toBe(1);
+  const m3 = store.reserveStage({ job_id: jobId, module: 'M3_Sourcing', step_index: 1 });
+  expect(await runner.submitStage(m3)).toMatchObject({ status: 'done', summary: { prefetched_count: 1, tail_count: 2 } });
   expect(store['db'].prepare('SELECT count(*) AS n FROM stage_executions').get()).toMatchObject({ n: 2 });
-  expect(store.commitJobTransition(jobId, { ...m3, execution_id: m3.execution_id!, action: 'continue' })?.current_step).toBe(2);
+  expect(store.getJob(jobId)?.current_step).toBe(2);
   expect(search).toHaveBeenCalledTimes(3);
 });
 

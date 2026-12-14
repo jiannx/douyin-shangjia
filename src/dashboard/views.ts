@@ -10,7 +10,17 @@ import type { TaskStore } from '../store/task-store.js';
 import type { ItemEvidence } from '../store/item-evidence.js';
 import { ANDROID_SCREEN_ASLEEP_MESSAGE } from '../runner/stage-adapters.js';
 import type { BrowserAuthSite, BrowserAuthStatus } from '../domain/browser-auth.js';
-import type { CandidateItemRecord, JobRecord, JobStatus, StageName } from '../types.js';
+import type { TargetShopConfig } from '../domain/target-shops.js';
+import { DOUDIAN_DEFAULTS } from '../domain/erp-config.js';
+import { buildSupplierFailureSummary, type FailureSummaryEntry } from '../domain/failure-summary.js';
+import type { CandidateItemRecord, DraftReportCopyItem, JobRecord, JobStatus, StageName } from '../types.js';
+
+export interface ChildJobListSummary {
+  total: number;
+  done: number;
+  attention: number;
+  active: number;
+}
 
 export const statuses: ReadonlyArray<[JobStatus, string, string]> = [
   ['pending_confirm', '待确认', 'warning'], ['queued', '排队中', 'secondary'],
@@ -48,7 +58,8 @@ const summaryLabels: Record<string, string> = {
   total_items: '候选数', sourced_count: '图搜匹配数', qualified: '达标数', checked_count: '参与比价数',
   fallback_checked_count: '缺少货源价补采数', qualified_checked_count: '达标商品补采数', skipped_count: '未采集拼多多报价数',
   matched_floor_price_count: '取得底价', draft_success_count: '草稿数', draft_failed_count: '未入草稿箱数',
-  copy_off_shelf_count: '已复制为下架商品数', copy_failed_count: '复制失败数',
+  copy_off_shelf_count: '已复制为下架商品数', copy_audit_rejected_count: '审核驳回数',
+  copy_under_review_count: '审核中数', copy_unverified_count: '待核实数', copy_failed_count: '复制失败数',
   published_products: '已核验上架数', message: '说明', detail: '详情',
 };
 
@@ -67,7 +78,7 @@ const stopReasons: Record<string, string> = {
 };
 
 const actionableStatuses = new Set<JobStatus>([
-  'pending_confirm', 'queued', 'paused_captcha', 'awaiting_reconciliation', 'awaiting_publish_confirm',
+  'pending_confirm', 'queued', 'running', 'paused_captcha', 'awaiting_reconciliation', 'awaiting_publish_confirm',
 ]);
 
 const entities: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
@@ -81,7 +92,10 @@ const environmentLabels: Record<ExecutionMode, string> = {
   'web-live': '当前环境：网页实跑（预制图，无手机）',
   live: '当前环境：真机运行',
 };
-const badge = (status: JobStatus) => {
+const badge = (status: JobStatus, monitoring?: boolean) => {
+  if (monitoring !== undefined) return monitoring
+    ? '<span class="badge text-bg-info">正在同步复制结果</span>'
+    : '<span class="badge text-bg-warning">等待同步复制结果</span>';
   const [, label, tone] = statuses.find(([value]) => status === value) ?? ['', status, 'secondary'];
   return `<span class="badge text-bg-${tone === 'warning' ? 'warning' : tone}">${e(label)}</span>`;
 };
@@ -184,14 +198,14 @@ function itemEvidence(item: CandidateItemRecord, entries: ItemEvidence[], link: 
       ${offerLink(candidate.offerId, '查看商品')}
       <small class="text-body-secondary">${candidate.supportsDropshipping ? '支持代发' : '代发未确认'}</small></span>
       <span class="num text-nowrap">${money(candidate.unitPrice)}</span></li>`).join('');
-  return `<details class="item-evidence">
-    <summary>${e(item.douyin_title)}</summary>
+  return `<div class="item-evidence">
+    <h3>商品链接与截图</h3>
     <div class="evidence-images">${figures}</div>
     ${pddQuotes ? `<h3 class="evidence-title">拼多多列表报价${pdd?.acceptance ? ' · 独立验收' : ''}</h3>
       ${prices ? `<ul class="evidence-list">${prices}</ul>` : '<p class="empty">暂无可展示的报价。</p>'}` : ''}
     ${sourcing ? `<h3 class="evidence-title">1688 图搜候选${sourcing.acceptance ? ' · 独立验收' : ''}</h3>
       ${offers ? `<ul class="evidence-list">${offers}</ul>` : '<p class="empty">暂无可展示的货源。</p>'}` : ''}
-  </details>`;
+  </div>`;
 }
 
 export function page(title: string, content: string) {
@@ -210,6 +224,10 @@ export function page(title: string, content: string) {
   <a class="visually-hidden-focusable skip-link" href="#main">跳到主要内容</a>
   <header class="topbar"><div class="container-xl d-flex align-items-center justify-content-between">
     <a class="brand" href="/dashboard">抖店选品</a>
+    <nav aria-label="主导航" class="top-nav d-flex gap-3">
+      <a href="/dashboard">任务列表</a>
+      <a href="/dashboard/shops">店铺管理</a>
+    </nav>
   </div></header>
   <main class="container-xl workspace" id="main">${content}</main>
 </body></html>`;
@@ -229,6 +247,10 @@ export function listPage(options: {
   jobs: JobRecord[]; status?: JobStatus; offset: number; pageSize: number; more: boolean;
   executionMode?: ExecutionMode;
   mock: boolean; publishEnabled: boolean; requestId: string; error?: string; values?: Record<string, unknown>; browserAuth?: BrowserAuthStatus;
+  shops?: TargetShopConfig[];
+  hasPersistedShops?: boolean;
+  shopNames?: ReadonlyMap<string, string>;
+  childSummaryByParent?: ReadonlyMap<string, ChildJobListSummary>;
 }) {
   const url = (offset: number) => '/dashboard?' + new URLSearchParams({
     ...(options.status && { status: options.status }), offset: String(offset),
@@ -245,15 +267,39 @@ export function listPage(options: {
       : options.values?.publish_policy === 'manual_review' || options.values?.publish === 'yes'
         ? 'manual_review'
         : 'draft_only';
+  const rawSelectedShops = options.values?.target_shop_ids;
+  const selectedShopIds = new Set(
+    Array.isArray(rawSelectedShops)
+      ? rawSelectedShops.map(v => String(v))
+      : typeof rawSelectedShops === 'string' && rawSelectedShops.trim()
+        ? [rawSelectedShops.trim()]
+        : (options.shops?.length === 1 ? [options.shops[0]!.id] : []),
+  );
+  const activeShops = options.shops ?? [];
   const rows = options.jobs.map(job => {
     const targetLimit = job.pipeline.find(step => step.module === 'M1_Discover')?.params.limit;
     const shortId = job.job_id.startsWith('board_') ? job.job_id.slice(0, 14) : job.job_id;
+    const targetLabel = job.target_shop_id
+      ? `<span class="badge text-bg-light border">${e(options.shopNames?.get(job.target_shop_id) ?? job.target_shop_id)}</span>`
+      : job.fanout_config
+        ? (() => {
+            const summary = options.childSummaryByParent?.get(job.job_id);
+            const count = job.fanout_config.target_shop_ids.length;
+            if (!summary) return `<span class="badge text-bg-info">多店 ${e(count)} 家（共享选品中）</span>`;
+            const parts = [
+              `${summary.done} 完成`,
+              ...(summary.attention ? [`${summary.attention} 待处理`] : []),
+              ...(summary.active ? [`${summary.active} 进行中`] : []),
+            ];
+            return `<span class="badge text-bg-info">多店 ${e(count)} 家：${e(parts.join(' · '))}</span>`;
+          })()
+        : '';
     return `<tr>
       <th scope="row">
-        <a class="task-link" href="${detailUrl(job.job_id)}">${e(titleFor(job))}</a>
+        <a class="task-link" href="${detailUrl(job.job_id)}">${e(titleFor(job))}</a> ${targetLabel}
         <div class="task-meta">首轮目标 <span class="num">${e(targetLimit ?? '—')}</span> 款 · <span class="font-monospace">${e(shortId)}</span></div>
       </th>
-      <td>${badge(job.status)}</td>
+      <td>${badge(job.status, job.copy_monitoring)}</td>
       <td class="text-nowrap">${e(currentStageLabel(job))}</td>
       <td class="text-nowrap">${job.source === 'integration' ? '外部入口' : '看板'}</td>
       <td class="text-nowrap">${time(job.updated_at)}</td>
@@ -313,7 +359,7 @@ export function listPage(options: {
               </div>
             </div>
           </fieldset>
-          <fieldset class="mb-3">
+          <fieldset class="steps-fieldset mb-3">
             <legend class="form-label">执行步骤</legend>
             <div class="form-check">
               <input class="form-check-input" type="checkbox" id="discover" checked disabled>
@@ -341,9 +387,22 @@ export function listPage(options: {
                 <div class="form-check"><input class="form-check-input" type="radio" id="copy-shop-top" name="copy_mode" value="shop_top_offers"${options.values?.copy_mode !== 'matched_offers' ? ' checked' : ''}><label class="form-check-label" for="copy-shop-top">供货店销量前 N 款</label></div>
                 <div class="form-check"><input class="form-check-input" type="radio" id="copy-matched" name="copy_mode" value="matched_offers"${options.values?.copy_mode === 'matched_offers' ? ' checked' : ''}><label class="form-check-label" for="copy-matched">仅复制匹配到的 1688 商品</label></div>
               </fieldset>
-              <div class="field mb-3" data-top-n-field><label class="form-label" for="top-n">每家供货店复制数量（N）</label>
+              <div class="field mb-3" data-top-n-field${options.values?.copy_mode === 'matched_offers' ? ' hidden' : ''}><label class="form-label" for="top-n">每家供货店复制数量（N）</label>
                 <input class="form-control" id="top-n" type="number" name="top_n" min="1" max="100" step="1" value="${value('top_n', 30)}" data-error="top-n-error">
                 <div id="top-n-error" class="error-msg">请填写 1 至 100 之间的整数。</div></div>
+              ${(options.hasPersistedShops || activeShops.length > 0) ? `<fieldset class="mb-3" data-target-shops data-has-persisted-shops="${options.hasPersistedShops ? 'true' : 'false'}">
+                <legend class="form-label">上架目标店铺</legend>
+                ${hidden('target_shop_selection', 'yes')}
+                ${activeShops.length ? activeShops.map(shop => {
+                  const shopPermHint = !shop.allow_publish ? '仅草稿' : shop.allow_auto ? '可自动上架' : '可正式上架';
+                  return `<div class="form-check">
+                  <input class="form-check-input" type="checkbox" id="shop-${e(shop.id)}" name="target_shop_ids" value="${e(shop.id)}" data-allow-publish="${shop.allow_publish}" data-allow-auto="${shop.allow_auto}" data-shop-label="${e(shop.display_name)}"${selectedShopIds.has(shop.id) ? ' checked' : ''}>
+                  <label class="form-check-label" for="shop-${e(shop.id)}">${e(shop.display_name)}${shop.erp_shop_name && shop.erp_shop_name !== shop.display_name ? ` <small class="text-body-secondary">（${e(shop.erp_shop_name)}）</small>` : ''} <small class="text-body-secondary">· ${e(shopPermHint)}</small></label>
+                </div>`;
+                }).join('') : '<p class="small text-danger mb-1">暂无可用目标店铺，请先在「店铺管理」添加并扫码绑定。</p>'}
+                <div id="target-shops-error" class="error-msg" aria-live="polite" data-target-shops-error></div>
+                <div class="form-text"><a href="/dashboard/shops">前往店铺管理</a></div>
+              </fieldset>` : ''}
               <h3 class="h6">上架策略</h3>
               <fieldset data-publish-policy>
                 <legend class="visually-hidden">上架策略</legend>
@@ -388,19 +447,147 @@ export function listPage(options: {
 }
 
 function browserAuthBox(status: BrowserAuthStatus, jobId?: string): string {
-  const site: BrowserAuthSite[] = ['1688', 'doudian'];
-  const badges = site.map(key => {
-    const entry = status.sites[key];
-    const label = entry?.label ?? key;
-    return `<div class="d-flex align-items-center gap-2"><span>${e(label)}</span><span class="badge text-bg-${entry?.loggedIn ? 'success' : 'warning'}" data-logged-in="${entry?.loggedIn === true}" data-browser-auth-badge="${key}">${entry?.loggedIn ? '已登录' : '未登录'}</span><small class="text-body-secondary" data-browser-auth-reason="${key}">${e(entry?.reason ?? '')}</small></div>`;
-  }).join('');
-  const buttons = site.map(key => `<form method="post" action="/dashboard/browser-auth/open" data-open-browser-auth-form>
-    <input type="hidden" name="site" value="${key}">${jobId ? hidden('job_id', jobId) : ''}<input type="hidden" name="return_to" value="${jobId ? detailUrl(jobId) : '/dashboard'}">
-    <button class="btn btn-sm btn-outline-secondary" type="submit">打开 ${key === '1688' ? '1688' : '抖店'} 登录</button></form>`).join('');
+  const site: BrowserAuthSite[] = status.shops?.length ? ['1688'] : ['1688', 'doudian'];
+  const badges = [
+    ...site.map(key => {
+      const entry = status.sites[key];
+      const label = entry?.label ?? key;
+      return `<div class="d-flex align-items-center gap-2"><span>${e(label)}</span><span class="badge text-bg-${entry?.loggedIn ? 'success' : 'warning'}" data-logged-in="${entry?.loggedIn === true}" data-browser-auth-badge="${key}">${entry?.loggedIn ? '已登录' : '未登录'}</span><small class="text-body-secondary" data-browser-auth-reason="${key}">${e(entry?.reason ?? '')}</small></div>`;
+    }),
+    ...(status.shops ?? []).map(shop => `<div class="d-flex align-items-center gap-2"><span>店铺「${e(shop.displayName)}」${!shop.enabled ? '<small class="text-body-secondary">（已停用）</small>' : ''}</span><span class="badge text-bg-${shop.loggedIn && shop.browserConnected ? 'success' : 'warning'}" data-shop-connected="${shop.browserConnected}" data-shop-logged-in="${shop.loggedIn === true}" data-browser-auth-shop="${e(shop.shopId)}">${shop.browserConnected ? (shop.loggedIn ? '已登录' : '未登录') : '未启动'}</span><small class="text-body-secondary" data-browser-auth-shop-reason="${e(shop.shopId)}">${e(shop.reason ?? '')}</small></div>`),
+  ].join('');
+  const buttons = [
+    ...site.map(key => `<form method="post" action="/dashboard/browser-auth/open" data-open-browser-auth-form>
+      <input type="hidden" name="site" value="${key}">${jobId ? hidden('job_id', jobId) : ''}<input type="hidden" name="return_to" value="${jobId ? detailUrl(jobId) : '/dashboard'}">
+      <button class="btn btn-sm btn-outline-secondary" type="submit">打开 ${key === '1688' ? '1688' : '抖店'} 登录</button></form>`),
+    ...(status.shops ?? []).map(shop => `<form method="post" action="/dashboard/browser-auth/open" data-open-browser-auth-form>
+      <input type="hidden" name="site" value="doudian"><input type="hidden" name="shop_id" value="${e(shop.shopId)}">${jobId ? hidden('job_id', jobId) : ''}<input type="hidden" name="return_to" value="${jobId ? detailUrl(jobId) : '/dashboard'}">
+      <button class="btn btn-sm btn-outline-secondary" type="submit">打开 ${e(shop.displayName)} 登录</button></form>`),
+  ].join('');
   return `<section class="border rounded p-3 mb-3" data-browser-connected="${status.browserConnected}" data-browser-auth-box aria-label="浏览器登录检查">
     <div class="d-flex flex-wrap justify-content-between align-items-start gap-2"><div><h3 class="h6 mb-2">浏览器登录检查</h3><div class="d-flex flex-column gap-1" data-browser-auth-sites>${badges}</div></div>
       <div class="d-flex gap-2 flex-wrap">${buttons}<button type="button" class="btn btn-sm btn-outline-primary" data-refresh-browser-auth>重新检测</button></div></div>
   </section>`;
+}
+
+export function shopsPage(options: {
+  shops: TargetShopConfig[];
+  mock: boolean;
+  executionMode?: ExecutionMode;
+  browserAuth?: BrowserAuthStatus;
+  canPersist: boolean;
+  canSync: boolean;
+  error?: string;
+  notice?: string;
+  addValues?: Record<string, unknown>;
+  editShopId?: string;
+  editValues?: Record<string, unknown>;
+}) {
+  const authByShopId = new Map((options.browserAuth?.shops ?? []).map(entry => [entry.shopId, entry]));
+  const pending = options.shops.filter(shop => shop.status === 'pending');
+  const active = options.shops.filter(shop => shop.status === 'active');
+
+  const pendingCards = pending.map(shop => `<div class="border rounded p-3 mb-2 d-flex flex-wrap justify-content-between align-items-center gap-3">
+    <div>
+      <div class="fw-semibold">${e(shop.display_name)} <span class="badge text-bg-warning">待扫码绑定</span></div>
+      <div class="small text-body-secondary">端口 <span class="font-monospace">${e(shop.chrome_cdp_url)}</span> · 目录 <span class="font-monospace">${e(shop.chrome_profile_dir)}</span></div>
+      <div class="small text-body-secondary mt-1">1. 在打开的 Chrome 窗口登录抖店商家后台与超级店长搬家；2. 点击「同步店铺信息」完成绑定。</div>
+    </div>
+    <div class="d-flex gap-2 flex-wrap">
+      <form method="post" action="/dashboard/shops/${encodeURIComponent(shop.id)}/open" data-submit-lock>
+        <button class="btn btn-sm btn-outline-secondary" type="submit">打开登录页</button>
+      </form>
+      <form method="post" action="/dashboard/shops/${encodeURIComponent(shop.id)}/sync" data-submit-lock>
+        <button class="btn btn-sm btn-primary" type="submit"${!options.canSync && !options.mock ? ' disabled' : ''}>同步店铺信息</button>
+      </form>
+      <form method="post" action="/dashboard/shops/${encodeURIComponent(shop.id)}/delete" data-submit-lock>
+        <button class="btn btn-sm btn-outline-danger" type="submit">删除</button>
+      </form>
+    </div>
+  </div>`).join('');
+
+  const activeRows = active.map(shop => {
+    const auth = authByShopId.get(shop.id);
+    const editing = options.editShopId === shop.id ? options.editValues : undefined;
+    const editDisplayName = editing?.display_name !== undefined ? String(editing.display_name) : shop.display_name;
+    const editEnabled = editing ? editing.enabled === 'yes' : shop.enabled;
+    const editAllowPublish = editing ? editing.allow_publish === 'yes' : shop.allow_publish;
+    const editAllowAuto = editing ? editing.allow_auto === 'yes' : shop.allow_auto;
+    const authBadge = auth
+      ? `<span class="badge text-bg-${auth.loggedIn && auth.browserConnected ? 'success' : 'warning'}" data-shop-connected="${auth.browserConnected}" data-shop-logged-in="${auth.loggedIn === true}" data-browser-auth-shop="${e(shop.id)}">${auth.browserConnected ? (auth.loggedIn ? '已登录' : '未登录') : '未启动'}</span>`
+      : `<span class="badge text-bg-secondary" data-shop-connected="false" data-shop-logged-in="false" data-browser-auth-shop="${e(shop.id)}">—</span>`;
+    return `<tr>
+      <th scope="row">
+        <div class="fw-semibold">${e(shop.erp_shop_name)}</div>
+        <div class="small font-monospace text-body-secondary">${e(shop.id)}${shop.cjdz_shop_id ? ` · 搬家ID ${e(shop.cjdz_shop_id)}` : ''}</div>
+      </th>
+      <td>
+        <form method="post" action="/dashboard/shops/${encodeURIComponent(shop.id)}/update" class="d-flex flex-wrap gap-2 align-items-center" data-shop-settings-form data-submit-lock>
+          <input class="form-control form-control-sm" style="max-width:11rem" name="display_name" value="${e(editDisplayName)}" required aria-label="店铺备注名称">
+          <div class="form-check form-check-inline mb-0">
+            <input class="form-check-input" type="checkbox" id="en-${e(shop.id)}" name="enabled" value="yes"${editEnabled ? ' checked' : ''}>
+            <label class="form-check-label small" for="en-${e(shop.id)}">启用</label>
+          </div>
+          <div class="form-check form-check-inline mb-0">
+            <input class="form-check-input" type="checkbox" id="pub-${e(shop.id)}" name="allow_publish" value="yes"${editAllowPublish ? ' checked' : ''}>
+            <label class="form-check-label small" for="pub-${e(shop.id)}">正式上架</label>
+          </div>
+          <div class="form-check form-check-inline mb-0">
+            <input class="form-check-input" type="checkbox" id="auto-${e(shop.id)}" name="allow_auto" value="yes"${editAllowAuto ? ' checked' : ''}>
+            <label class="form-check-label small" for="auto-${e(shop.id)}">自动上架</label>
+          </div>
+          <button class="btn btn-sm btn-outline-primary" type="submit">保存</button>
+        </form>
+      </td>
+      <td class="text-nowrap small font-monospace">${e(shop.chrome_cdp_url)}</td>
+      <td class="text-nowrap">${authBadge}<div class="small text-body-secondary" data-browser-auth-shop-reason="${e(shop.id)}">${e(auth?.reason ?? '')}</div></td>
+      <td class="text-nowrap">
+        <div class="d-flex gap-2 flex-wrap">
+          <form method="post" action="/dashboard/shops/${encodeURIComponent(shop.id)}/open" data-submit-lock>
+            <button class="btn btn-sm btn-outline-secondary" type="submit">打开登录页</button>
+          </form>
+          <form method="post" action="/dashboard/shops/${encodeURIComponent(shop.id)}/sync" data-submit-lock>
+            <button class="btn btn-sm btn-outline-secondary" type="submit"${!options.canSync && !options.mock ? ' disabled' : ''}>重新同步</button>
+          </form>
+        </div>
+      </td>
+    </tr>`;
+  });
+
+  return page('店铺管理', `
+    <nav aria-label="所在位置"><a class="back-link" href="/dashboard">返回任务列表</a></nav>
+    <div class="page-heading">
+      <h1>目标店铺管理</h1>
+      <span class="mode">${environmentLabels[options.executionMode ?? (options.mock ? 'mock' : 'live')]}</span>
+    </div>
+    ${options.error ? alert(options.error) : ''}
+    ${options.notice ? `<div class="alert alert-success" role="status">${e(options.notice)}</div>` : ''}
+    <section class="panel detail-summary" aria-labelledby="add-shop-title">
+      <h2 id="add-shop-title" class="mb-2">新增目标店铺</h2>
+      <p class="small text-body-secondary mb-3">系统为每个店铺分配独立的本机 Chrome Profile 与端口。添加后在打开的窗口完成抖店后台与超级店长搬家扫码登录，再点击同步绑定真实店铺身份。</p>
+      <form method="post" action="/dashboard/shops/add" class="d-flex flex-wrap gap-2 align-items-end" data-submit-lock>
+        <div class="field">
+          <label class="form-label" for="new-shop-name">备注名称（可选）</label>
+          <input class="form-control" id="new-shop-name" name="display_name" maxlength="64" placeholder="例如 男装二店" value="${e(options.addValues?.display_name ?? '')}">
+        </div>
+        <button class="btn btn-primary" type="submit"${!options.canPersist ? ' disabled' : ''}>添加店铺并打开登录浏览器</button>
+      </form>
+      ${!options.canPersist ? '<p class="small text-body-secondary mt-2 mb-0">当前运行模式未指定 shops.json 持久化文件，仅使用环境变量配置。</p>' : ''}
+    </section>
+    ${pending.length ? `<section class="panel detail-summary" aria-labelledby="pending-shops-title">
+      <h2 id="pending-shops-title" class="mb-3">待扫码绑定店铺</h2>
+      ${pendingCards}
+    </section>` : ''}
+    <section class="panel" aria-labelledby="active-shops-title" data-browser-auth-box data-browser-connected="${options.browserAuth?.browserConnected ?? false}">
+      <div class="panel-header">
+        <h2 id="active-shops-title">已绑定店铺（${e(active.length)}）</h2>
+        ${!options.mock && options.browserAuth ? '<button type="button" class="btn btn-sm btn-outline-primary" data-refresh-browser-auth>重新检测登录状态</button>' : ''}
+      </div>
+      ${activeRows.length
+        ? table('已绑定店铺', ['平台店铺身份', '备注与权限设置', 'Chrome CDP', '登录状态', '操作'], activeRows)
+        : '<p class="empty mb-0">暂未绑定活跃店铺。上方添加店铺并同步后，新建任务即可勾选多店上架。</p>'}
+    </section>
+  `);
 }
 
 type Detail = NonNullable<ReturnType<TaskStore['describeJob']>>;
@@ -591,12 +778,13 @@ function publishReportPanel(data: Detail) {
 }
 
 function actionForm(job: JobRecord, action: string, label: string, params: Record<string, unknown> = {},
-  { secondary = false, confirmation = '' } = {}) {
+  { secondary = false, danger = false, confirmation = '' } = {}) {
+  const variant = danger ? 'btn-outline-danger' : secondary ? 'btn-outline-secondary' : 'btn-primary';
   return `<form method="post" action="${detailUrl(job.job_id)}/action" aria-label="${e(label)}" data-submit-lock>
     ${hidden('action', action)}${Object.entries(params).map(([key, value]) => hidden(key, value)).join('')}
     ${confirmation ? `<label class="form-check mb-2"><input class="form-check-input" type="checkbox" name="ack" value="yes" required>
       <span class="form-check-label">${e(confirmation)}</span></label>` : ''}
-    <button class="btn ${secondary ? 'btn-outline-secondary' : 'btn-primary'}" type="submit">${e(label)}</button>
+    <button class="btn ${variant}" type="submit">${e(label)}</button>
   </form>`;
 }
 
@@ -610,51 +798,6 @@ function discoveryExtensionForm(job: JobRecord, reviewId: number) {
       <button type="submit" class="btn btn-outline-secondary">延长并继续选品</button>
     </div>
   </form>`;
-}
-
-function reconcileForms(data: Detail, errorShopId?: string, values?: Record<string, unknown>) {
-  return data.draft_attempts.filter(attempt => !attempt.receipt).map(attempt => {
-    const sourceIds = JSON.parse(String(attempt.source_ids)) as string[];
-    const shop = data.shops.find(shop => shop?.shop_id === attempt.shop_id);
-    const keepOpen = errorShopId === attempt.shop_id;
-    const val = (key: string, fallback = '') => e(keepOpen && values?.[key] !== undefined ? values[key] : fallback);
-    const statusSelected = (index: number, option: string) => keepOpen && values?.['status_' + index] === option ? ' selected' : '';
-    return `<details class="receipt-form"${keepOpen ? ' open' : ''}>
-      <summary>核对 ${e(shop?.shop_name ?? attempt.shop_id)} 的复制回执</summary>
-      <form class="mt-3" method="post" action="${detailUrl(data.job.job_id)}/reconcile-draft" aria-label="提交复制回执" data-reconcile-mode="${attempt.target_shop_id ? 'matched' : 'legacy'}" data-submit-lock>
-        ${hidden('shop_id', attempt.shop_id)}
-        ${attempt.target_shop_id ? `<p>目标店铺 ID <span class="font-monospace">${e(attempt.target_shop_id)}</span>。请按 ERP 记录填写每件商品的状态。</p>
-          ${sourceIds.map((id, i) => `<fieldset class="receipt-item" data-reconcile-row="${i}">
-            <legend>1688 商品 <span class="font-monospace">${e(id)}</span></legend>
-            <div class="row g-2">
-              <div class="col-md-4 field">
-                <label class="form-label-sm d-block" for="status-${e(attempt.shop_id)}-${i}">复制状态</label>
-                <select id="status-${e(attempt.shop_id)}-${i}" name="status_${i}" class="form-select mt-1" required data-reconcile-status="${i}">
-                  <option value="">请选择</option>
-                  <option value="draft"${statusSelected(i, 'draft')}>已入草稿箱</option>
-                  <option value="off_shelf"${statusSelected(i, 'off_shelf')}>已复制为下架商品</option>
-                  <option value="failed"${statusSelected(i, 'failed')}>复制失败</option>
-                </select>
-              </div>
-              <div class="col-md-4 field">
-                <label class="form-label-sm d-block" for="product-${e(attempt.shop_id)}-${i}">抖店商品 ID</label>
-                <input id="product-${e(attempt.shop_id)}-${i}" name="product_${i}" class="form-control mt-1" value="${val('product_' + i)}" data-reconcile-product="${i}">
-              </div>
-              <div class="col-md-4 field">
-                <label class="form-label-sm d-block" for="detail-${e(attempt.shop_id)}-${i}">失败原因</label>
-                <input id="detail-${e(attempt.shop_id)}-${i}" name="detail_${i}" class="form-control mt-1" value="${val('detail_' + i)}" data-reconcile-detail="${i}">
-              </div>
-            </div>
-          </fieldset>`).join('')}
-          <p class="form-text">选择草稿或下架时填写抖店商品 ID；选择复制失败时填写失败原因并留空商品 ID。</p>`
-          : `<label class="d-block mb-3">来源商品 ID（每行一个）
-              <textarea class="form-control mt-1" name="source_ids" rows="3" required>${val('source_ids', sourceIds.join('\n'))}</textarea></label>
-            <label class="d-block mb-3">已核实的草稿 ID（每行一个，整批未导入时留空）
-              <textarea class="form-control mt-1" name="draft_ids" rows="3">${val('draft_ids', '')}</textarea></label>`}
-        <button class="btn btn-primary" type="submit">保存回执并继续</button>
-      </form>
-    </details>`;
-  }).join('');
 }
 
 function reconcilePublishForms(
@@ -677,16 +820,16 @@ function reconcilePublishForms(
       keepOpen && values?.['decision_' + index] === option ? ' selected' : '';
     return `<details class="receipt-form"${keepOpen ? ' open' : ''}>
       <summary>人工逐件对账：批次 <span class="font-monospace">${e(batch.batch_id)}</span>（目标店铺 ${e(auth.target_shop_id ?? '未指定')} · 待核实 ${items.length} 件）</summary>
-      <form class="mt-3" method="post" action="${detailUrl(data.job.job_id)}/reconcile-publish" aria-label="提交上架对账结果" data-submit-lock>
+      <form class="mt-3" method="post" action="${detailUrl(data.job.job_id)}/reconcile-publish" aria-label="提交上架对账结果" data-reconcile-publish-form data-submit-lock>
         ${hidden('batch_id', batch.batch_id)}
-        ${items.map((item, i) => `<fieldset class="receipt-item">
+        ${items.map((item, i) => `<fieldset class="receipt-item" data-pub-row="${i}">
           ${hidden('draft_id_' + i, item.draft_id)}
           <legend>草稿商品 <span class="font-monospace">${e(item.draft_id)}</span>（${e(item.status === 'failed' ? '待重提失败' : '待核实')}）</legend>
           <p class="small text-body-secondary mb-2">当前依据：${formatItemEvidence(item)}</p>
           <div class="row g-2">
             <div class="col-md-3 field">
               <label class="form-label-sm d-block" for="pub-decision-${e(batch.batch_id)}-${i}">对账结论</label>
-              <select id="pub-decision-${e(batch.batch_id)}-${i}" name="decision_${i}" class="form-select mt-1">
+              <select id="pub-decision-${e(batch.batch_id)}-${i}" name="decision_${i}" class="form-select mt-1" data-pub-decision="${i}">
                 <option value="">暂不处理</option>
                 <option value="published"${decisionSelected(i, 'published')}>确认已上架</option>
                 <option value="failed"${decisionSelected(i, 'failed')}>明确失败（不可重提）</option>
@@ -696,19 +839,20 @@ function reconcilePublishForms(
             </div>
             <div class="col-md-3 field">
               <label class="form-label-sm d-block" for="pub-product-${e(batch.batch_id)}-${i}">实际抖店商品 ID</label>
-              <input id="pub-product-${e(batch.batch_id)}-${i}" name="product_id_${i}" class="form-control mt-1" value="${val('product_id_' + i)}">
+              <input id="pub-product-${e(batch.batch_id)}-${i}" name="product_id_${i}" class="form-control mt-1" value="${val('product_id_' + i)}" data-pub-product="${i}">
             </div>
             <div class="col-md-3 field">
               <label class="form-label-sm d-block" for="pub-reason-${e(batch.batch_id)}-${i}">未上架原因</label>
-              <input id="pub-reason-${e(batch.batch_id)}-${i}" name="reason_${i}" class="form-control mt-1" value="${val('reason_' + i)}">
+              <input id="pub-reason-${e(batch.batch_id)}-${i}" name="reason_${i}" class="form-control mt-1" value="${val('reason_' + i)}" data-pub-reason="${i}">
             </div>
             <div class="col-md-3 field">
               <label class="form-label-sm d-block" for="pub-evidence-${e(batch.batch_id)}-${i}">核验依据</label>
-              <input id="pub-evidence-${e(batch.batch_id)}-${i}" name="evidence_${i}" class="form-control mt-1" value="${val('evidence_' + i)}">
+              <input id="pub-evidence-${e(batch.batch_id)}-${i}" name="evidence_${i}" class="form-control mt-1" value="${val('evidence_' + i)}" data-pub-evidence="${i}">
             </div>
           </div>
         </fieldset>`).join('')}
         <p class="form-text">确认为已上架时填写实际抖店商品 ID 和核验依据；确认为失败时填写未上架原因和核验依据。</p>
+        <div class="error-msg mb-2" aria-live="polite" data-reconcile-publish-error></div>
         <button class="btn btn-primary" type="submit">保存逐件对账结果</button>
       </form>
     </details>`;
@@ -719,38 +863,45 @@ function availableActions(
   data: Detail,
   publishEnabled: boolean,
   mock: boolean,
-  reconcileErrorShopId?: string,
-  reconcileValues?: Record<string, unknown>,
   reconcilePublishErrorBatchId?: string,
   reconcilePublishValues?: Record<string, unknown>,
 ) {
   const { job, steps, batches, items } = data;
   const latest = steps.at(-1);
-  const action = (name: string, label: string, params?: Record<string, unknown>, secondary = false) =>
-    actionForm(job, name, label, params, { secondary });
+  const action = (name: string, label: string, params?: Record<string, unknown>, secondary = false, danger = false) =>
+    actionForm(job, name, label, params, { secondary, danger });
+  const canTerminate = !batches.some(batch => batch.confirmed_at);
+  const m5aStep = job.pipeline.find(step => step.module === 'M5a_Draft');
+  const isDoudianOfferCopy =
+    m5aStep?.params.erp === 'doudian' &&
+    (m5aStep.params.copy_mode === 'matched_offers' || m5aStep.params.copy_mode === 'shop_top_offers');
   switch (job.status) {
     case 'pending_confirm':
       return action('confirm_job', '确认并开始') + action('cancel_job', '取消任务', {}, true);
     case 'queued':
-      return batches.some(batch => batch.confirmed_at) ? '' : action('cancel_job', '取消排队', {}, true);
-    case 'failed':
+      return canTerminate ? action('cancel_job', '取消排队', {}, true) : '';
+    case 'running':
+      return canTerminate ? action('cancel_job', '终止任务', {}, false, true) : '';
+    case 'failed': {
+      const terminate = canTerminate ? action('cancel_job', '终止任务', {}, false, true) : '';
       if (data.failure_id !== undefined && job.pipeline[job.current_step]?.module === 'M1_Discover' && items.length > 0) {
         const partialLabel = job.current_step + 1 < job.pipeline.length
           ? `按现有 ${items.length} 款继续后续阶段`
           : `按现有 ${items.length} 款结束选品`;
         const partial = action('proceed_partial_discovery', partialLabel, { review_id: data.failure_id });
         if (data.discovery_progress && Date.now() >= data.discovery_progress.deadline_ms) {
-          return `<div class="d-flex flex-wrap align-items-end gap-3">${discoveryExtensionForm(job, data.failure_id)}${partial}</div>`;
+          return `<div class="d-flex flex-wrap align-items-end gap-3">${discoveryExtensionForm(job, data.failure_id)}${partial}${terminate}</div>`;
         }
-        return partial + action('retry_failed', '继续补足选品', { review_id: data.failure_id }, true);
+        return partial + action('retry_failed', '继续补足选品', { review_id: data.failure_id }, true) + terminate;
       }
       if (data.failure_id !== undefined && data.discovery_progress && Date.now() >= data.discovery_progress.deadline_ms &&
           (job.pipeline[job.current_step]?.module === 'M1_Discover' || data.retry_discovery)) {
-        return discoveryExtensionForm(job, data.failure_id);
+        return `<div class="d-flex flex-wrap align-items-end gap-3">${discoveryExtensionForm(job, data.failure_id)}${terminate}</div>`;
       }
-      return data.failure_id === undefined ? '' : action('retry_failed',
+      return (data.failure_id === undefined ? '' : action('retry_failed',
         data.retry_discovery ? '继续补足选品' : job.error_msg === ANDROID_SCREEN_ASLEEP_MESSAGE ? '已解锁，继续执行' : '已处理，继续执行',
-        { review_id: data.failure_id });
+        { review_id: data.failure_id })) + terminate;
+    }
     case 'paused_captcha': {
       const pause = data.pause;
       if (!pause && latest?.status !== 'paused_captcha') return '';
@@ -758,7 +909,7 @@ function availableActions(
       const reason = pause?.reason ?? parseRecord(latest?.summary_json).reason;
       const label = reason === 'android_unlock_required' ? '已解锁，继续执行' : '已处理，继续执行';
       return action('resume_captcha', label, params) +
-        (job.pipeline[job.current_step]?.module === 'M1_Discover' ? action('cancel_job', '取消任务', params, true) : '');
+        (canTerminate ? action('cancel_job', '终止任务', params, false, true) : '');
     }
     case 'awaiting_publish_confirm': {
       const eligible = batches.filter(batch => batch.status === 'drafted' || batch.status === 'confirmed');
@@ -767,7 +918,7 @@ function availableActions(
       const authByBatch = new Map(data.publish_authorizations.map(auth => [auth.batch_id, auth]));
       const confirmationText = '我已核对目标店铺、批次与勾选商品范围，确认正式发布至店铺。';
       const publishForm = eligible.length > 0
-        ? `<form method="post" action="${detailUrl(job.job_id)}/action" aria-label="${e(mock ? '确认模拟上架' : '确认正式上架')}" data-submit-lock>
+        ? `<form method="post" action="${detailUrl(job.job_id)}/action" aria-label="${e(mock ? '确认模拟上架' : '确认正式上架')}" data-confirm-publish-form data-submit-lock>
             ${hidden('action', 'confirm_publish')}
             ${hidden('scope_selection', 'yes')}
             ${eligible.map((batch, batchIndex) => {
@@ -781,7 +932,7 @@ function availableActions(
                   const checkboxId = `approve-${batchIndex}-${itemIndex}`;
                   const itemMeta = info.itemLabels.get(draftId);
                   const isNew = knownSet ? !knownSet.has(draftId) : false;
-                  const checked = checkedSet ? checkedSet.has(draftId) || isNew : true;
+                  const checked = checkedSet ? checkedSet.has(draftId) : true;
                   const payload = JSON.stringify({
                     batch_id: batch.batch_id,
                     target_shop_id: info.targetShopId,
@@ -798,6 +949,7 @@ function availableActions(
               <input class="form-check-input" type="checkbox" id="publish-ack-${e(job.job_id)}" name="ack" value="yes" required>
               <label class="form-check-label" for="publish-ack-${e(job.job_id)}">${e(confirmationText)}</label>
             </div>`}
+            <div class="error-msg mb-2" aria-live="polite" data-confirm-publish-error></div>
             <button class="btn btn-outline-secondary" type="submit">${mock ? '确认模拟上架' : '确认正式上架'}</button>
           </form>`
         : actionForm(job, 'confirm_publish', mock ? '确认模拟上架' : '确认正式上架', params, {
@@ -814,7 +966,22 @@ function availableActions(
         return action('reconcile_publish', '核对已上架商品并继续', { review_id: latest.id }) +
           reconcilePublishForms(data, reconcilePublishErrorBatchId, reconcilePublishValues);
       }
-      return reconcileForms(data, reconcileErrorShopId, reconcileValues);
+      if (!latest) return '';
+      if (job.copy_monitoring) return action('refresh_draft_receipts', '立即同步复制结果', { review_id: latest.id });
+      return (isDoudianOfferCopy ? action('refresh_draft_receipts', '重新同步并继续监测', { review_id: latest.id }) : '') +
+        action('finalize_draft_report', '直接生成最终报告并结束', { review_id: latest.id }, isDoudianOfferCopy);
+    case 'done': {
+      if (!latest || !isDoudianOfferCopy) return '';
+      const hasM5bActivity = batches.some(
+        batch => batch.status === 'confirmed' || batch.status === 'publishing' || batch.status === 'published',
+      );
+      if (hasM5bActivity) return '';
+      const report = data.draft_report;
+      const hasRefreshable = (report?.copy_under_review_count ?? 0) > 0 || (report?.copy_unverified_count ?? 0) > 0;
+      return hasRefreshable
+        ? action('refresh_draft_receipts', '重新查询复制结果', { review_id: latest.id }, true)
+        : '';
+    }
     default:
       return '';
   }
@@ -826,8 +993,6 @@ export function detailPage(data: Detail, options: {
   executionMode?: ExecutionMode;
   mock: boolean;
   error?: string;
-  reconcileErrorShopId?: string;
-  reconcileValues?: Record<string, unknown>;
   reconcilePublishErrorBatchId?: string;
   reconcilePublishValues?: Record<string, unknown>;
   continueValues?: Record<string, unknown>;
@@ -835,8 +1000,12 @@ export function detailPage(data: Detail, options: {
   canOpen1688?: boolean;
   sourcingBrowserOpened?: boolean;
   evidence?: ReadonlyMap<string, ItemEvidence[]>;
+  shopNames?: ReadonlyMap<string, string>;
+  shops?: TargetShopConfig[];
+  hasPersistedShops?: boolean;
 }) {
-  const { job, steps, items, batches, shops, draft_report: report } = data;
+  const { job, steps, items, batches, shops, draft_report: report, child_jobs: childJobs, parent_job: parentJob } = data;
+  const shopLabel = (id: string | null | undefined) => id ? (options.shopNames?.get(id) && options.shopNames.get(id) !== id ? `${options.shopNames.get(id)}（${id}）` : id) : '—';
   const title = titleFor(job);
   const link = detailUrl(job.job_id);
   const sourcingBrowser = options.canOpen1688 ? `<form method="post" action="${link}/open-1688" aria-label="打开 1688 登录" data-submit-lock>
@@ -847,8 +1016,6 @@ export function detailPage(data: Detail, options: {
       data,
       options.publishEnabled,
       options.mock,
-      options.reconcileErrorShopId,
-      options.reconcileValues,
       options.reconcilePublishErrorBatchId,
       options.reconcilePublishValues,
     )
@@ -857,9 +1024,13 @@ export function detailPage(data: Detail, options: {
   const latestSummary = parseRecord(latest?.summary_json);
   const lastStep = (moduleName: StageName, status: string) =>
     [...steps].reverse().find(step => step.module_name === moduleName && step.status === status);
-  const reason = job.error_msg ?? (job.status === 'paused_captcha' ? (latestSummary.message ?? '任务暂停，等待人工处理。') : '');
+  const monitor = ['awaiting_reconciliation', 'queued', 'running'].includes(job.status) ? data.copy_monitor : undefined;
+  const reason = job.copy_monitoring === false && !monitor ? '已提交复制。同步将查询原任务的结果，不会重复提交这些商品。'
+    : job.copy_monitoring && latestSummary.copy_monitoring && !job.error_msg?.includes('失败') ? ''
+    : job.error_msg ?? (job.status === 'paused_captcha' ? (latestSummary.message ?? '任务暂停，等待人工处理。') : '');
   const doneModules = new Set(job.pipeline.map(step => step.module));
-  const canContinue = job.status === 'done' && job.current_step === job.pipeline.length && !doneModules.has('M5a_Draft');
+  const canContinue = job.status === 'done' && job.current_step === job.pipeline.length && !doneModules.has('M5a_Draft') &&
+    job.fanout_config === null && job.parent_job_id === null;
   const noQualifiedForDraft = doneModules.has('M4_Enrich') && !items.some(item => item.filter_decision === 'qualified');
   const continuationHint = canContinue && items.length > 0 && !noQualifiedForDraft && !options.canAct
     ? (job.source === 'integration' ? '该任务由外部入口发起，请由发起人在原入口操作。'
@@ -884,6 +1055,35 @@ export function detailPage(data: Detail, options: {
         const deferredPriceHint = doneModules.has('M3_Sourcing') && !doneModules.has('M2_PriceCheck') && !doneModules.has('M4_Enrich');
         const chosenCopyMode = values.copy_mode === 'matched_offers' ? 'matched_offers' : 'shop_top_offers';
         const continueTopN = values.top_n ?? 30;
+        const activeContinueShops = options.shops ?? [];
+        const selectedContinueTarget = typeof values.target_shop_id === 'string' && values.target_shop_id.trim()
+          ? values.target_shop_id.trim()
+          : (activeContinueShops.length === 1 ? activeContinueShops[0]!.id : '');
+        const continueTargetBlock = job.target_shop_id
+          ? `<fieldset class="mb-3" data-target-shops data-has-persisted-shops="${options.hasPersistedShops ? 'true' : 'false'}" data-bound-shop-id="${e(job.target_shop_id)}">
+              <legend class="form-label">上架目标店铺</legend>
+              <p class="small text-body-secondary mb-0">已绑定目标店铺：${e(shopLabel(job.target_shop_id))}</p>
+            </fieldset>`
+          : (options.hasPersistedShops || activeContinueShops.length > 0)
+            ? `<fieldset class="mb-3" data-target-shops data-has-persisted-shops="${options.hasPersistedShops ? 'true' : 'false'}">
+                <legend class="visually-hidden">上架目标店铺</legend>
+                ${hidden('target_shop_selection', 'yes')}
+                ${activeContinueShops.length > 0
+                  ? `<div class="field">
+                      <label class="form-label" for="continue-target-shop">上架目标店铺</label>
+                      <select class="form-select" id="continue-target-shop" name="target_shop_id">
+                        ${activeContinueShops.length > 1 ? `<option value=""${selectedContinueTarget === '' ? ' selected' : ''}>请选择目标店铺</option>` : ''}
+                        ${activeContinueShops.map(shop => {
+                          const shopPermHint = !shop.allow_publish ? '仅草稿' : shop.allow_auto ? '可自动上架' : '可正式上架';
+                          return `<option value="${e(shop.id)}" data-allow-publish="${shop.allow_publish}" data-allow-auto="${shop.allow_auto}" data-shop-label="${e(shop.display_name)}"${selectedContinueTarget === shop.id ? ' selected' : ''}>${e(shop.display_name)}${shop.erp_shop_name && shop.erp_shop_name !== shop.display_name ? `（${e(shop.erp_shop_name)}）` : ''} · ${e(shopPermHint)}</option>`;
+                        }).join('')}
+                      </select>
+                    </div>`
+                  : '<p class="small text-danger mb-1">暂无可用目标店铺，请先在「店铺管理」添加并扫码绑定。</p>'}
+                <div id="continue-target-shop-error" class="error-msg" aria-live="polite" data-target-shops-error></div>
+                <div class="form-text"><a href="/dashboard/shops">前往店铺管理</a></div>
+              </fieldset>`
+            : '';
         return `<form method="post" action="${link}/continue" aria-labelledby="continue-title" data-continue-job-form data-submit-lock>
         <h2 id="continue-title">继续执行后续阶段</h2>
           <fieldset class="mb-3"${deferredPriceHint ? ' aria-describedby="continue-help"' : ''}><legend class="form-label">执行步骤</legend>
@@ -900,11 +1100,13 @@ export function detailPage(data: Detail, options: {
           <fieldset class="mb-3" data-copy-settings><legend class="form-label">复制方式</legend>
             <div class="form-check"><input class="form-check-input" type="radio" id="continue-copy-shop-top" name="copy_mode" value="shop_top_offers"${chosenCopyMode === 'shop_top_offers' ? ' checked' : ''}><label class="form-check-label" for="continue-copy-shop-top">供货店销量前 N 款</label></div>
             <div class="form-check"><input class="form-check-input" type="radio" id="continue-copy-matched" name="copy_mode" value="matched_offers"${chosenCopyMode === 'matched_offers' ? ' checked' : ''}><label class="form-check-label" for="continue-copy-matched">仅复制匹配到的 1688 商品</label></div></fieldset>
-          <div class="field mb-3" data-top-n-field><label class="form-label" for="continue-top-n">每家供货店复制数量（N）</label><input class="form-control" id="continue-top-n" type="number" name="top_n" min="1" max="100" step="1" value="${e(continueTopN)}" data-error="continue-top-n-error"><div id="continue-top-n-error" class="error-msg">请填写 1 至 100 之间的整数。</div></div>
+          <div class="field mb-3" data-top-n-field${chosenCopyMode === 'matched_offers' ? ' hidden' : ''}><label class="form-label" for="continue-top-n">每家供货店复制数量（N）</label><input class="form-control" id="continue-top-n" type="number" name="top_n" min="1" max="100" step="1" value="${e(continueTopN)}" data-error="continue-top-n-error"><div id="continue-top-n-error" class="error-msg">请填写 1 至 100 之间的整数。</div></div>
+          ${continueTargetBlock}
           <fieldset class="mb-3" data-publish-policy><legend class="form-label">上架策略</legend>
             ${Object.entries(publishPolicyLabels).map(([policy, label]) => `<div class="form-check"><input class="form-check-input" type="radio" id="continue-publish-${policy}" name="publish_policy" value="${policy}"${chosenPolicy === policy ? ' checked' : ''}${policy !== 'draft_only' && !options.publishEnabled ? ' disabled' : ''}>
               <label class="form-check-label" for="continue-publish-${policy}">${e(policy === 'manual_review' && options.mock ? '人工审批后模拟上架' : policy === 'auto' && options.mock ? '自动模拟上架' : label)}</label></div>`).join('')}
             ${options.publishEnabled ? '' : '<div class="form-text">当前环境仅支持保留草稿。</div>'}</fieldset>
+          <div hidden data-continue-gate><p role="status" class="mb-2"></p><button type="button" class="btn btn-outline-primary" data-check-login>去检查登录</button></div>
           <button class="btn btn-primary" type="submit">继续执行所选阶段</button></form>`;
       })() : ''
     : '';
@@ -919,7 +1121,6 @@ export function detailPage(data: Detail, options: {
     discovery.discovered_count < discovery.target_count
     ? `${describeDouyinDiscovery(discovery) ?? ''}${discovery.accepted_partial === true ? '已人工确认按现有候选商品继续。' : ''}`
     : undefined;
-  const knownCopyCount = report || typeof copy.draft_success_count === 'number' || batches.length > 0;
   const draftCount = report?.draft_success_count ?? copy.draft_success_count ?? batches.reduce((sum, batch) => sum + batch.draft_success_count, 0);
   const copyWarnings = !report && Array.isArray(copy.warnings)
     ? copy.warnings.filter((w): w is string => typeof w === 'string' && w.trim().length > 0)
@@ -953,46 +1154,103 @@ export function detailPage(data: Detail, options: {
     ? `<div class="small mt-1">暂停阶段：${e(stageName(data.pause.module))} · 受影响设备：${e(data.pause.device ? stageDeviceLabel(data.pause.device) : '—')}</div>`
     : '';
 
-  const stageRows = steps.map(step => {
+  const logLabel = (status: string, summary: Record<string, unknown>) =>
+    summary.copy_monitoring ? '自动监测中' : summary.refresh_copy_status ? '同步复制结果' : logStatuses[status] ?? status;
+  const stageGroups = new Map<string, typeof steps>();
+  for (const step of steps) {
+    const name = String(step.module_name);
+    if (!stageGroups.has(name)) stageGroups.set(name, []);
+    stageGroups.get(name)!.push(step);
+  }
+  const stageRows = (group: typeof steps) => group.map(step => {
     const summary = parseRecord(step.summary_json);
     return `<tr>
       <th scope="row" class="text-nowrap">${e(stageName(String(step.module_name)))}</th>
-      <td class="text-nowrap">${e(logStatuses[String(step.status)] ?? step.status)}</td>
+      <td class="text-nowrap">${e(logLabel(String(step.status), summary))}</td>
       <td class="text-nowrap">${time(step.created_at)}</td>
       <td class="text-nowrap">${duration(summary.stage_ms)}</td>
       <td class="text-nowrap">${duration(summary.device_queue_ms)}</td>
-      <td>${Object.keys(summary).length || step.screenshot_path ? `<details>
+      <td>${Object.keys(summary).length || step.screenshot_path ? `<details data-record-key="step-${e(step.id)}">
         <summary>查看记录</summary>
         ${Object.entries(summaryLabels).filter(([key]) => summary[key] !== undefined).map(([key, label]) => {
           const value = String(summary[key]);
           return `<div>${label}：${e(key === 'stop_reason' ? stopReasons[value] ?? value : value)}</div>`;
         }).join('')}
         ${step.screenshot_path ? `<a href="${link}/image/step/${e(step.id)}" target="_blank" rel="noopener">打开现场截图</a>` : ''}
-        <details><summary>原始记录</summary><pre>${e(JSON.stringify(summary, null, 2))}</pre></details>
+        <details data-record-key="raw-${e(step.id)}"><summary>原始记录</summary><pre>${e(JSON.stringify(summary, null, 2))}</pre></details>
       </details>` : '—'}</td>
     </tr>`;
   });
-  const itemRows = items.map(item => {
+  const stageHistory = Array.from(stageGroups, ([name, group]) => {
+    const last = group.at(-1)!;
+    const summaries = group.map(step => parseRecord(step.summary_json));
+    const result = summaries.at(-1)!;
+    const times = summaries.flatMap(row => typeof row.stage_ms === 'number' ? [row.stage_ms] : []);
+    const counts = Object.entries(summaryLabels).filter(([key]) => typeof result[key] === 'number' && result[key] !== 0)
+      .slice(0, 3).map(([key, label]) => `${label} ${e(result[key])}`).join(' · ');
+    return `<details class="record-group" data-record-key="stage-${e(name)}"><summary><strong>${e(stageName(name))}</strong> · ${e(logLabel(String(last.status), result))}
+      <span class="small text-body-secondary"> ${group.length} 条 · 累计用时 ${duration(times.length ? times.reduce((total, ms) => total + ms, 0) : null)} ${counts}</span></summary>
+      ${table(stageName(name), ['阶段', '状态', '时间', '执行用时', '设备等待', '记录'], stageRows(group))}</details>`;
+  }).join('');
+  const byShop = job.pipeline.find(step => step.module === 'M5a_Draft')?.params.copy_mode !== 'matched_offers';
+  const publications = data.publish_report?.items ?? data.publish_items;
+  const publishLabels: Record<string, string> = { published: '已上架', failed: '上架失败', pending: '待提交', submitted: '待核验', unverified: '待核实' };
+  const statuses = new Set<string>();
+  const pageSize = 20;
+  const productRows = (copies: DraftReportCopyItem[]) => items.map((item, index) => {
     const shop = shops.find(shop => shop?.shop_id === item.supplier_shop_id);
     const offerId = item.source_1688_offer_id;
-    return `<tr>
+    const related = copies.filter(row => byShop ? item.supplier_shop_id && row.shop_id === item.supplier_shop_id
+      : offerId && row.source_id === offerId).map(row => ({
+      row, publication: row.product_id ? publications.find(entry => entry.draft_id === row.product_id &&
+        !batches.some(batch => batch.batch_id === entry.batch_id && row.shop_id && batch.supplier_shop_id !== row.shop_id)) : undefined,
+    }));
+    const publishedCount = related.filter(entry => entry.publication?.status === 'published').length;
+    const failed = related.some(({row, publication}) => ['failed', 'audit_rejected'].includes(row.status) || publication?.status === 'failed');
+    const decision = itemStatuses[item.filter_decision] ?? item.filter_decision;
+    const excluded = !['qualified', 'pending'].includes(item.filter_decision);
+    const first = related[0];
+    const copiedCount = related.filter(({row}) => row.status === 'draft' || row.status === 'off_shelf').length;
+    const state = item.sourcing_status === 'failed' ? '图搜失败' : excluded ? '已淘汰'
+      : publishedCount ? (byShop ? '供货店已上架' : '已上架')
+      : byShop && failed ? '供货店有异常'
+      : byShop && copiedCount ? '供货店已复制'
+      : first?.publication ? publishLabels[first.publication.status] ?? first.publication.status
+      : first ? copyStatus(first.row)[0] : decision;
+    const aggregate = state === '供货店已上架' ? publishedCount : state === '供货店已复制' ? copiedCount : 0;
+    statuses.add(state);
+    const supplier = shop ? shopLink(shop.shop_url, shop.shop_name ?? shop.shop_id) : e(item.supplier_shop_id ?? '—');
+    const titleLink = productLink(douyinProductUrl(item.douyin_item_id), item.douyin_title);
+    const margin = item.estimated_margin === null ? '—' : (100 * item.estimated_margin).toFixed(1) + '%';
+    const detailId = `product-${encodeURIComponent(item.item_id)}`;
+    const content = `<div class="product-content">
+      <p>拼多多底价 ${item.pdd_floor_price === null ? '—' : `¥${e(item.pdd_floor_price)}`} · 1688 货源 ${supplier}
+      ${item.source_1688_price === null ? '' : `¥${e(item.source_1688_price)}`} ${is1688OfferId(offerId) ? offerLink(offerId, '查看货源商品') : ''}</p>
+      <p>图搜 ${{matched:'已匹配', no_supplier:'未找到供货商', failed:'失败', pending:'待处理'}[item.sourcing_status]} · 筛选 ${e(decision)} ${e(item.error_msg ?? '')}</p>
+      ${item.douyin_detail_screenshot_path ? `<a href="${douyinDetailImageUrl(link, item)}" target="_blank" rel="noopener">手机原始截图</a>` : '未保存手机原始截图'}
+      ${itemEvidence(item, options.evidence?.get(item.item_id) ?? [], link)}
+      ${related.length ? `<h3>${byShop ? '供货店铺货结果（含同店其他款）' : '匹配货源铺货结果'}</h3>
+      <ul class="list-group">${related.map(({row, publication}) => `<li class="list-group-item">
+        ${is1688OfferId(row.source_id) ? offerLink(row.source_id, row.source_id) : e(row.source_id)} ${copyStatusBadge(row)} ${e(row.detail ?? '')}
+        ${row.product_id ? `<div>抖店商品 ID ${e(row.product_id)}</div>` : ''}
+        ${publication ? `<div>${e(publishLabels[publication.status] ?? publication.status)} ${e(publication.douyin_product_id ?? '')} ${e(publication.failure_reason ?? publication.evidence_detail ?? '')}</div>` : ''}
+      </li>`).join('')}</ul>` : ''}</div>`;
+    const search = [item.douyin_title, item.douyin_item_id, shop?.shop_name, item.supplier_shop_id, offerId,
+      ...related.flatMap(({row, publication}) => [row.source_id, row.product_id, publication?.douyin_product_id])].join(' ');
+    return `<tr data-product-status="${e(state)}" data-product-search="${e(search)}"${index >= pageSize ? ' hidden' : ''}>
       <th scope="row"><div class="product"><a href="${link}/image/item/${encodeURIComponent(item.item_id)}" target="_blank" rel="noopener" aria-label="打开图搜用图">
         <img width="48" height="48" loading="lazy" src="${link}/image/item/${encodeURIComponent(item.item_id)}" alt=""></a>
-        <div>${productLink(douyinProductUrl(item.douyin_item_id), item.douyin_title)}
-          <div class="small">${item.douyin_detail_screenshot_path
-            ? `<a href="${douyinDetailImageUrl(link, item)}" target="_blank" rel="noopener">手机原始截图</a>`
-            : '<span class="text-body-secondary">未保存手机原始截图</span>'}</div></div></div></th>
-      <td class="text-nowrap num">${e(item.douyin_sales)}</td>
-      <td class="text-nowrap num">¥${e(item.douyin_price)}${item.pdd_floor_price !== null ? `<div class="small text-body-secondary">拼多多底价 ¥${e(item.pdd_floor_price)}</div>` : ''}</td>
-      <td><div class="supplier-cell">${shop ? shopLink(shop.shop_url, shop.shop_name ?? shop.shop_id) : '—'}
-        ${item.source_1688_price !== null ? `<div class="small text-body-secondary num">货源 ¥${e(item.source_1688_price)}</div>` : ''}
-        ${is1688OfferId(offerId) ? `<div class="small">${offerLink(offerId, '查看货源商品')}</div>` : ''}</div></td>
-      <td class="text-nowrap num">${item.estimated_margin === null ? '—' : (100 * item.estimated_margin).toFixed(1) + '%'}</td>
-      <td>${e(itemStatuses[item.filter_decision] ?? item.filter_decision)}
-        ${item.error_msg ? `<div class="small text-body-secondary">${e(item.error_msg)}</div>` : ''}</td>
-    </tr>`;
+        <div>${titleLink}<div class="small text-body-secondary">销量 ${e(item.douyin_sales)}</div></div></div></th>
+      <td>${supplier}</td>
+      <td class="text-nowrap num" data-label="货源价">${item.source_1688_price === null ? '—' : `¥${e(item.source_1688_price)}`}</td>
+      <td class="text-nowrap num" data-label="抖音价">¥${e(item.douyin_price)}</td>
+      <td class="text-nowrap num" data-label="毛利">${margin}</td>
+      <td class="text-nowrap">${!byShop && first && !first.publication && !excluded ? copyStatusBadge(first.row)
+        : `<span class="badge text-bg-${excluded ? 'secondary' : publishedCount ? 'success' : failed || item.sourcing_status === 'failed' ? 'danger' : 'light'}">${e(state)}${aggregate ? ` ${aggregate} / ${related.length}` : ''}</span>`}
+        ${excluded ? `<div class="small text-body-secondary">${e(decision)}</div>` : ''}</td>
+      <td><button type="button" class="btn btn-sm btn-outline-secondary text-nowrap" id="toggle-${detailId}" data-product-toggle aria-controls="${detailId}" aria-expanded="false" aria-label="商品详情 · ${e(item.douyin_title)}">展开详情</button></td>
+    </tr><tr id="${detailId}" class="product-detail" hidden><td colspan="7">${content}</td></tr>`;
   });
-  const evidenceItems = items.map(item => itemEvidence(item, options.evidence?.get(item.item_id) ?? [], link)).join('');
   const authByBatch = new Map(data.publish_authorizations.map(auth => [auth.batch_id, auth]));
   const drifts = data.publish_scope_drifts;
   const driftAlert = drifts.length
@@ -1017,16 +1275,342 @@ export function detailPage(data: Detail, options: {
       <td class="num">${e(data.verified_publications.find(row => row.batch_id === batch.batch_id)?.draft_ids.length ?? 0)}</td>
     </tr>`;
   });
-  const copiedItems = Array.isArray(copy.copy_items) ? copy.copy_items : [];
-  const copyRows = copiedItems.filter(item => item && typeof item === 'object').map(item => `<tr>
-    <th scope="row" class="font-monospace">${e(item.source_id)}</th><td class="text-nowrap">${e(({ draft: '已入草稿箱', off_shelf: '已复制为下架商品', failed: '复制失败' })[item.status as 'draft' | 'off_shelf' | 'failed'] ?? item.status)}</td>
-    <td class="font-monospace">${e(item.product_id ?? '—')}</td><td>${e(item.detail ?? '—')}</td>
+  const shopMetaMap = new Map(shops.filter(Boolean).map(s => [s!.shop_id, { name: s!.shop_name ?? s!.shop_id, url: s!.shop_url }]));
+  const attemptShopBySource = new Map<string, string>();
+  const itemShopByOffer = new Map<string, string>();
+  const titleByOffer = new Map<string, string>();
+  for (const item of items) {
+    if (item.source_1688_offer_id && item.supplier_shop_id) {
+      itemShopByOffer.set(item.source_1688_offer_id, item.supplier_shop_id);
+    }
+    if (item.source_1688_offer_id && item.douyin_title) {
+      titleByOffer.set(item.source_1688_offer_id, item.douyin_title);
+    }
+  }
+  const reconstructAttemptCopyItems = (): DraftReportCopyItem[] => {
+    const out: DraftReportCopyItem[] = [];
+    for (const attempt of data.draft_attempts) {
+      const attemptShopId = String(attempt.shop_id ?? '');
+      const shopName = shopMetaMap.get(attemptShopId)?.name ?? null;
+      let sourceIds: string[] = [];
+      try {
+        const parsed = JSON.parse(String(attempt.source_ids));
+        if (Array.isArray(parsed)) sourceIds = parsed.filter((id): id is string => typeof id === 'string');
+      } catch { /* ignore malformed source_ids */ }
+      for (const sourceId of sourceIds) {
+        if (attemptShopId) attemptShopBySource.set(sourceId, attemptShopId);
+      }
+      if (attempt.receipt) {
+        const rec = parseRecord(attempt.receipt);
+        const recItems = Array.isArray(rec.items) ? rec.items : [];
+        for (const raw of recItems) {
+          if (!raw || typeof raw !== 'object') continue;
+          const item = raw as Record<string, unknown>;
+          if (typeof item.source_id !== 'string' || typeof item.status !== 'string') continue;
+          if (attemptShopId) attemptShopBySource.set(item.source_id, attemptShopId);
+          out.push({
+            source_id: item.source_id,
+            shop_id: attemptShopId,
+            shop_name: shopName,
+            status: item.status as DraftReportCopyItem['status'],
+            ...(typeof item.product_id === 'string' && { product_id: item.product_id }),
+            ...(typeof item.detail === 'string' && { detail: item.detail }),
+            ...(typeof item.actual_location === 'string' && { actual_location: item.actual_location as DraftReportCopyItem['actual_location'] }),
+          });
+        }
+      } else {
+        for (const source_id of sourceIds) {
+          out.push({
+            source_id,
+            shop_id: attemptShopId,
+            shop_name: shopName,
+            status: 'unverified',
+            detail: '已提交到店长搬家，暂未查到最终结果',
+            ...monitor?.items.find(item => item.source_id === source_id),
+          });
+        }
+      }
+    }
+    return out;
+  };
+  const enrichCopyItem = (raw: DraftReportCopyItem): DraftReportCopyItem => {
+    const resolvedShopId = raw.shop_id?.trim() || attemptShopBySource.get(raw.source_id) || itemShopByOffer.get(raw.source_id) || '';
+    const resolvedShopName = raw.shop_name?.trim() || (resolvedShopId ? shopMetaMap.get(resolvedShopId)?.name ?? null : null);
+    return { ...raw, shop_id: resolvedShopId, shop_name: resolvedShopName };
+  };
+  const attemptCopyItems = reconstructAttemptCopyItems();
+  const stepCopyItems: DraftReportCopyItem[] = Array.isArray(copy.copy_items)
+    ? copy.copy_items
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map(item => enrichCopyItem({
+        source_id: String(item.source_id ?? ''),
+        shop_id: typeof item.shop_id === 'string' ? item.shop_id : '',
+        shop_name: typeof item.shop_name === 'string' ? item.shop_name : null,
+        status: String(item.status ?? 'unverified') as DraftReportCopyItem['status'],
+        ...(typeof item.product_id === 'string' && { product_id: item.product_id }),
+        ...(typeof item.detail === 'string' && { detail: item.detail }),
+        ...(typeof item.actual_location === 'string' && { actual_location: item.actual_location as DraftReportCopyItem['actual_location'] }),
+      }))
+    : [];
+  const displayCopyItems = report?.copy_items?.length
+    ? report.copy_items.map(enrichCopyItem)
+    : stepCopyItems.length
+      ? stepCopyItems
+      : attemptCopyItems;
+  const failureEntries: FailureSummaryEntry[] = [];
+  const addCopyFailureEntries = (list: readonly DraftReportCopyItem[], targetShopLabel?: string) => {
+    for (const raw of list) {
+      if (raw.status !== 'failed' && raw.status !== 'audit_rejected') continue;
+      const item = enrichCopyItem(raw);
+      const shopMeta = item.shop_id ? shopMetaMap.get(item.shop_id) : undefined;
+      failureEntries.push({
+        sourceId: item.source_id,
+        ...(item.product_id && { productId: item.product_id }),
+        shopId: item.shop_id,
+        shopName: item.shop_name ?? shopMeta?.name,
+        shopUrl: shopMeta?.url,
+        stage: item.status === 'audit_rejected' ? 'audit_rejected' : 'copy_failed',
+        detail: item.detail,
+        itemTitle: titleByOffer.get(item.source_id),
+        ...(targetShopLabel && { targetShopLabel }),
+      });
+    }
+  };
+  const addPublishFailureEntries = (
+    pubItems: Detail['publish_items'] | NonNullable<Detail['publish_report']>['items'],
+    jobBatches: Detail['batches'],
+    jobAttempts: Detail['draft_attempts'],
+    targetShopLabel?: string,
+  ) => {
+    const batchById = new Map(jobBatches.map(b => [b.batch_id, b]));
+    const sourceByProductId = new Map<string, string>();
+    for (const batch of jobBatches) {
+      const parsed = parseRecord(batch.report_json);
+      const batchItems = Array.isArray(parsed.items) ? parsed.items : [];
+      for (const raw of batchItems) {
+        if (!raw || typeof raw !== 'object') continue;
+        const rec = raw as Record<string, unknown>;
+        if (typeof rec.product_id === 'string' && typeof rec.source_id === 'string') {
+          sourceByProductId.set(rec.product_id, rec.source_id);
+        }
+      }
+    }
+    for (const attempt of jobAttempts) {
+      if (!attempt.receipt) continue;
+      const rec = parseRecord(attempt.receipt);
+      const recItems = Array.isArray(rec.items) ? rec.items : [];
+      for (const raw of recItems) {
+        if (!raw || typeof raw !== 'object') continue;
+        const item = raw as Record<string, unknown>;
+        if (typeof item.product_id === 'string' && typeof item.source_id === 'string') {
+          sourceByProductId.set(item.product_id, item.source_id);
+        }
+      }
+    }
+    for (const item of pubItems) {
+      if (item.status !== 'failed') continue;
+      const batch = batchById.get(item.batch_id);
+      const resolvedShopId = batch?.supplier_shop_id ?? '';
+      const shopMeta = resolvedShopId ? shopMetaMap.get(resolvedShopId) : undefined;
+      const sourceId = sourceByProductId.get(item.draft_id);
+      const batchShopName = batch ? parseRecord(batch.report_json).shop_name : undefined;
+      failureEntries.push({
+        ...(sourceId && { sourceId }),
+        productId: item.draft_id,
+        shopId: resolvedShopId,
+        shopName: shopMeta?.name ?? (typeof batchShopName === 'string' ? batchShopName : undefined),
+        shopUrl: shopMeta?.url,
+        stage: 'publish_failed',
+        detail: item.failure_reason ?? item.evidence_detail ?? '正式上架失败',
+        ...(sourceId && titleByOffer.get(sourceId) && { itemTitle: titleByOffer.get(sourceId) }),
+        ...(targetShopLabel && { targetShopLabel }),
+      });
+    }
+  };
+  addCopyFailureEntries(displayCopyItems);
+  addPublishFailureEntries(data.publish_report?.items ?? data.publish_items, batches, data.draft_attempts);
+  for (const child of childJobs) {
+    const childTargetLabel = child.job.target_shop_id ? shopLabel(child.job.target_shop_id) : undefined;
+    if (child.draft_report?.copy_items?.length) {
+      addCopyFailureEntries(child.draft_report.copy_items, childTargetLabel);
+    }
+    addPublishFailureEntries(child.publish_report?.items ?? [], child.batches, [], childTargetLabel);
+  }
+  const failureSummary = buildSupplierFailureSummary({
+    jobTitle: title,
+    targetShopLabel: job.target_shop_id ? shopLabel(job.target_shop_id) : null,
+    entries: failureEntries,
+  });
+  const hasPublishedItems = (data.publish_report?.counts.published ?? 0) > 0 ||
+    childJobs.some(child => (child.publish_report?.counts.published ?? 0) > 0);
+  const hasDraftedSuccess = !childJobs.length
+    ? Number(draftCount) > 0
+    : childJobs.some(child => (child.draft_report?.draft_success_count ?? child.batches.reduce((sum, b) => sum + b.draft_success_count, 0)) > 0);
+  const outcomeBadge = job.status === 'done' && failureSummary
+    ? (!hasDraftedSuccess && !hasPublishedItems
+      ? '<span class="badge text-bg-danger ms-2">全部失败（0 件入库）</span>'
+      : `<span class="badge text-bg-warning ms-2">含 ${e(failureSummary.totalFailed)} 件失败</span>`)
+    : '';
+  const failureSummaryPanel = failureSummary ? `<section class="panel" aria-labelledby="failure-summary-title">
+    <div class="panel-header failure-summary-head">
+      <div>
+        <h2 id="failure-summary-title">失败商品汇总（供货商沟通文案）</h2>
+        <p class="small text-body-secondary mb-0 mt-1">共 ${e(failureSummary.shops.length)} 家供货店铺、${e(failureSummary.totalFailed)} 款商品失败（按店铺整理，可直接复制与供货商核对）</p>
+      </div>
+      <div class="d-flex align-items-center gap-2 flex-wrap">
+        <button type="button" class="btn btn-primary btn-sm" data-copy-target="failure-summary-all">一键复制全部汇总</button>
+        <span class="copy-feedback small" data-copy-feedback role="status" aria-live="polite"></span>
+      </div>
+    </div>
+    <div class="failure-summary-body">
+      <div class="issue-pill-list mb-3">
+        ${failureSummary.issueCounts.map(issue => `<span class="badge text-bg-light border">${e(issue.category)} ×${e(issue.count)}</span>`).join('')}
+      </div>
+      <div class="d-grid gap-3">
+        ${failureSummary.shops.map((group, index) => {
+          const textareaId = `failure-shop-${index}`;
+          const rowsCount = Math.max(4, Math.min(14, group.copyText.split('\n').length + 1));
+          return `<article class="failure-shop-card">
+            <div class="failure-shop-head">
+              <div class="d-flex align-items-center gap-2 flex-wrap">
+                <strong>${shopLink(group.shopUrl, group.shopName)}</strong>
+                <span class="badge text-bg-danger">失败 ${e(group.items.length)} 款</span>
+                ${group.issueCounts.map(issue => `<span class="badge text-bg-light border">${e(issue.category)} ×${e(issue.count)}</span>`).join('')}
+              </div>
+              <div class="d-flex align-items-center gap-2 flex-wrap">
+                <button type="button" class="btn btn-outline-secondary btn-sm" data-copy-target="${e(textareaId)}">复制该店铺沟通文案</button>
+                <span class="copy-feedback small" data-copy-feedback role="status" aria-live="polite"></span>
+              </div>
+            </div>
+            <ul class="mb-2">${group.items.map(item => `<li>${e(item.targetShopLabel ?? '')} ${item.sourceId && is1688OfferId(item.sourceId) ? offerLink(item.sourceId, item.sourceId) : e(item.sourceId ?? item.productId ?? item.itemTitle ?? '')} · ${e(item.cleanDetail || item.category)}</li>`).join('')}</ul>
+            <details data-record-key="supplier-${e(group.shopId || group.shopName)}"><summary>查看沟通文案</summary>
+            <label class="visually-hidden" for="${e(textareaId)}">${e(group.shopName)} 沟通文案</label>
+            <textarea readonly class="form-control font-monospace failure-copy-box" id="${e(textareaId)}" rows="${rowsCount}">${e(group.copyText)}</textarea>
+            </details></article>`;
+        }).join('')}
+      </div>
+      <details class="failure-all-details mt-3" data-record-key="all-failures">
+        <summary>查看全部店铺合并汇总文案</summary>
+        <label class="visually-hidden" for="failure-summary-all">全部店铺失败汇总文案</label>
+        <textarea readonly class="form-control font-monospace failure-copy-box mt-2" id="failure-summary-all" rows="${Math.max(5, Math.min(18, failureSummary.fullCopyText.split('\n').length + 1))}">${e(failureSummary.fullCopyText)}</textarea>
+      </details>
+    </div>
+  </section>` : '';
+  const knownCopyCount = Boolean(report || typeof copy.draft_success_count === 'number' || batches.length > 0 || displayCopyItems.length > 0);
+  const copyCountOrFallback = (reportVal: number | undefined, summaryVal: unknown, status: DraftReportCopyItem['status']) =>
+    reportVal ?? (typeof summaryVal === 'number' ? summaryVal : displayCopyItems.filter(item => item.status === status).length);
+  const offShelfCount = copyCountOrFallback(report?.copy_off_shelf_count, copy.copy_off_shelf_count, 'off_shelf');
+  const auditRejectedCount = copyCountOrFallback(report?.copy_audit_rejected_count, copy.copy_audit_rejected_count, 'audit_rejected');
+  const underReviewCount = copyCountOrFallback(report?.copy_under_review_count, copy.copy_under_review_count, 'under_review');
+  const unverifiedCount = copyCountOrFallback(report?.copy_unverified_count, copy.copy_unverified_count, 'unverified');
+  const failedCopyCount = copyCountOrFallback(report?.copy_failed_count, copy.copy_failed_count, 'failed');
+  const copyStatus = (item: DraftReportCopyItem) => {
+    const map: Record<DraftReportCopyItem['status'], [string, string]> = {
+      draft: [item.actual_location === 'off_shelf' ? '已入待上架列表' : '已入草稿箱', 'success'],
+      off_shelf: ['已复制为下架商品', 'primary'],
+      audit_rejected: ['审核驳回', 'warning'],
+      under_review: ['审核中', 'secondary'],
+      unverified: [monitor?.items.some(entry => entry.source_id === item.source_id && entry.copying)
+        ? '复制中' : monitor ? (monitor.checked ? '暂未查到' : '已提交') : '待核实', 'warning'],
+      failed: ['复制失败', 'danger'],
+    };
+    return map[item.status] ?? [item.status, 'secondary'];
+  };
+  const copyStatusBadge = (item: DraftReportCopyItem) => {
+    const [label, tone] = copyStatus(item);
+    return `<span class="badge text-bg-${tone}">${e(label)}</span>`;
+  };
+  const actualLocationLabels: Record<string, string> = {
+    draft: '草稿箱',
+    off_shelf: '已下架列表',
+    all_products: '全部商品',
+  };
+  const copyRows = displayCopyItems.map(item => `<tr>
+    <th scope="row" class="font-monospace text-nowrap">${is1688OfferId(item.source_id) ? offerLink(item.source_id, item.source_id) : e(item.source_id)}</th>
+    <td class="text-nowrap">${e(item.shop_name || item.shop_id || '—')}</td>
+    <td class="text-nowrap">${copyStatusBadge(item)}</td>
+    <td class="text-nowrap">${e(item.actual_location ? (actualLocationLabels[item.actual_location] ?? item.actual_location) : '—')}</td>
+    <td class="font-monospace text-nowrap">${e(item.product_id ?? '—')}</td>
+    <td>${e(item.detail ?? '—')}</td>
   </tr>`);
+  const copyQuickLinks = displayCopyItems.length || data.draft_attempts.length
+    ? `<div class="d-flex flex-wrap gap-3 mb-2">
+        <a href="${e(DOUDIAN_DEFAULTS.ENTRY_URL)}" target="_blank" rel="noopener">前往抖店全部商品查看</a>
+        <a href="${e(new URL('/move/batchLog', DOUDIAN_DEFAULTS.MATCHED_COPY_URL).href)}" target="_blank" rel="noopener">前往店长搬家复制日志查看</a>
+      </div>`
+    : '';
+
+  const resolved = displayCopyItems.filter(item => item.status !== 'unverified').length;
+  const elapsed = monitor ? Math.max(0, Math.floor((Date.now() - monitor.started) / 1000)) : 0;
+  const progressPanel = monitor && displayCopyItems.length ? `<div class="my-3">
+    <h2 class="section-title">${monitor.next ? (elapsed >= 900 ? '复制耗时较长，仍在监测' : '店长搬家复制进度') : '等待同步复制结果'}</h2>
+    <p>已确认 ${resolved} / ${displayCopyItems.length} 件
+      <progress aria-label="已确认复制结果" value="${resolved}" max="${displayCopyItems.length}"></progress>
+      ${monitor.next ? ` · 已等待 ${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒 · ${job.copy_monitoring && monitor.next > Date.now()
+        ? `约 ${Math.ceil((monitor.next - Date.now()) / 1000)} 秒后自动同步` : '正在同步'}，结果明确后自动继续。` : ' · 同步不会重复提交。'}</p>
+    ${copyQuickLinks}
+  </div>` : '';
+  const childCopyTotal = (child: typeof childJobs[number]) =>
+    (child.draft_report?.draft_success_count ?? child.batches.reduce((total, batch) => total + batch.draft_success_count, 0)) +
+    (child.draft_report?.copy_off_shelf_count ?? 0);
+  const childRows = childJobs.map(child => {
+    const j = child.job;
+    const pubCount = child.publish_report?.counts.published ?? 0;
+    return `<tr>
+      <th scope="row"><a href="${detailUrl(j.job_id)}">${e(shopLabel(j.target_shop_id))}</a></th>
+      <td data-label="状态">${badge(j.status, j.copy_monitoring)}</td>
+      <td data-label="当前阶段">${e(currentStageLabel(j))}</td>
+      <td data-label="复制成功" class="num">${childCopyTotal(child)}</td>
+      <td data-label="核验上架" class="num">${e(pubCount)}</td>
+      <td class="small shop-note">${e(j.error_msg ?? childIssues(child))}</td>
+    </tr>`;
+  });
+  function childIssues(child: typeof childJobs[number]) {
+    const issues = (child.draft_report?.copy_items?.filter(row => !['draft', 'off_shelf'].includes(row.status)).length ??
+      child.draft_report?.draft_failed_count ?? 0) + (child.publish_report?.counts.failed ?? 0) + (child.publish_report?.counts.unverified ?? 0);
+    return issues ? `${issues} 件需关注` : '—';
+  }
+  const itemRows = productRows(displayCopyItems);
+  const showDiscovery = activeWorkflow && job.pipeline[job.current_step]?.module === 'M1_Discover';
+  const discoveryHtml = discoveryPanel(data);
+  const warnings = [
+    ...items.filter(item => item.sourcing_status === 'failed').map(item => `图搜失败 · ${item.douyin_title} ${item.error_msg ?? ''}`),
+    ...displayCopyItems.filter(row => row.status === 'unverified' || row.status === 'under_review')
+      .map(row => `${row.shop_name || row.shop_id} · ${row.source_id} · ${row.status === 'under_review' ? '审核中' : monitor?.next ? '监测中' : '复制待核实'}`),
+    ...publications.filter(row => row.status === 'unverified' || row.status === 'submitted').map(row => `上架待核验 · ${row.draft_id}`),
+    ...childJobs.filter(child => child.job.error_msg).map(child => `${shopLabel(child.job.target_shop_id)} · ${child.job.error_msg}`),
+    ...(report?.warnings ?? copyWarnings).filter(warning => !displayCopyItems.some(row =>
+      row.status !== 'draft' && warning.startsWith(`1688 商品 ${row.source_id}`))),
+  ];
+  const supplierIds = new Set([...batches.map(batch => batch.supplier_shop_id), ...displayCopyItems.map(row => row.shop_id)]);
+  const supplierRows = Array.from(supplierIds, supplierId => {
+    const copies = displayCopyItems.filter(row => row.shop_id === supplierId);
+    const supplierBatches = batches.filter(batch => batch.supplier_shop_id === supplierId);
+    const results = publications.filter(row => supplierBatches.some(batch => batch.batch_id === row.batch_id));
+    const meta = shopMetaMap.get(supplierId);
+    const name = meta?.name || copies.find(row => row.shop_name)?.shop_name ||
+      (supplierBatches.length && parseBatchScopeInfo(supplierBatches[0], data).shopName) || supplierId || '未记录供货商';
+    const drafts = supplierBatches.reduce((total, batch) => total + batch.draft_success_count, 0);
+    const copied = Math.max(drafts, copies.filter(row => row.status === 'draft').length) + copies.filter(row => row.status === 'off_shelf').length;
+    const confirmed = results.filter(row => row.status === 'published').length;
+    const failed = copies.filter(row => ['failed', 'audit_rejected'].includes(row.status)).length +
+      results.filter(row => row.status === 'failed').length;
+    const waiting = copies.filter(row => ['unverified', 'under_review'].includes(row.status)).length +
+      results.filter(row => ['submitted', 'unverified'].includes(row.status)).length;
+    const unknown = !copies.length && supplierBatches.some(batch => batch.draft_failed_count);
+    return `<tr><th scope="row">${shopLink(meta?.url, name)}</th>
+      <td data-label="复制成功">${copied}</td><td data-label="上架成功">${results.length ? confirmed : '—'}</td>
+      <td data-label="失败">${failed || (unknown ? '—' : 0)}</td><td data-label="待核实">${waiting || (unknown ? '—' : 0)}</td></tr>`;
+  });
+  const copyTotal = childJobs.length ? childJobs.reduce((sum, child) => sum + childCopyTotal(child), 0)
+    : knownCopyCount ? Math.max(Number(draftCount), displayCopyItems.filter(row => row.status === 'draft').length) + offShelfCount : '—';
+  const publishTotal = childJobs.length ? childJobs.reduce((sum, child) => sum + (child.publish_report?.counts.published ?? 0), 0)
+    : data.publish_report?.counts.published ?? (publications.length ? publications.filter(row => row.status === 'published').length : '—');
 
   return page(title, `
-    <nav aria-label="所在位置"><a class="back-link" href="/dashboard">返回任务列表</a></nav>
+    <nav aria-label="所在位置"><a class="back-link" href="/dashboard">返回任务列表</a>${parentJob ? ` · <a class="back-link" href="${detailUrl(parentJob.job_id)}">返回选品母任务</a>` : ''}</nav>
     <div class="page-heading">
-      <div class="d-flex gap-3 align-items-center flex-wrap"><h1>${e(title)}</h1><span data-auto-refresh="status" role="status">${badge(job.status)}</span></div>
+      <div class="d-flex gap-3 align-items-center flex-wrap"><h1>${e(title)}</h1><span data-auto-refresh="status" role="status">${badge(job.status, job.copy_monitoring)}${outcomeBadge}</span></div>
       <div class="d-flex gap-2 flex-wrap align-items-center">
         <span class="mode">${environmentLabels[options.executionMode ?? (options.mock ? 'mock' : 'live')]}</span>
         <a class="btn btn-outline-secondary" href="${link}">刷新状态</a>
@@ -1035,19 +1619,23 @@ export function detailPage(data: Detail, options: {
     <section class="panel detail-summary" aria-label="任务概况" data-auto-refresh="summary">
       ${alert(options.error)}
       <dl class="metadata">
-        <div><dt>来源</dt><dd>${job.source === 'integration' ? '外部入口' : '看板'}</dd></div>
+        ${job.target_shop_id ? `<div><dt>目标店铺</dt><dd>${e(shopLabel(job.target_shop_id))}</dd></div>` : ''}
+        ${job.fanout_config ? `<div><dt>分发目标店铺</dt><dd>${e(job.fanout_config.target_shop_ids.map(id => options.shopNames?.get(id) ?? id).join('、'))}</dd></div>
+          <div><dt>分店上架策略</dt><dd>${e(publishPolicyLabels[job.fanout_config.publish_policy])}</dd></div>` : ''}
         ${job.publish_policy ? `<div><dt>上架策略</dt><dd>${e(publishPolicyLabels[job.publish_policy])}</dd></div>` : ''}
         <div><dt>最近更新</dt><dd>${time(job.updated_at)}</dd></div>
-        <div><dt>首轮筛选 / 目标</dt><dd class="num">${e(firstRoundCount)}${targetLimit !== undefined ? ' / ' + e(targetLimit) : ''}</dd></div>
-        <div><dt>实际草稿</dt><dd class="num">${knownCopyCount ? e(draftCount) : '—'}</dd></div>
-        <div><dt>已复制为下架商品</dt><dd class="num">${e(copy.copy_off_shelf_count ?? '—')}</dd></div>
-        <div><dt>复制失败</dt><dd class="num">${e(copy.copy_failed_count ?? '—')}</dd></div>
+      </dl>
+      <dl class="result-metrics">
+        <div><dt>候选商品</dt><dd>${items.length}</dd></div>
+        <div><dt>匹配货源</dt><dd>${items.filter(item => item.sourcing_status === 'matched').length}</dd></div>
+        <div><dt>复制成功</dt><dd>${copyTotal}</dd></div>
+        <div><dt>上架成功</dt><dd>${publishTotal}</dd></div>
       </dl>
       <ol class="workflow" aria-label="执行流程">${workflowItems}</ol>
-      ${discoveryNotice ? `<div class="discovery-note" role="status">${e(discoveryNotice)}</div>` : ''}
+      ${activeWorkflow && discoveryNotice ? `<div class="discovery-note" role="status">${e(discoveryNotice)}</div>` : ''}
       ${reason ? `<div class="alert ${job.status === 'failed' ? 'alert-danger' : 'alert-warning'}" role="status">${e(reason)}${pauseMeta}${pauseShot}</div>` : ''}
       ${driftAlert}
-      ${copyWarnings.length ? `<div class="alert alert-warning" role="status"><strong>需人工留意</strong><ul class="mb-0 mt-1">${copyWarnings.map(w => `<li>${e(w)}</li>`).join('')}</ul></div>` : ''}
+      ${progressPanel}
       ${job.status === 'awaiting_publish_confirm' && options.mock ? '<p class="text-body-secondary">模拟审批没有实际草稿商品。</p>' : ''}
       ${job.status === 'awaiting_publish_confirm' && !options.publishEnabled ? '<p class="text-body-secondary">本环境仅保留草稿。</p>' : ''}
       ${!options.canAct && (actionableStatuses.has(job.status) || data.failure_id !== undefined) ? `<p class="text-body-secondary mb-2">${job.source === 'integration'
@@ -1058,43 +1646,70 @@ export function detailPage(data: Detail, options: {
       ${continuationForm ? `<div class="mt-3">${continuationForm}</div>` : ''}
       ${options.canOpen1688 && options.sourcingBrowserOpened ? '<p role="status">已在 Worker 使用的 Chrome 中打开 1688。请在 Worker 所在电脑的这个 Chrome 窗口登录或完成验证。</p>' : ''}
       ${actions || sourcingBrowser ? `<div class="actions">${actions}${sourcingBrowser}</div>` : ''}
-      <details class="parameters"><summary>执行参数</summary>
-        ${job.pipeline.map(step => `<h3>${e(stageName(step.module))}</h3><pre>${e(JSON.stringify(step.params, null, 2))}</pre>`).join('')}
-      </details>
+      ${showDiscovery ? discoveryHtml : ''}
     </section>
-    ${discoveryPanel(data)}
     <div class="detail-records" data-auto-refresh="records">
-    <nav class="record-links" aria-label="任务详情目录">
-      ${report ? '<a href="#draft-report-title">草稿汇总</a>' : ''}
-      ${itemRows.length ? '<a href="#products-title">候选商品</a>' : ''}
-      ${evidenceItems ? '<a href="#evidence-title">链接与截图</a>' : ''}
-      ${copyRows.length ? '<a href="#copy-title">复制回执</a>' : ''}
-      ${batchRows.length ? '<a href="#batch-title">铺货批次</a>' : ''}
-      ${data.publish_report ? '<a href="#publish-report-title">上架结果</a>' : ''}
-      <a href="#logs-title">阶段记录</a>
-    </nav>
-    ${report ? `<section class="panel" aria-labelledby="draft-report-title"><h2 class="section-title" id="draft-report-title">草稿汇总报告</h2>
+      ${warnings.length ? `<section class="panel p-3"><h2>异常与待核实事项</h2><ul class="mb-0">${warnings.map(warning => `<li>${e(warning)}</li>`).join('')}</ul></section>` : ''}
+      ${failureSummaryPanel}
+      ${childRows.length ? `<section class="panel shop-results" aria-labelledby="children-title"><h2 class="section-title" id="children-title">分店铺货子任务</h2>
+        ${table('分店铺货子任务', ['目标店铺', '状态', '当前阶段', '复制成功', '核验上架', '说明'], childRows)}</section>` : ''}
+      <section class="panel product-list" aria-labelledby="products-title" data-page-size="${pageSize}">
+        <div class="panel-header"><h2 id="products-title">商品明细 (${itemRows.length})</h2>
+        ${itemRows.length ? `<div class="product-filters">
+          <input class="form-control" type="search" id="product-search" aria-label="搜索商品、供货商或 ID" placeholder="商品、供货商或 ID">
+          <select class="form-select" id="product-status" aria-label="筛选商品状态"><option value="">全部状态</option>${Array.from(statuses, state => `<option>${e(state)}</option>`).join('')}</select>
+        </div>` : ''}</div>
+        ${itemRows.length ? `${table('候选商品与 1688 货源', ['抖音商品', '供货商', '货源价', '抖音售价', '预估毛利', '当前结果', '操作'], itemRows)}
+        <p id="no-products" class="empty" role="status" hidden>没有符合条件的商品，请调整搜索词或状态。</p>
+        <nav class="product-pages" aria-label="商品分页" data-page="1"${itemRows.length <= pageSize ? ' hidden' : ''}>
+          <button id="products-prev" type="button" class="btn btn-outline-secondary btn-sm" disabled>上一页</button>
+          <span role="status">第 1 / ${Math.ceil(itemRows.length / pageSize)} 页 · 共 ${itemRows.length} 件</span>
+          <button id="products-next" type="button" class="btn btn-outline-secondary btn-sm">下一页</button>
+        </nav>` : '<p class="empty mb-0">暂无候选商品。</p>'}
+      </section>
+      ${knownCopyCount || copyWarnings.length || data.publish_report ? `<section class="panel shop-results" aria-labelledby="results-title">
+      <h2 class="section-title" id="results-title">铺货结果</h2>
+      ${supplierRows.length ? table('供货商铺货结果', ['供货商', '复制成功', '上架成功', '失败', '待核实'], supplierRows) : ''}
+      <details class="record-group" data-record-key="distribution"><summary>查看铺货明细与原始报告</summary>
+      ${batchRows.length ? `<section aria-labelledby="batch-title"><h3 id="batch-title">草稿与上架批次</h3>
+        ${table('草稿与上架批次', ['铺货批次', '目标店铺', '供货店铺', '状态', '草稿商品', '已授权商品', '核验上架'], batchRows)}</section>` : ''}
+      ${knownCopyCount || copyWarnings.length ? `<h3>${progressPanel ? '复制进度清单' : '逐商品复制结果报告'} (${copyRows.length})</h3>
+      <dl class="metadata">
+        <div><dt>首轮筛选 / 目标</dt><dd class="num">${e(firstRoundCount)}${targetLimit !== undefined ? ' / ' + e(targetLimit) : ''}</dd></div>
+        <div><dt>实际草稿</dt><dd class="num">${knownCopyCount ? e(draftCount) : '—'}</dd></div>
+        <div><dt>已复制为下架商品</dt><dd class="num">${knownCopyCount ? e(offShelfCount) : '—'}</dd></div>
+        <div><dt>审核驳回</dt><dd class="num">${knownCopyCount ? e(auditRejectedCount) : '—'}</dd></div>
+        <div><dt>审核中</dt><dd class="num">${knownCopyCount ? e(underReviewCount) : '—'}</dd></div>
+        <div><dt>待核实</dt><dd class="num">${knownCopyCount ? e(unverifiedCount) : '—'}</dd></div>
+        <div><dt>复制失败</dt><dd class="num">${knownCopyCount ? e(failedCopyCount) : '—'}</dd></div>
+      </dl>
+      ${copyQuickLinks}
+      ${copyWarnings.length ? `<ul>${copyWarnings.map(warning => `<li>${e(warning)}</li>`).join('')}</ul>` : ''}
+      ${copyRows.length ? table('逐商品复制结果报告', ['1688 商品 ID', '供货店铺', '复制结果', '实际位置', '抖店商品 ID', '说明'], copyRows) : ''}
+      ` : ''}
+    ${report ? `<details class="panel record-group" data-record-key="draft"><summary id="draft-report-title">草稿汇总报告</summary>
       <dl class="metadata">
         <div><dt>供货店铺</dt><dd>${e(report.shop_names.join('、') || '—')}</dd></div>
         <div><dt>草稿数</dt><dd class="num">${e(report.draft_success_count)}</dd></div>
         <div><dt>未入草稿箱</dt><dd class="num">${e(report.draft_failed_count)}</dd></div>
+        ${typeof report.copy_audit_rejected_count === 'number' ? `<div><dt>审核驳回</dt><dd class="num">${e(report.copy_audit_rejected_count)}</dd></div>` : ''}
+        ${typeof report.copy_under_review_count === 'number' ? `<div><dt>审核中</dt><dd class="num">${e(report.copy_under_review_count)}</dd></div>` : ''}
+        ${typeof report.copy_unverified_count === 'number' ? `<div><dt>待核实</dt><dd class="num">${e(report.copy_unverified_count)}</dd></div>` : ''}
+        ${typeof report.copy_failed_count === 'number' ? `<div><dt>复制失败</dt><dd class="num">${e(report.copy_failed_count)}</dd></div>` : ''}
         <div><dt>价格带</dt><dd class="num">${e(report.price_range)}</dd></div>
         <div><dt>平均预估毛利率</dt><dd class="num">${report.shop_count ? e(report.avg_margin_pct) + '%' : '—'}</dd></div>
       </dl>
       ${report.warnings.length ? `<ul class="mb-0">${report.warnings.map(warning => `<li>${e(warning)}</li>`).join('')}</ul>` : ''}
-    </section>` : ''}
-    ${itemRows.length ? `<section class="panel" aria-labelledby="products-title"><h2 class="section-title" id="products-title">候选商品与 1688 货源</h2>
-      ${table('候选商品与 1688 货源', ['抖音商品', '销量', '抖音售价', '1688 货源', '预估毛利', '筛选结果'], itemRows)}</section>` : ''}
-    ${evidenceItems ? `<section class="panel" aria-labelledby="evidence-title"><h2 class="section-title" id="evidence-title">商品链接与截图</h2>
-      ${evidenceItems}</section>` : ''}
-    ${copyRows.length ? `<section class="panel" aria-labelledby="copy-title"><h2 class="section-title" id="copy-title">逐商品复制回执</h2>
-      ${table('逐商品复制回执', ['1688 商品 ID', '复制结果', '抖店商品 ID', '说明'], copyRows)}</section>` : ''}
-    ${batchRows.length ? `<section class="panel" aria-labelledby="batch-title"><h2 class="section-title" id="batch-title">草稿与上架批次</h2>
-      ${table('草稿与上架批次', ['铺货批次', '目标店铺', '供货店铺', '状态', '草稿商品', '已授权商品', '核验上架'], batchRows)}</section>` : ''}
-    ${publishReportPanel(data)}
-    <section class="panel" aria-labelledby="logs-title"><h2 class="section-title" id="logs-title">阶段记录</h2>
-      ${stageRows.length ? table('阶段记录', ['阶段', '状态', '时间', '执行用时', '设备等待', '记录'], stageRows)
-        : '<p class="empty mb-0">任务启动后会在这里记录阶段结果与用时。</p>'}
-    </section>
+    </details>` : ''}
+    ${data.publish_report ? `<details class="panel record-group" data-record-key="publish"><summary>上架结果报告</summary>${publishReportPanel(data)}</details>` : ''}
+    </details></section>` : ''}
+    <details class="panel record-group" data-record-key="history"><summary id="logs-title">执行记录 (${steps.length})</summary>
+      ${stageHistory || '<p class="empty mb-0">任务启动后会在这里记录阶段结果与用时。</p>'}
+    ${!showDiscovery && discoveryHtml ? `<details class="panel record-group" data-record-key="discovery"><summary>选品记录</summary>${discoveryNotice ? `<p>${e(discoveryNotice)}</p>` : ''}${discoveryHtml}</details>` : ''}
+    </details>
+    <details class="panel record-group" data-record-key="parameters"><summary>执行参数</summary>
+      <p>来源 · ${job.source === 'integration' ? '外部入口' : '看板'} · 首轮筛选 / 目标 ${e(firstRoundCount)} / ${e(targetLimit ?? '—')}</p>
+      ${job.pipeline.map(step => `<h3>${e(stageName(step.module))}</h3><pre>${e(JSON.stringify(step.params, null, 2))}</pre>`).join('')}
+    </details>
     </div>`);
 }

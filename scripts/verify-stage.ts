@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { execFile } from 'node:child_process';
 import { calculateFloorPrice } from '../src/domain/floor-price.js';
+import { matchedDraftResult } from '../src/domain/offer-copy.js';
 import { normalizeNewStep } from '../src/domain/pipeline.js';
 import { is1688OfferId, parse1688ShopId } from '../src/domain/sourcing-1688.js';
 import { DeviceRunner } from '../src/runner/device-runner.js';
@@ -11,7 +12,7 @@ import { createPipelineStageExecutor } from '../src/runner/real-stage-executor.j
 import { TaskStore } from '../src/store/task-store.js';
 import type { StageName } from '../src/types.js';
 import { acceptanceRoot, required } from './acceptance-env.js';
-import { resolveAdbDeviceId } from './stack.js';
+import { resolveAdbDeviceId } from './worker.js';
 import { fixtureAdapters, sample, stages, type StageFixture } from './stage-fixture.js';
 
 const usage = 'pnpm test:stage <M1|M2|M3|M4|M5a|M5b> [--fixture file.json] [--live] [--env .env.test] [--approve-publish] [--resume run-id] [--draft-receipt file.json]';
@@ -74,6 +75,18 @@ async function seed(store: TaskStore, stage: StageName, fixture: StageFixture, i
       !['miaoshou', 'doudian'].includes(batch.erp) || !uniqueIds(batch.draft_ids) ||
       batch.draft_ids.length < 1 || batch.draft_ids.length > 30) throw new Error('需要真实对应的 1688 店铺、ERP 和去重后的草稿 ID');
   store.upsertSupplierShop({ shop_id: shop.id, shop_url: shop.url, last_job_id: jobId });
+  // Reconstruct the same source-to-target checkpoint that M5a records before approval.
+  if (batch.target_shop_id !== undefined || batch.items !== undefined) {
+    if (batch.erp !== 'doudian' || typeof batch.target_shop_id !== 'string' || !Array.isArray(batch.items)) {
+      throw new Error('按商品复制的验收批次需要目标店铺和逐件回执');
+    }
+    const sourceIds = batch.items.map(item => item?.source_id);
+    const receipt = matchedDraftResult(batch.target_shop_id, sourceIds, batch.items);
+    if (!receipt || receipt.draft_ids.length !== batch.draft_ids.length ||
+        !batch.draft_ids.every(id => receipt.draft_ids.includes(id))) throw new Error('验收批次商品与复制回执不一致');
+    store.beginMatchedDraft(jobId, shop.id, batch.target_shop_id, sourceIds);
+    store.finishDraft(jobId, shop.id, receipt);
+  }
   store.createPublishBatch({ batch_id: 'acceptance-batch', job_id: jobId, supplier_shop_id: shop.id,
     draft_success_count: batch.draft_ids.length, draft_failed_count: 0, report_json: batch });
   store.updateJobStatus(jobId, 'awaiting_publish_confirm', { current_step: 1 });

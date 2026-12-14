@@ -1,4 +1,5 @@
 import { build1688CandidatePool, is1688OfferId, selectOptimal1688Supplier, type Alibaba1688ShopCandidate } from '../domain/sourcing-1688.js';
+import { effectiveCopyMode, effectiveMinMargin } from '../domain/pipeline.js';
 import type { TaskStore } from '../store/task-store.js';
 import type { CandidateItemRecord, StageRunRequest } from '../types.js';
 import type { StageExecutionContext } from './device-runner.js';
@@ -36,10 +37,15 @@ export function persistSourcingCandidates(
     throw new Error('1688 图搜返回了货源，但未核验到商品链接，无法按商品复制。');
   }
   const pool = build1688CandidatePool(eligible, { requireDropshipping: true, useMatchedOffers, limit: 8 });
-  const minMargin = Number(store.getJob(item.job_id)?.pipeline.find(s => s.module === 'M4_Enrich')?.params.min_margin ?? 0.35);
+  const job = store.getJob(item.job_id);
+  const minMargin = effectiveMinMargin(job);
+  const copyMode = effectiveCopyMode(job) ?? (useMatchedOffers ? 'matched_offers' : 'shop_top_offers');
+  const isShopProcessed = job?.fanout_config
+    ? () => false
+    : (shopId: string) => store.isShopAlreadyPublishedOrDrafted(shopId, job?.target_shop_id, copyMode);
   const best = selectOptimal1688Supplier(pool, {
     douyinPrice: item.douyin_price, minMargin,
-    isShopProcessed: shopId => store.isShopAlreadyPublishedOrDrafted(shopId),
+    isShopProcessed,
   });
   store.recordItemSourcingResult(item.item_id, best ? {
     status: 'matched', price: best.unitPrice ?? null, offerId: best.offerId, candidates: pool,

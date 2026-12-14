@@ -1,4 +1,5 @@
 import type { MobileAutomationAdapter, WebAutomationAdapter } from '../src/runner/stage-adapters.js';
+import type { OfferCopyReceipt } from '../src/domain/offer-copy.js';
 import type { StageName } from '../src/types.js';
 
 export const stages = {
@@ -10,7 +11,7 @@ export interface StageFixture {
   params?: Record<string, unknown>;
   item?: { title: string; price: number; sales: number; image?: string; pdd_floor?: number; source_cost?: number; margin?: number; offer_id?: string };
   shop?: { id: string; url: string };
-  batch?: { erp: 'miaoshou' | 'doudian'; draft_ids: string[] };
+  batch?: { erp: 'miaoshou' | 'doudian'; draft_ids: string[]; target_shop_id?: string; items?: OfferCopyReceipt[] };
   pdd?: Awaited<ReturnType<MobileAutomationAdapter['searchPddByImage']>>;
   suppliers?: Awaited<ReturnType<WebAutomationAdapter['search1688ByImage']>>;
 }

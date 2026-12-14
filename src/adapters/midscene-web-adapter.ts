@@ -5,14 +5,17 @@ import { chromium } from 'playwright';
 import type { Browser, BrowserContext, Locator, Page } from 'playwright';
 import { build1688ShopOfferListUrl, extract1688ShopOfferIds, is1688OfferId, parse1688SearchOffer, parse1688ShopId, type Alibaba1688ShopCandidate, type Raw1688SearchOffer } from '../domain/sourcing-1688.js';
 import { MatchedDraftPreSubmitConflictError, type OfferCopyReceipt } from '../domain/offer-copy.js';
-import { copyCjdzOffers } from './cjdz-copy.js';
+import { checkCjdzCopyStatus, classifyDoudianAllProductsRow, copyCjdzOffers } from './cjdz-copy.js';
 import { AdaptiveConcurrencyController } from './adaptive-throttle.js';
-import { CaptchaDetectedError } from '../runner/stage-adapters.js';
+import { CaptchaDetectedError, StageCancelledError } from '../runner/stage-adapters.js';
 import type { DraftShopResult, PublishInput, WebAutomationAdapter } from '../runner/stage-adapters.js';
 import type { StageName } from '../types.js';
 import { writeItemEvidence } from '../store/item-evidence.js';
-import { detect1688InlineGate, detectCjdzSilentLogout, detectErpInlineGate, erpLoginGate, evaluateBrowserAuthCookies, type BrowserAuthSite, type BrowserAuthStatus, type CjdzSessionSignal } from '../domain/browser-auth.js';
-import { resolveDoudianConfig } from '../domain/erp-config.js';
+import { detect1688InlineGate, detectCjdzSilentLogout, detectErpInlineGate, erpLoginGate, evaluateBrowserAuthCookies, type BrowserAuthSite, type BrowserAuthStatus, type CjdzSessionSignal, type ShopBrowserAuthStatus } from '../domain/browser-auth.js';
+import { resolveDoudianConfig, type DoudianConfig } from '../domain/erp-config.js';
+import { sourcingResourceKey, stageResourceKey } from '../domain/stage-device.js';
+import { assertShopAllowedForEnvironment, isLoopbackCdpUrl, normalizeCdpUrl, resolveDoudianConfigForShop, type SyncedShopIdentity, type TargetShopConfig, type TargetShopStore } from '../domain/target-shops.js';
+import type { ShopChromeManager } from './shop-chrome-manager.js';
 import { hammingDistanceHex64, prepareSourcingImage } from './sourcing-image-prep.js';
 
 function requireEnv(key: string): string {
@@ -28,11 +31,47 @@ export function parseSelectedCount(text: string): number | null {
   return match ? Number(match[1]) : null;
 }
 
+function parseCjdzUserInfoIdentity(raw: string | null | undefined): { shopId?: string; cjdzName?: string } {
+  if (typeof raw !== 'string' || !raw.trim()) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const root = parsed as Record<string, unknown>;
+    const nested = root.userInfo;
+    const info = nested && typeof nested === 'object' && !Array.isArray(nested)
+      ? nested as Record<string, unknown>
+      : root;
+    const rawShopId = info.shopId ?? root.shopId;
+    const shopId = typeof rawShopId === 'string' && rawShopId.trim()
+      ? rawShopId.trim()
+      : typeof rawShopId === 'number' && Number.isFinite(rawShopId)
+        ? String(rawShopId)
+        : undefined;
+    const rawName = info.shopName ?? root.shopName ?? info.nick ?? info.loginName;
+    const cjdzName = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : undefined;
+    return { ...(shopId && { shopId }), ...(cjdzName && { cjdzName }) };
+  } catch {
+    return {};
+  }
+}
+
+async function probeCdpReachable(cdpUrl: string): Promise<boolean> {
+  try {
+    const res = await fetch(`${cdpUrl}/json/version`, { signal: AbortSignal.timeout(800) });
+    if (!res.ok) return false;
+    const body = await res.json() as { webSocketDebuggerUrl?: unknown };
+    return typeof body?.webSocketDebuggerUrl === 'string' && body.webSocketDebuggerUrl.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 type Erp = 'miaoshou' | 'doudian';
 
 interface BrowserSession {
   page: Page;
   agent?: PlaywrightAgent;
+  cdpUrl?: string;
   detailPages?: Page[];
   detailResults?: Map<string, SourcingCandidate | null>;
   detailOffers?: SourcingOffer[];
@@ -86,7 +125,14 @@ function sourcingGate(url: URL): string | undefined {
 const MAX_ERP_LIST_PAGES = 20;
 
 async function readRowIds(rows: Locator, attribute: string): Promise<string[]> {
-  const ids = await rows.evaluateAll((elements, attr) => elements.map((element) => element.getAttribute(attr)), attribute);
+  const ids = await rows.evaluateAll((elements, attr) => elements.map((element) => {
+    const raw = element.getAttribute(attr)?.trim();
+    if (raw && !/^\d{1,5}$/.test(raw)) return raw;
+    // Doudian's /ffa/g/draft table sets data-row-key to the 1-based row index; the product ID is in "ID:<digits>".
+    const text = typeof element.textContent === 'string' ? element.textContent : '';
+    const matched = text.match(/\bID\s*[:：]\s*(\d{6,})\b/i)?.[1];
+    return matched ?? raw ?? null;
+  }), attribute);
   if (ids.some((id) => !id?.trim()) || new Set(ids).size !== ids.length) {
     throw new Error('ERP 商品行包含空白或重复的标识');
   }
@@ -143,6 +189,48 @@ async function advanceDoudianNextPage(page: Page, rows: Locator, idAttribute: st
   return null;
 }
 
+async function readRowIdTexts(rows: Locator, attribute: string): Promise<Map<string, string>> {
+  const entries = await rows.evaluateAll((elements, attr) => elements.map((element) => {
+    const raw = element.getAttribute(attr)?.trim();
+    const text = element instanceof HTMLElement ? (element.innerText || element.textContent || '') : (element.textContent ?? '');
+    const id = raw && !/^\d{1,5}$/.test(raw)
+      ? raw
+      : (text.match(/\bID\s*[:：]\s*(\d{6,})\b/i)?.[1] ?? raw ?? '');
+    return [id, text] as const;
+  }), attribute);
+  const result = new Map<string, string>();
+  for (const [id, text] of entries) {
+    if (id.trim()) result.set(id, text);
+  }
+  return result;
+}
+
+async function doudianProductFilter(page: Page, targetIds: readonly string[]) {
+  if (!targetIds.length || !targetIds.every(id => /^\d{6,}$/.test(id))) return;
+  const buffer = page.locator('tbody tr[class*="bufferTr"]');
+  if (typeof buffer?.count !== 'function' || !await buffer.count()) return;
+  const field = page.locator('input[placeholder*="商品ID"][placeholder*="逗号"]');
+  if (!await field.isVisible()) return;
+  const groups: string[][] = [];
+  for (let start = 0; start < targetIds.length; start += 5) groups.push(targetIds.slice(start, start + 5));
+  return { field, groups };
+}
+
+async function queryDoudianProducts(
+  page: Page, field: Locator, rows: Locator, idAttribute: string, ids: string[],
+): Promise<string[]> {
+  await field.fill(ids.join(','), { timeout: 5_000 });
+  await field.press('Enter', { timeout: 5_000 });
+  let found: string[] = [];
+  for (let attempt = 0; attempt < 30; attempt++) {
+    await page.waitForTimeout(200);
+    const current = await readRowIds(rows, idAttribute);
+    found = current.filter(id => ids.includes(id));
+    if (current.length === ids.length && found.length === ids.length) return current;
+  }
+  return found.length === ids.length ? [] : found;
+}
+
 async function scanDoudianRowIds(
   page: Page,
   rows: Locator,
@@ -152,6 +240,15 @@ async function scanDoudianRowIds(
   let pageIds = await readRowIds(rows, idAttribute);
   const found = new Set(pageIds);
   const missing = () => targetIds.some(id => !found.has(id));
+  if (missing()) {
+    const filter = await doudianProductFilter(page, targetIds.filter(id => !found.has(id)));
+    if (filter) {
+      for (const group of filter.groups) {
+        for (const id of await queryDoudianProducts(page, filter.field, rows, idAttribute, group)) found.add(id);
+      }
+      return found;
+    }
+  }
   if (!missing() || !await hasEnabledDoudianNextPage(page)) return found;
   const expanded = await tryExpandDoudianPageSize(page, rows, idAttribute, pageIds);
   if (expanded !== pageIds) {
@@ -164,6 +261,31 @@ async function scanDoudianRowIds(
     if (!nextIds) break;
     pageIds = nextIds;
     for (const id of pageIds) found.add(id);
+  }
+  return found;
+}
+
+async function scanDoudianRowTexts(
+  page: Page,
+  rows: Locator,
+  idAttribute: string,
+  targetIds: readonly string[],
+): Promise<Map<string, string>> {
+  const found = new Map(await readRowIdTexts(rows, idAttribute));
+  let pageIds = [...found.keys()];
+  const missing = () => targetIds.some(id => !found.has(id));
+  if (!missing() || !await hasEnabledDoudianNextPage(page)) return found;
+  const expanded = await tryExpandDoudianPageSize(page, rows, idAttribute, pageIds);
+  if (expanded !== pageIds) {
+    pageIds = expanded;
+    for (const [id, text] of await readRowIdTexts(rows, idAttribute)) found.set(id, text);
+    if (!missing()) return found;
+  }
+  for (let pageNo = 1; pageNo < MAX_ERP_LIST_PAGES && missing(); pageNo += 1) {
+    const nextIds = await advanceDoudianNextPage(page, rows, idAttribute, pageIds);
+    if (!nextIds) break;
+    pageIds = nextIds;
+    for (const [id, text] of await readRowIdTexts(rows, idAttribute)) found.set(id, text);
   }
   return found;
 }
@@ -236,8 +358,8 @@ export async function selectExactRows(
 }
 
 export class MidsceneWebAdapter implements WebAutomationAdapter {
-  private browser: Browser | undefined;
-  private connecting?: Promise<Browser>;
+  private readonly browsers = new Map<string, Browser>();
+  private readonly connecting = new Map<string, Promise<Browser>>();
   private sourcingLoginPage?: Page;
   private readonly pausedPages = new Map<string, BrowserSession>();
   private readonly sourcingCaches = new Map<string, SourcingCache>();
@@ -250,22 +372,59 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
 
   constructor(
     private readonly dataDir = path.resolve(process.cwd(), 'data/captures'),
-    private readonly options: { verifyTestShop?: boolean; recordEvidence?: boolean; captureDiagnostics?: boolean } = {},
+    private readonly options: {
+      verifyTestShop?: boolean;
+      recordEvidence?: boolean;
+      captureDiagnostics?: boolean;
+      shopStore?: TargetShopStore;
+      chromeManager?: ShopChromeManager;
+    } = {},
   ) {}
 
+  private normalizeCdp(raw: string): string {
+    return isLoopbackCdpUrl(raw) ? normalizeCdpUrl(raw) : raw.trim();
+  }
+
+  private get browser(): Browser | undefined {
+    return this.browsers.get(this.normalizeCdp(process.env.CHROME_CDP_URL?.trim() || 'http://127.0.0.1:9222'));
+  }
+
+  private set browser(value: Browser | undefined) {
+    const defaultCdp = this.normalizeCdp(process.env.CHROME_CDP_URL?.trim() || 'http://127.0.0.1:9222');
+    if (value) this.browsers.set(defaultCdp, value);
+    else this.browsers.delete(defaultCdp);
+  }
+
   async disconnect(): Promise<void> {
-    // Playwright disconnects from the external Chrome without terminating it.
-    await this.browser?.close();
-    this.browser = undefined;
+    // Playwright disconnects from external Chrome instances without terminating them.
+    const browsers = [...this.browsers.values()];
+    this.browsers.clear();
+    this.connecting.clear();
+    await Promise.allSettled(browsers.map(browser => browser.close()));
     this.clearBrowserState();
   }
 
-  private clearBrowserState(): void {
-    this.sourcingLoginPage = undefined;
-    this.pausedPages.clear();
-    this.sourcingCaches.clear();
-    this.throttleOwner = undefined;
-    this.detailThrottle.resume();
+  private clearBrowserState(cdpUrl?: string): void {
+    if (!cdpUrl) {
+      this.sourcingLoginPage = undefined;
+      this.pausedPages.clear();
+      this.sourcingCaches.clear();
+      this.throttleOwner = undefined;
+      this.detailThrottle.resume();
+      return;
+    }
+    const defaultCdp = this.normalizeCdp(process.env.CHROME_CDP_URL?.trim() || 'http://127.0.0.1:9222');
+    if (cdpUrl === defaultCdp) {
+      this.sourcingLoginPage = undefined;
+      this.sourcingCaches.clear();
+      this.throttleOwner = undefined;
+      this.detailThrottle.resume();
+    }
+    for (const [key, session] of this.pausedPages) {
+      if ((session.cdpUrl ?? defaultCdp) === cdpUrl) {
+        this.pausedPages.delete(key);
+      }
+    }
   }
 
   clearSourcingCache(jobId: string): void {
@@ -315,24 +474,47 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
     return ![...this.pausedPages.keys()].some(key => JSON.parse(key)[2] !== null);
   }
 
-  private async browserContext(): Promise<BrowserContext> {
-    if (!this.browser?.isConnected()) {
-      this.connecting ??= chromium.connectOverCDP(requireEnv('CHROME_CDP_URL'), { timeout: 15_000, noDefaults: true })
-        .then(browser => {
-          browser.once('disconnected', () => {
-            if (this.browser === browser) this.clearBrowserState();
-          });
-          return browser;
-        })
-        .finally(() => { this.connecting = undefined; });
-      this.browser = await this.connecting;
+  private async browserContext(cdpUrl?: string, shop?: TargetShopConfig): Promise<BrowserContext> {
+    if (!cdpUrl && !shop) {
+      const existingDefault = this.browser;
+      if (existingDefault?.isConnected()) {
+        const ctx = existingDefault.contexts()[0];
+        if (!ctx) throw new Error('持久化 Chrome 没有可用的浏览器上下文');
+        return ctx;
+      }
     }
-    const context = this.browser.contexts()[0];
+    const targetCdp = this.normalizeCdp(cdpUrl?.trim() || requireEnv('CHROME_CDP_URL'));
+    if (shop && this.options.chromeManager) {
+      await this.options.chromeManager.ensureShopChromeRunning(shop);
+    }
+    let browser = this.browsers.get(targetCdp);
+    if (!browser?.isConnected()) {
+      let pending = this.connecting.get(targetCdp);
+      if (!pending) {
+        pending = chromium.connectOverCDP(targetCdp, { timeout: 15_000, noDefaults: true })
+          .then(connected => {
+            connected.once('disconnected', () => {
+              if (this.browsers.get(targetCdp) === connected) {
+                this.browsers.delete(targetCdp);
+                this.clearBrowserState(targetCdp);
+              }
+            });
+            return connected;
+          })
+          .finally(() => {
+            this.connecting.delete(targetCdp);
+          });
+        this.connecting.set(targetCdp, pending);
+      }
+      browser = await pending;
+      this.browsers.set(targetCdp, browser);
+    }
+    const context = browser.contexts()[0];
     if (!context) throw new Error('持久化 Chrome 没有可用的浏览器上下文');
     return context;
   }
 
-  private async readCjdzSessionSignal(page: Page, timeoutMs: number): Promise<CjdzSessionSignal | undefined> {
+  private async readCjdzSessionSignal(page: Page, timeoutMs: number, shopSelector = resolveDoudianConfig().targetShopSelector): Promise<CjdzSessionSignal | undefined> {
     const evaluate = (page as Page & { evaluate?: Page['evaluate'] }).evaluate;
     if (typeof evaluate !== 'function') return undefined;
     const evaluateSignal = evaluate as unknown as (
@@ -348,18 +530,18 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
         headerRightHidden: Boolean(header && style && (style.display === 'none' || style.visibility === 'hidden')),
         shopNameVisible: Boolean(shop && shop.getClientRects().length && getComputedStyle(shop).visibility !== 'hidden' && getComputedStyle(shop).display !== 'none'),
       };
-    }, { shopSelector: resolveDoudianConfig().targetShopSelector }) as Promise<CjdzSessionSignal>, timeoutMs).catch(() => undefined);
+    }, { shopSelector }) as Promise<CjdzSessionSignal>, timeoutMs).catch(() => undefined);
   }
 
-  private async inspectBrowserAuth(context: BrowserContext): Promise<BrowserAuthStatus['sites']> {
-    const sites = evaluateBrowserAuthCookies(await context.cookies(), process.env);
+  private async inspectBrowserAuth(context: BrowserContext, doudianConfig: DoudianConfig = resolveDoudianConfig()): Promise<BrowserAuthStatus['sites']> {
+    const sites = evaluateBrowserAuthCookies(await context.cookies(), process.env, Date.now(), doudianConfig);
     if (sites.doudian.loggedIn) {
-      const matchedUrl = new URL(resolveDoudianConfig().matchedCopyUrl);
+      const matchedUrl = new URL(doudianConfig.matchedCopyUrl);
       const pages = context.pages().filter(page => {
         if (typeof page.isClosed === 'function' && page.isClosed()) return false;
         try { return new URL(page.url()).host === matchedUrl.host; } catch { return false; }
       });
-      const signals = await Promise.all(pages.map(page => this.readCjdzSessionSignal(page, 1_500)));
+      const signals = await Promise.all(pages.map(page => this.readCjdzSessionSignal(page, 1_500, doudianConfig.targetShopSelector)));
       const parsed = signals.map(signal => signal ? detectCjdzSilentLogout(signal) : undefined);
       const hasVisibleLoggedInShop = signals.some(signal => signal?.shopNameVisible === true);
       if (!hasVisibleLoggedInShop && parsed.some(Boolean)) {
@@ -369,19 +551,87 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
     return sites;
   }
 
-  async checkBrowserAuth(): Promise<BrowserAuthStatus> {
+  private async inspectConfiguredShopAuth(shop: TargetShopConfig): Promise<ShopBrowserAuthStatus> {
+    const cdp = this.normalizeCdp(shop.chrome_cdp_url);
+    const connected = Boolean(this.browsers.get(cdp)?.isConnected()) ||
+      (await probeCdpReachable(cdp)) ||
+      Boolean(this.options.chromeManager?.isManagedRunning(shop.id));
+    if (!connected) {
+      return {
+        shopId: shop.id,
+        displayName: shop.display_name,
+        erpShopName: shop.erp_shop_name,
+        status: shop.status,
+        enabled: shop.enabled,
+        browserConnected: false,
+        doudianLoggedIn: false,
+        cjdzLoggedIn: false,
+        loggedIn: false,
+        reason: '店铺浏览器未连接',
+      };
+    }
     try {
-      const context = await this.browserContext();
-      return { browserConnected: true, sites: await this.inspectBrowserAuth(context) };
+      const context = await this.browserContext(cdp);
+      const doudianConfig = resolveDoudianConfigForShop(shop, process.env);
+      const sites = await this.inspectBrowserAuth(context, doudianConfig);
+      const reason = sites.doudian.reason;
+      const loggedIn = sites.doudian.loggedIn;
+      return {
+        shopId: shop.id,
+        displayName: shop.display_name,
+        erpShopName: shop.erp_shop_name,
+        status: shop.status,
+        enabled: shop.enabled,
+        browserConnected: true,
+        doudianLoggedIn: reason !== '未检测到抖店后台与店长搬家登录态' && reason !== '未检测到抖店后台登录态',
+        cjdzLoggedIn: reason !== '未检测到抖店后台与店长搬家登录态' && !reason?.includes('店长搬家'),
+        loggedIn,
+        ...(reason ? { reason } : {}),
+      };
     } catch {
-      return { browserConnected: false, sites: {
-        '1688': { site: '1688', label: '1688', loggedIn: false, reason: '任务 Chrome 未连接' },
-        doudian: { site: 'doudian', label: '抖店 / 店长搬家', loggedIn: false, reason: '任务 Chrome 未连接' },
-      } };
+      return {
+        shopId: shop.id,
+        displayName: shop.display_name,
+        erpShopName: shop.erp_shop_name,
+        status: shop.status,
+        enabled: shop.enabled,
+        browserConnected: false,
+        doudianLoggedIn: false,
+        cjdzLoggedIn: false,
+        loggedIn: false,
+        reason: '店铺浏览器未连接',
+      };
     }
   }
 
-  async openBrowserLogin(site: BrowserAuthSite, jobId?: string): Promise<void> {
+  async checkBrowserAuth(): Promise<BrowserAuthStatus> {
+    let shops: ShopBrowserAuthStatus[] | undefined;
+    if (this.options.shopStore) {
+      const configured = this.options.shopStore.listShops({ includePending: true });
+      if (configured.length > 0 && (this.options.shopStore.hasPersistedConfig() || configured.length > 0)) {
+        shops = await Promise.all(configured.map(shop => this.inspectConfiguredShopAuth(shop)));
+      }
+    }
+    try {
+      const context = await this.browserContext();
+      return {
+        browserConnected: true,
+        sites: await this.inspectBrowserAuth(context),
+        ...(shops ? { shops } : {}),
+      };
+    } catch {
+      return {
+        browserConnected: false,
+        sites: {
+          '1688': { site: '1688', label: '1688', loggedIn: false, reason: '任务 Chrome 未连接' },
+          doudian: { site: 'doudian', label: '抖店 / 店长搬家', loggedIn: false, reason: '任务 Chrome 未连接' },
+        },
+        ...(shops ? { shops } : {}),
+      };
+    }
+  }
+
+  async openBrowserLogin(site: BrowserAuthSite, jobId?: string, shopId?: string): Promise<void> {
     if (site === '1688') {
       const target = process.env.ALIBABA_1688_ENTRY_URL?.trim() || 'https://www.1688.com/';
       const context = await this.browserContext();
@@ -403,15 +653,24 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
       }
       return;
     }
-    const context = await this.browserContext();
-    const auth = await this.inspectBrowserAuth(context);
+    let shop: TargetShopConfig | undefined;
+    if (shopId && this.options.shopStore) {
+      shop = this.options.shopStore.getShop(shopId) ?? undefined;
+      if (!shop) throw new Error(`找不到目标店铺 ${shopId}`);
+    } else if (this.options.shopStore) {
+      const active = this.options.shopStore.listShops({ includePending: false });
+      if (active.length === 1) shop = active[0];
+    }
+    const doudianConfig = shop ? resolveDoudianConfigForShop(shop, process.env) : resolveDoudianConfig();
+    const context = await this.browserContext(shop?.chrome_cdp_url, shop);
+    const auth = await this.inspectBrowserAuth(context, doudianConfig);
     const missingBoth = auth.doudian.reason === '未检测到抖店后台与店长搬家登录态';
     const cjdzExpired = auth.doudian.reason?.includes('超级店长搬家登录已过期') === true;
     const urls = [
-      { url: resolveDoudianConfig().draftUrl, missing: !cjdzExpired && (missingBoth || auth.doudian.reason === '未检测到抖店后台登录态') },
-      { url: resolveDoudianConfig().matchedCopyUrl, missing: cjdzExpired || missingBoth || auth.doudian.reason === '未检测到超级店长搬家登录态' },
+      { url: doudianConfig.draftUrl, missing: Boolean(shop?.status === 'pending') || (!cjdzExpired && (missingBoth || auth.doudian.reason === '未检测到抖店后台登录态')) },
+      { url: doudianConfig.matchedCopyUrl, missing: Boolean(shop?.status === 'pending') || cjdzExpired || missingBoth || auth.doudian.reason === '未检测到超级店长搬家登录态' },
     ].filter(target => target.missing);
-    const targets = urls.length ? urls : [{ url: resolveDoudianConfig().matchedCopyUrl, missing: true }];
+    const targets = urls.length ? urls : [{ url: doudianConfig.matchedCopyUrl, missing: true }];
     for (const target of targets) {
       const url = new URL(target.url);
       const page = context.pages().find(candidate => {
@@ -424,51 +683,198 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
     }
   }
 
-  async openSourcingBrowser(jobId: string): Promise<void> {
+  async syncShopIdentity(shop: TargetShopConfig): Promise<SyncedShopIdentity> {
+    const context = await this.browserContext(shop.chrome_cdp_url, shop);
+    const doudian = resolveDoudianConfigForShop(shop, process.env);
+    const openAndVerifyOrigin = async (targetHref: string, label: string): Promise<Page> => {
+      const expected = new URL(targetHref);
+      const page = context.pages().find(candidate => {
+        try { return !candidate.isClosed() && new URL(candidate.url()).origin === expected.origin; } catch { return false; }
+      }) ?? await context.newPage();
+      await page.goto(expected.href, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      const current = new URL(page.url());
+      if (erpLoginGate(current, expected)) {
+        throw new Error(`${label}登录已过期，请先在店铺 Chrome 扫码登录后再点击「同步店铺信息」`);
+      }
+      if (current.origin !== expected.origin) {
+        throw new Error(`${label}页面跳转到非预期域名（${current.origin}），拒绝绑定店铺`);
+      }
+      return page;
+    };
+
+    const erpPage = await openAndVerifyOrigin(doudian.draftUrl, '抖店后台');
+    const erpGate = await erpPage.evaluate(() => ({
+      title: document.title,
+      bodyText: (document.body?.innerText ?? '').slice(0, 1000),
+      hasCaptchaDom: Boolean(document.querySelector('iframe[src*="captcha"], iframe[src*="verify"], .captcha_verify_container')),
+    })).catch(() => undefined);
+    const detectedErpGate = erpGate ? detectErpInlineGate(erpGate) : undefined;
+    if (detectedErpGate) {
+      throw new Error(`抖店后台处于${detectedErpGate.reason === 'login_required' ? '未登录' : '验证'}状态，请完成登录后再同步`);
+    }
+    const erpShopLocator = erpPage.locator(doudian.targetShopSelector).first();
+    await erpShopLocator.waitFor({ state: 'visible', timeout: 8_000 }).catch(() => {
+      throw new Error('未在抖店后台读取到当前登录店铺名称，请确认已登录商家后台');
+    });
+    const erpShopName = (await erpShopLocator.innerText({ timeout: 5_000 })).trim();
+    if (!erpShopName) {
+      throw new Error('抖店后台可见店铺名称为空，请确认登录状态后重试');
+    }
+    const idAttr = shop.erp_shop_id_attribute?.trim() || process.env.DOUDIAN_TARGET_SHOP_ID_ATTRIBUTE?.trim();
+    const erpShopId = idAttr ? (await erpShopLocator.getAttribute(idAttr, { timeout: 3_000 }).catch(() => null))?.trim() || undefined : undefined;
+
+    const cjdzPage = await openAndVerifyOrigin(doudian.matchedCopyUrl, '超级店长搬家');
+    const cjdzSignal = await this.readCjdzSessionSignal(cjdzPage, 4_000, doudian.targetShopSelector);
+    const silentLogout = cjdzSignal ? detectCjdzSilentLogout(cjdzSignal) : undefined;
+    if (silentLogout) throw new Error(silentLogout);
+    const parsedUserInfo = parseCjdzUserInfoIdentity(cjdzSignal?.userInfoRaw);
+    const cjdzHeaderLocator = cjdzPage.locator(doudian.targetShopSelector).first();
+    const cjdzHeaderVisible = await cjdzHeaderLocator.isVisible().catch(() => false);
+    const cjdzHeaderName = cjdzHeaderVisible
+      ? (await cjdzHeaderLocator.innerText({ timeout: 3_000 }).catch(() => '')).trim() || undefined
+      : undefined;
+    if (!parsedUserInfo.shopId && !cjdzSignal?.shopNameVisible && !cjdzHeaderName) {
+      throw new Error('未在超级店长搬家检测到有效登录态，请先在店铺 Chrome 登录超级店长后再同步');
+    }
+    if (cjdzHeaderName && cjdzHeaderName !== erpShopName) {
+      throw new Error(`抖店后台店铺（${erpShopName}）与超级店长当前显示店铺（${cjdzHeaderName}）不一致，请检查后重试`);
+    }
+
+    return {
+      erp_shop_name: erpShopName,
+      ...(erpShopId && { erp_shop_id: erpShopId }),
+      ...(parsedUserInfo.shopId && { cjdz_shop_id: parsedUserInfo.shopId }),
+      ...((cjdzHeaderName || parsedUserInfo.cjdzName) && { cjdz_shop_name: cjdzHeaderName ?? parsedUserInfo.cjdzName }),
+    };
+  }
+
+  openSourcingBrowser(jobId: string): Promise<void> {
     return this.openBrowserLogin('1688', jobId);
   }
 
-  private async verifyShop(page: Page, prefix: string, url: string): Promise<void> {
+  private resolveTargetShopContext(
+    targetShopId?: string,
+    opts: { forPublish?: boolean; allowDisabledForReadOnly?: boolean } = {},
+  ): {
+    shop: TargetShopConfig | null;
+    doudian: DoudianConfig;
+    expectedPlatformTarget: string;
+    idAttribute?: string;
+    cdpUrl?: string;
+    logicalTargetId: string;
+  } {
+    const requested = targetShopId?.trim() || undefined;
+    const shopStore = this.options.shopStore;
+    const shop = shopStore && (shopStore.hasPersistedConfig() || requested)
+      ? (requested
+        ? shopStore.getShop(requested)
+        : (() => {
+            const active = shopStore.listShops({ includePending: false });
+            if (active.length === 1) return active[0]!;
+            if (active.length > 1) throw new Error('已配置多个目标店铺，请指定目标店铺');
+            return null;
+          })())
+      : null;
+
+    if (shop) {
+      assertShopAllowedForEnvironment(shop, process.env, {
+        verifyTestShop: this.options.verifyTestShop,
+        forWrite: !opts.allowDisabledForReadOnly,
+      });
+      if (!opts.allowDisabledForReadOnly && opts.forPublish && !shop.allow_publish) {
+        throw new Error(`目标店铺 ${shop.display_name || shop.id} 未开启正式上架权限`);
+      }
+      const doudian = resolveDoudianConfigForShop(shop, process.env);
+      const idAttribute = shop.erp_shop_id_attribute?.trim() || process.env.DOUDIAN_TARGET_SHOP_ID_ATTRIBUTE?.trim() || undefined;
+      if (shop.erp_shop_id && shop.erp_shop_name && shop.erp_shop_id !== shop.erp_shop_name && !idAttribute) {
+        throw new Error('同时配置不同的 DOUDIAN_TARGET_SHOP_ID 与 DOUDIAN_TARGET_SHOP_NAME 时，请配套配置 DOUDIAN_TARGET_SHOP_ID_ATTRIBUTE。');
+      }
+      const expectedPlatformTarget = idAttribute ? (shop.erp_shop_id || shop.erp_shop_name) : shop.erp_shop_name;
+      return {
+        shop,
+        doudian,
+        expectedPlatformTarget,
+        idAttribute,
+        cdpUrl: this.normalizeCdp(shop.chrome_cdp_url),
+        logicalTargetId: shop.id,
+      };
+    }
+
+    if (requested && shopStore?.hasPersistedConfig()) {
+      throw new Error(`找不到目标店铺 ${requested}，请先在看板「店铺管理」添加并绑定该店铺`);
+    }
+
+    const doudian = resolveDoudianConfig();
+    const target = doudian.targetShopId;
+    if (!target) throw new Error('请配置 DOUDIAN_TARGET_SHOP_NAME（或 DOUDIAN_TARGET_SHOP_ID）');
+    const id = process.env.DOUDIAN_TARGET_SHOP_ID?.trim();
+    const name = process.env.DOUDIAN_TARGET_SHOP_NAME?.trim();
+    const idAttribute = process.env.DOUDIAN_TARGET_SHOP_ID_ATTRIBUTE?.trim() || undefined;
+    if (id && name && id !== name && !idAttribute) {
+      throw new Error('同时配置不同的 DOUDIAN_TARGET_SHOP_ID 与 DOUDIAN_TARGET_SHOP_NAME 时，请配套配置 DOUDIAN_TARGET_SHOP_ID_ATTRIBUTE。');
+    }
+    if (this.options.verifyTestShop) {
+      const allowedList = [
+        ...(process.env.DOUDIAN_TEST_SHOP_IDS?.split(',') ?? []),
+        process.env.DOUDIAN_TEST_SHOP_ID ?? '',
+      ].map(v => v.trim()).filter(Boolean);
+      if (allowedList.length === 0) throw new Error(`请配置 DOUDIAN_TEST_SHOP_ID`);
+      if (!allowedList.includes(target)) {
+        throw new Error('按商品链接复制的目标店铺必须和验收店铺一致');
+      }
+    }
+    return {
+      shop: null,
+      doudian,
+      expectedPlatformTarget: target,
+      idAttribute,
+      logicalTargetId: target,
+    };
+  }
+
+  private async verifyShop(page: Page, prefix: string, url: string, expectedPlatformOverride?: string): Promise<void> {
     if (!this.options.verifyTestShop) return;
     const selector = requireEnv(`${prefix}_TEST_SHOP_SELECTOR`);
-    const expected = requireEnv(`${prefix}_TEST_SHOP_ID`);
+    const allowed = prefix === 'DOUDIAN' && process.env.DOUDIAN_TEST_SHOP_IDS?.trim()
+      ? process.env.DOUDIAN_TEST_SHOP_IDS.split(',').map(v => v.trim()).filter(Boolean)
+      : [requireEnv(`${prefix}_TEST_SHOP_ID`)];
     if (new URL(page.url()).origin !== new URL(url).origin) throw new Error('ERP 页面已跳转，无法核验测试店铺');
     const shop = page.locator(selector);
     await shop.waitFor({ state: 'visible', timeout: 5000 });
-    if ((await shop.innerText({ timeout: 5000 })).trim() !== expected) {
+    const actual = (await shop.innerText({ timeout: 5000 })).trim();
+    if (!allowed.includes(actual) || (expectedPlatformOverride && actual !== expectedPlatformOverride)) {
       throw new Error('当前 ERP 店铺与配置的测试店铺不符');
     }
   }
 
-  matchedOfferTarget(): string {
-    const config = resolveDoudianConfig();
-    const target = config.targetShopId;
-    if (!target) throw new Error('请配置 DOUDIAN_TARGET_SHOP_NAME（或 DOUDIAN_TARGET_SHOP_ID）');
-    const id = process.env.DOUDIAN_TARGET_SHOP_ID?.trim();
-    const name = process.env.DOUDIAN_TARGET_SHOP_NAME?.trim();
-    if (id && name && id !== name && !process.env.DOUDIAN_TARGET_SHOP_ID_ATTRIBUTE?.trim()) {
-      throw new Error('同时配置不同的 DOUDIAN_TARGET_SHOP_ID 与 DOUDIAN_TARGET_SHOP_NAME 时，请配套配置 DOUDIAN_TARGET_SHOP_ID_ATTRIBUTE。');
-    }
-    if (this.options.verifyTestShop && target !== requireEnv('DOUDIAN_TEST_SHOP_ID')) {
-      throw new Error('按商品链接复制的目标店铺必须和验收店铺一致');
-    }
-    return target;
+  matchedOfferTarget(targetShopId?: string): string {
+    return this.resolveTargetShopContext(targetShopId).logicalTargetId;
   }
 
-  private async verifyMatchedShop(page: Page, url: string, targetShopId: string, context?: { jobId: string; stage: StageName }): Promise<void> {
-    if (this.matchedOfferTarget() !== targetShopId || new URL(page.url()).origin !== new URL(url).origin) {
+  private async verifyMatchedShop(
+    page: Page,
+    url: string,
+    targetShopId: string,
+    context?: { jobId: string; stage: StageName },
+    opts: { allowDisabledForReadOnly?: boolean; forPublish?: boolean } = {},
+  ): Promise<void> {
+    const resolved = this.resolveTargetShopContext(targetShopId, opts);
+    if (resolved.logicalTargetId !== targetShopId || new URL(page.url()).origin !== new URL(url).origin) {
       throw new Error('当前 ERP 页面或配置与已记录的目标店铺不一致');
     }
-    const shop = page.locator(resolveDoudianConfig().targetShopSelector);
-    const idAttribute = process.env.DOUDIAN_TARGET_SHOP_ID_ATTRIBUTE?.trim();
+    const shop = page.locator(resolved.doudian.targetShopSelector);
     try {
       await shop.waitFor({ state: 'visible', timeout: 5_000 });
     } catch (error) {
-      if (context) await this.checkErpLoginGate(page, url, context.jobId, context.stage);
+      if (context) await this.checkErpLoginGate(page, url, context.jobId, context.stage, resolved.cdpUrl);
       throw error;
     }
-    const actual = idAttribute ? await shop.getAttribute(idAttribute, { timeout: 5_000 }) : await shop.innerText({ timeout: 5_000 });
-    if (actual?.trim() !== targetShopId) throw new Error('当前 ERP 店铺与预期目标店铺不一致');
+    const actual = resolved.idAttribute
+      ? await shop.getAttribute(resolved.idAttribute, { timeout: 5_000 })
+      : await shop.innerText({ timeout: 5_000 });
+    if (actual?.trim() !== resolved.expectedPlatformTarget) {
+      throw new Error('当前 ERP 店铺与预期目标店铺不一致');
+    }
   }
 
   private async record(jobId: string, label: string, page: Page, data?: unknown): Promise<void> {
@@ -560,19 +966,27 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
   }
 
   private async withPage<T>(jobId: string, targetUrl: string, run: (session: BrowserSession) => Promise<T>,
-    options: { itemId?: string; keepPopup?: boolean; stage?: StageName; beforeNavigate?: (page: Page) => void } = {},
+    options: {
+      itemId?: string;
+      keepPopup?: boolean;
+      stage?: StageName;
+      beforeNavigate?: (page: Page) => void;
+      cdpUrl?: string;
+      shop?: TargetShopConfig;
+    } = {},
   ): Promise<T> {
     const key = JSON.stringify([jobId, targetUrl, options.itemId]);
+    const resolvedCdp = options.cdpUrl ? this.normalizeCdp(options.cdpUrl) : undefined;
     let session = this.pausedPages.get(key);
     this.pausedPages.delete(key);
     if (!session || session.page.isClosed()) {
       if (session) await Promise.allSettled([session.agent?.destroy(), ...(session.detailPages ?? []).map(page => page.close())]);
-      const context = await this.browserContext();
+      const context = await this.browserContext(resolvedCdp, options.shop);
       const page = await context.newPage();
       try {
         options.beforeNavigate?.(page);
         await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
-        session = { page };
+        session = { page, ...(resolvedCdp ? { cdpUrl: resolvedCdp } : {}) };
       } catch (error) {
         await page.close();
         throw error;
@@ -640,7 +1054,7 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
       fs.mkdirSync(path.dirname(screenshot), { recursive: true });
       const saved = await page.screenshot({ path: screenshot, timeout: 5_000 }).then(() => screenshot, () => undefined);
       const reason = sourcingGate(url) ? (url.pathname.includes('/_____tmd_____/') ? 'security_verification' : 'login_required') : detect1688InlineGate(signal ?? {})?.reason;
-      throw new CaptchaDetectedError('M5a_Draft', saved, gate, reason);
+      throw new CaptchaDetectedError('M5a_Draft', saved, gate, reason, sourcingResourceKey());
     };
     await this.withPage(input.jobId, build1688ShopOfferListUrl(input.shopUrl, 1), async ({ page }) => {
       if (listenerPage !== page) {
@@ -686,7 +1100,7 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
   }
 
   private async checkCaptcha(
-    { page, agent }: BrowserSession, jobId: string, stage: StageName, mutationAttempted = false, checkWithVision = true,
+    { page, agent, cdpUrl }: BrowserSession, jobId: string, stage: StageName, mutationAttempted = false, checkWithVision = true,
   ): Promise<void> {
     const reason = stage === 'M3_Sourcing' ? sourcingGate(new URL(page.url())) : undefined;
     let gate: { reason: 'security_verification' | 'login_required'; message: string } | undefined;
@@ -744,8 +1158,12 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
       await page.screenshot({ path: screenshot });
     }
     if (mutationAttempted) throw new Error(`ERP 操作已开始但结果待核对，请人工核对后处理。截图 ${screenshot}`);
+    const resourceKey = stage === 'M3_Sourcing'
+      ? sourcingResourceKey()
+      : stageResourceKey(stage, { shopCdpUrl: cdpUrl }) ?? undefined;
     throw new CaptchaDetectedError(stage, saved, gate?.message ?? reason,
-      gate?.reason ?? (reason ? (new URL(page.url()).pathname.includes('/_____tmd_____/') ? 'security_verification' : 'login_required') : undefined));
+      gate?.reason ?? (reason ? (new URL(page.url()).pathname.includes('/_____tmd_____/') ? 'security_verification' : 'login_required') : undefined),
+      resourceKey);
   }
 
   private async restoreDetailAssets(page: Page): Promise<void> {
@@ -771,7 +1189,7 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
     return task;
   }
 
-  private async checkErpLoginGate(page: Page, expectedUrl: string, jobId: string, stage: StageName): Promise<void> {
+  private async checkErpLoginGate(page: Page, expectedUrl: string, jobId: string, stage: StageName, cdpUrl?: string): Promise<void> {
     let reason = erpLoginGate(new URL(page.url()), new URL(expectedUrl));
     const cjdzUrl = new URL(resolveDoudianConfig().matchedCopyUrl);
     if (!reason && new URL(page.url()).host === cjdzUrl.host) {
@@ -783,7 +1201,8 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
     const screenshot = path.join(this.dataDir, jobId, `captcha_${stage}_${Date.now()}.png`);
     fs.mkdirSync(path.dirname(screenshot), { recursive: true });
     const saved = await page.screenshot({ path: screenshot, timeout: 5_000 }).then(() => screenshot, () => undefined);
-    throw new CaptchaDetectedError(stage, saved, reason, 'login_required');
+    const resourceKey = stageResourceKey(stage, { shopCdpUrl: cdpUrl }) ?? undefined;
+    throw new CaptchaDetectedError(stage, saved, reason, 'login_required', resourceKey);
   }
 
   async search1688ByImage(input: Parameters<WebAutomationAdapter['search1688ByImage']>[0]): Promise<Alibaba1688ShopCandidate[]> {
@@ -871,8 +1290,9 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
     const batchSize = Math.max(1, Math.min(6, Number.parseInt(process.env.SOURCING_1688_BATCH_SIZE ?? '6', 10) || 6));
     const fallback = async (items: typeof input.items) => {
       for (const item of items) {
+        if (input.signal?.aborted) throw new StageCancelledError();
         try {
-          const candidates = await this.search1688ByImage({ jobId: input.jobId, itemId: item.itemId, localImagePath: item.localImagePath, metrics: input.metrics });
+          const candidates = await this.search1688ByImage({ jobId: input.jobId, itemId: item.itemId, localImagePath: item.localImagePath, signal: input.signal, metrics: input.metrics });
           results.set(item.itemId, candidates);
           await input.onItemResult?.(item.itemId, candidates);
         } catch (error) {
@@ -905,9 +1325,10 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
     };
     const fallbackWithAliases = async (items: typeof prepared) => {
       for (const item of items) {
+        if (input.signal?.aborted) throw new StageCancelledError();
         try {
           const candidates = await this.search1688ByImage({ jobId: input.jobId, itemId: item.itemId,
-            localImagePath: item.localImagePath, metrics: input.metrics });
+            localImagePath: item.localImagePath, signal: input.signal, metrics: input.metrics });
           results.set(item.itemId, candidates);
           await input.onItemResult?.(item.itemId, candidates);
           await emitAliases(item.itemId, candidates);
@@ -933,6 +1354,7 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
     }
     const representatives = [...pending.values()];
     for (let offset = 0; offset < representatives.length; offset += batchSize) {
+      if (input.signal?.aborted) throw new StageCancelledError();
       const chunk = representatives.slice(offset, offset + batchSize);
       if (chunk.length === 1) {
         await fallbackWithAliases(chunk);
@@ -978,7 +1400,7 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
         ]);
         resultPage = popup;
         await homepage.close(); homepage = undefined;
-        await resultPage.waitForURL(url => url.hostname === 'air.1688.com' && url.pathname === imageSearchPath || !!sourcingGate(url), { timeout: 20_000 });
+        await resultPage.waitForURL(url => url.hostname === 'air.1688.com' && url.pathname === imageSearchPath || !!sourcingGate(url), { waitUntil: 'domcontentloaded', timeout: 20_000 });
         await this.checkCaptcha({ page: resultPage }, input.jobId, 'M3_Sourcing', false, false);
         const imageIds = parse1688ImageIdList(resultPage.url());
         if (imageIds.length !== chunk.length) { await sequentialChunk(); continue; }
@@ -1069,13 +1491,13 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
     const { page } = session;
     let offers: SourcingOffer[];
     try {
-      await page.waitForURL(url => onResultsPage(url) || !!sourcingGate(url), { timeout: 20_000 });
+      await page.waitForURL(url => onResultsPage(url) || !!sourcingGate(url), { waitUntil: 'domcontentloaded', timeout: 20_000 });
       await checkGate();
       const strictMatches = page.getByRole('button', { name: '严格同款', exact: true });
       if (await strictMatches.getAttribute('aria-pressed', { timeout: 15_000 }) !== 'true') {
         await strictMatches.click({ timeout: 10_000 });
       }
-      await page.waitForURL(url => onResultsPage(url) && url.searchParams.get('scoreSortFilter') === 'sameOffer', { timeout: 15_000 });
+      await page.waitForURL(url => onResultsPage(url) && url.searchParams.get('scoreSortFilter') === 'sameOffer', { waitUntil: 'domcontentloaded', timeout: 15_000 });
       await page.getByRole('button', { name: '严格同款', exact: true, pressed: true }).waitFor({ timeout: 10_000 });
       const cards = page.locator(imageSearchCards);
       const endOfResults = page.getByText(/未找到|暂无相关|空空如也|没有找到|发布询价单/, { exact: false });
@@ -1352,37 +1774,65 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
       unitPrice: offer.price };
   }
 
-  async draftMatchedOffers(input: {
-    jobId: string; sourceIds: string[]; targetShopId: string; targetStatus?: 'draft' | 'off_shelf'; beforeSave: () => void;
-  }): Promise<OfferCopyReceipt[]> {
-    if (!input.sourceIds.length || !input.sourceIds.every(is1688OfferId)) throw new Error('缺少有效的 1688 来源商品 ID');
-    const doudian = resolveDoudianConfig();
-    const entry = doudian.matchedCopyUrl;
-    const targetStatus = input.targetStatus ?? 'draft';
-    const verifyUrl = targetStatus === 'off_shelf' ? doudian.publishSourceUrl : doudian.draftUrl;
-    const draftRows = doudian.draftRowSelector;
-    const draftIdAttribute = doudian.draftIdAttribute;
+  private createDoudianCopyVerifiers(
+    input: { jobId: string; targetShopId: string; targetStatus: 'draft' | 'off_shelf' },
+    options: { allowDisabledForReadOnly?: boolean } = {},
+  ) {
+    const targetCtx = this.resolveTargetShopContext(input.targetShopId, options);
+    const doudian = targetCtx.doudian;
     const targetShopName = doudian.targetShopName;
     if (!targetShopName) throw new Error('请配置 DOUDIAN_TARGET_SHOP_NAME（或 DOUDIAN_TARGET_SHOP_ID）');
+    const verifyUrl = input.targetStatus === 'off_shelf' ? doudian.publishSourceUrl : doudian.draftUrl;
+    const draftRows = doudian.draftRowSelector;
+    const allProductsRows = doudian.publishedRowSelector;
+    const draftIdAttribute = doudian.draftIdAttribute;
+    const pageOpts = { stage: 'M5a_Draft' as const, cdpUrl: targetCtx.cdpUrl, shop: targetCtx.shop ?? undefined };
+    const shopCheckOpts = options.allowDisabledForReadOnly ? { allowDisabledForReadOnly: true } : undefined;
     const verifyDrafts = (ids: string[]) => this.withPage(input.jobId, verifyUrl, async ({ page }) => {
-      await this.checkErpLoginGate(page, verifyUrl, input.jobId, 'M5a_Draft');
-      await this.verifyMatchedShop(page, verifyUrl, input.targetShopId, { jobId: input.jobId, stage: 'M5a_Draft' });
+      await this.checkErpLoginGate(page, verifyUrl, input.jobId, 'M5a_Draft', targetCtx.cdpUrl);
+      await this.verifyMatchedShop(page, verifyUrl, input.targetShopId, { jobId: input.jobId, stage: 'M5a_Draft' }, shopCheckOpts);
       const rows = page.locator(draftRows);
       if (ids.length) {
         await rows.first().waitFor({ timeout: 5_000 }).catch(() => undefined);
       }
       const present = ids.length ? await scanDoudianRowIds(page, rows, draftIdAttribute, ids) : new Set(await readRowIds(rows, draftIdAttribute));
       return ids.filter(id => present.has(id));
-    }, { stage: 'M5a_Draft' });
+    }, pageOpts);
+    const inspectProducts = (ids: string[]) => {
+      if (!ids.length) return Promise.resolve([]);
+      return this.withPage(input.jobId, doudian.entryUrl, async ({ page }) => {
+        await this.checkErpLoginGate(page, doudian.entryUrl, input.jobId, 'M5a_Draft', targetCtx.cdpUrl);
+        await this.verifyMatchedShop(page, doudian.entryUrl, input.targetShopId, { jobId: input.jobId, stage: 'M5a_Draft' }, shopCheckOpts);
+        const rows = page.locator(allProductsRows);
+        await rows.first().waitFor({ timeout: 5_000 }).catch(() => undefined);
+        const rowTexts = await scanDoudianRowTexts(page, rows, draftIdAttribute, ids);
+        return ids.flatMap(id => {
+          const text = rowTexts.get(id);
+          return text === undefined ? [] : [{ productId: id, ...classifyDoudianAllProductsRow(text) }];
+        });
+      }, pageOpts);
+    };
+    return { targetCtx, doudian, targetShopName, pageOpts, shopCheckOpts, verifyDrafts, inspectProducts };
+  }
+
+  async draftMatchedOffers(input: {
+    jobId: string; sourceIds: string[]; targetShopId: string; targetStatus?: 'draft' | 'off_shelf';
+    beforeSave: (baseline?: string[], skipped?: OfferCopyReceipt[]) => void;
+  }): Promise<OfferCopyReceipt[]> {
+    if (!input.sourceIds.length || !input.sourceIds.every(is1688OfferId)) throw new Error('缺少有效的 1688 来源商品 ID');
+    const targetStatus = input.targetStatus ?? 'draft';
+    const { targetCtx, doudian, targetShopName, pageOpts, verifyDrafts } =
+      this.createDoudianCopyVerifiers({ jobId: input.jobId, targetShopId: input.targetShopId, targetStatus });
+    const entry = doudian.matchedCopyUrl;
     await verifyDrafts([]);
     return this.withPage(input.jobId, entry, async session => {
-      await this.checkErpLoginGate(session.page, entry, input.jobId, 'M5a_Draft');
+      await this.checkErpLoginGate(session.page, entry, input.jobId, 'M5a_Draft', targetCtx.cdpUrl);
       let submitted = false;
       try {
         const items = await copyCjdzOffers({ ...input, page: session.page,
           targetShopName, targetStatus,
-          verifyShop: page => this.verifyMatchedShop(page, entry, input.targetShopId, { jobId: input.jobId, stage: 'M5a_Draft' }), verifyDrafts,
-          beforeSave: () => { input.beforeSave(); submitted = true; },
+          verifyShop: page => this.verifyMatchedShop(page, entry, input.targetShopId, { jobId: input.jobId, stage: 'M5a_Draft' }),
+          beforeSave: (baseline, skipped) => { input.beforeSave(baseline, skipped); submitted = true; },
         });
         await this.record(input.jobId, 'erp_matched_draft', session.page, { target_shop_id: input.targetShopId, target_status: targetStatus, items });
         return items;
@@ -1393,7 +1843,46 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
         }
         throw error;
       }
-    }, { stage: 'M5a_Draft' });
+    }, pageOpts);
+  }
+
+  async checkMatchedOffersStatus(input: {
+    baseline?: string[];
+    jobId: string;
+    targetShopId: string;
+    targetStatus?: 'draft' | 'off_shelf';
+    items: Array<{ sourceId: string; productId?: string }>;
+  }): Promise<OfferCopyReceipt[]> {
+    if (!input.items.length || !input.items.every(item => is1688OfferId(item.sourceId))) {
+      throw new Error('缺少有效的 1688 来源商品 ID');
+    }
+    const targetStatus = input.targetStatus ?? 'draft';
+    const { targetCtx, doudian, targetShopName, pageOpts, shopCheckOpts, verifyDrafts, inspectProducts } =
+      this.createDoudianCopyVerifiers(
+        { jobId: input.jobId, targetShopId: input.targetShopId, targetStatus },
+        { allowDisabledForReadOnly: true },
+      );
+    const logUrl = new URL('/move/batchLog', doudian.matchedCopyUrl).href;
+    return this.withPage(input.jobId, logUrl, async session => {
+      await this.checkErpLoginGate(session.page, logUrl, input.jobId, 'M5a_Draft', targetCtx.cdpUrl);
+      const receipts = await checkCjdzCopyStatus({
+        baseline: input.baseline,
+        includeUnverifiedFallback: Boolean(input.baseline),
+        page: session.page,
+        items: input.items,
+        targetShopName,
+        targetStatus,
+        verifyShop: page => this.verifyMatchedShop(page, logUrl, input.targetShopId, { jobId: input.jobId, stage: 'M5a_Draft' }, shopCheckOpts),
+        verifyDrafts,
+        inspectProducts,
+      });
+      await this.record(input.jobId, 'erp_matched_draft_check', session.page, {
+        target_shop_id: input.targetShopId,
+        target_status: targetStatus,
+        items: receipts,
+      });
+      return receipts;
+    }, pageOpts);
   }
 
   async draftTopProducts(input: { jobId: string; shopId: string; shopUrl: string; topN: number; beforeSave: (ids: string[]) => void; erp: Erp }): Promise<DraftShopResult> {
@@ -1455,9 +1944,12 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
     }, { stage: 'M5a_Draft' });
   }
 
-  async publishDraftBatch(input: PublishInput & { beforeSubmit(): void }): Promise<{ published_ids: string[] }> {
+  async publishDraftBatch(input: PublishInput & { beforeSubmit(submittedIds?: string[]): void }): Promise<{ published_ids: string[] }> {
     const prefix = input.erp.toUpperCase();
-    const doudian = input.erp === 'doudian' ? resolveDoudianConfig() : undefined;
+    const targetCtx = input.erp === 'doudian' && (input.targetShopId || this.options.shopStore?.hasPersistedConfig())
+      ? this.resolveTargetShopContext(input.targetShopId, { forPublish: true })
+      : undefined;
+    const doudian = input.erp === 'doudian' ? (targetCtx?.doudian ?? resolveDoudianConfig()) : undefined;
     const draftUrl = doudian?.publishSourceUrl ?? requireEnv(`${prefix}_DRAFT_URL`);
     const rowSelector = doudian?.draftRowSelector ?? requireEnv(`${prefix}_DRAFT_ROW_SELECTOR`);
     const idAttribute = doudian?.draftIdAttribute ?? requireEnv(`${prefix}_DRAFT_ID_ATTRIBUTE`);
@@ -1469,6 +1961,11 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
       const { page } = session;
       const visionGateOnHappyPath = input.erp !== 'doudian';
       let submitted = false;
+      const assertWritableBeforeClick = () => {
+        if (input.erp === 'doudian' && (input.targetShopId || this.options.shopStore?.hasPersistedConfig())) {
+          this.resolveTargetShopContext(input.targetShopId, { forPublish: true });
+        }
+      };
       const confirmDoudianDialog = async () => {
         if (input.erp !== 'doudian') return;
         const dialog = page.locator('.ecom-g-modal:visible, .auxo-modal:visible, [role="dialog"]:visible').first();
@@ -1487,16 +1984,49 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
         }
       };
       try {
-        await this.checkErpLoginGate(page, draftUrl, input.jobId, 'M5b_Publish');
+        await this.checkErpLoginGate(page, draftUrl, input.jobId, 'M5b_Publish', targetCtx?.cdpUrl);
         await this.checkCaptcha(session, input.jobId, 'M5b_Publish', false, visionGateOnHappyPath);
-        await this.verifyShop(page, prefix, draftUrl);
-        if (input.targetShopId) await this.verifyMatchedShop(page, draftUrl, input.targetShopId, { jobId: input.jobId, stage: 'M5b_Publish' });
+        await this.verifyShop(page, prefix, draftUrl, targetCtx?.expectedPlatformTarget);
+        if (input.targetShopId) await this.verifyMatchedShop(page, draftUrl, input.targetShopId, { jobId: input.jobId, stage: 'M5b_Publish' }, { forPublish: true });
         const rows = page.locator(rowSelector);
         await rows.first().waitFor({ timeout: 15_000 });
         let rowIds = await readRowIds(rows, idAttribute);
         const approved = new Set(input.draftIds);
         if (approved.size === 0 || approved.size !== input.draftIds.length) {
           throw new Error(`草稿列表缺少批次 ${input.batchId} 的已审批商品`);
+        }
+        const submitSelection = async (visible: string[], targets: string[]) => {
+          await this.checkCaptcha(session, input.jobId, 'M5b_Publish', submitted, visionGateOnHappyPath);
+          await selectExactRows(rows, visible, new Set(targets), idAttribute, checkboxSelector, page.locator(selectedCountSelector));
+          await this.verifyShop(page, prefix, draftUrl, targetCtx?.expectedPlatformTarget);
+          if (input.targetShopId) await this.verifyMatchedShop(page, draftUrl, input.targetShopId, { jobId: input.jobId, stage: 'M5b_Publish' }, { forPublish: true });
+          assertWritableBeforeClick();
+          input.beforeSubmit(targets);
+          submitted = true;
+          await page.locator(publishSelector).click({ timeout: 5000 });
+          await confirmDoudianDialog();
+        };
+        const filter = doudian && await doudianProductFilter(page, input.draftIds);
+        if (filter) {
+          const locate = async (group: string[]) => {
+            const visible = await queryDoudianProducts(page, filter.field, rows, idAttribute, group);
+            if (visible.length !== group.length) throw new Error(`草稿列表缺少批次 ${input.batchId} 的已审批商品`);
+            return visible;
+          };
+          for (const group of [...filter.groups].reverse()) rowIds = await locate(group);
+          for (const group of filter.groups) {
+            if (submitted) {
+              await page.goto(draftUrl, { waitUntil: 'domcontentloaded', timeout: 15_000 });
+              await this.checkErpLoginGate(page, draftUrl, input.jobId, 'M5b_Publish', targetCtx?.cdpUrl);
+              await this.verifyShop(page, prefix, draftUrl, targetCtx?.expectedPlatformTarget);
+              if (input.targetShopId) await this.verifyMatchedShop(page, draftUrl, input.targetShopId, { jobId: input.jobId, stage: 'M5b_Publish' }, { forPublish: true });
+              await rows.first().waitFor({ timeout: 15_000 });
+              rowIds = await locate(group);
+            }
+            await submitSelection(rowIds, group);
+          }
+          await this.checkCaptcha(session, input.jobId, 'M5b_Publish', true, false);
+          return;
         }
         let allOnCurrentPage = input.draftIds.every((id) => rowIds.includes(id));
         if (!allOnCurrentPage && input.erp === 'doudian' && await hasEnabledDoudianNextPage(page)) {
@@ -1507,14 +2037,7 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
           }
         }
         if (allOnCurrentPage) {
-          await this.checkCaptcha(session, input.jobId, 'M5b_Publish', false, visionGateOnHappyPath);
-          await selectExactRows(rows, rowIds, approved, idAttribute, checkboxSelector, page.locator(selectedCountSelector));
-          await this.verifyShop(page, prefix, draftUrl);
-          if (input.targetShopId) await this.verifyMatchedShop(page, draftUrl, input.targetShopId, { jobId: input.jobId, stage: 'M5b_Publish' });
-          input.beforeSubmit();
-          submitted = true;
-          await page.locator(publishSelector).click({ timeout: 5000 });
-          await confirmDoudianDialog();
+          await submitSelection(rowIds, input.draftIds);
           await this.checkCaptcha(session, input.jobId, 'M5b_Publish', true, visionGateOnHappyPath);
           return;
         }
@@ -1536,8 +2059,8 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
         const remaining = new Set(input.draftIds);
         for (let round = 0; round < MAX_ERP_LIST_PAGES && remaining.size > 0; round += 1) {
           await page.goto(draftUrl, { waitUntil: 'domcontentloaded', timeout: 15_000 });
-          await this.verifyShop(page, prefix, draftUrl);
-          if (input.targetShopId) await this.verifyMatchedShop(page, draftUrl, input.targetShopId, { jobId: input.jobId, stage: 'M5b_Publish' });
+          await this.verifyShop(page, prefix, draftUrl, targetCtx?.expectedPlatformTarget);
+          if (input.targetShopId) await this.verifyMatchedShop(page, draftUrl, input.targetShopId, { jobId: input.jobId, stage: 'M5b_Publish' }, { forPublish: true });
           await rows.first().waitFor({ timeout: 15_000 });
           let pageIds = await tryExpandDoudianPageSize(page, rows, idAttribute, await readRowIds(rows, idAttribute));
           let matchedOnPage = pageIds.filter(id => remaining.has(id));
@@ -1548,16 +2071,7 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
             matchedOnPage = pageIds.filter(id => remaining.has(id));
           }
           if (matchedOnPage.length === 0) break;
-          await this.checkCaptcha(session, input.jobId, 'M5b_Publish', submitted, false);
-          await selectExactRows(rows, pageIds, new Set(matchedOnPage), idAttribute, checkboxSelector, page.locator(selectedCountSelector));
-          await this.verifyShop(page, prefix, draftUrl);
-          if (input.targetShopId) await this.verifyMatchedShop(page, draftUrl, input.targetShopId, { jobId: input.jobId, stage: 'M5b_Publish' });
-          if (!submitted) {
-            input.beforeSubmit();
-            submitted = true;
-          }
-          await page.locator(publishSelector).click({ timeout: 5000 });
-          await confirmDoudianDialog();
+          await submitSelection(pageIds, matchedOnPage);
           for (const id of matchedOnPage) remaining.delete(id);
         }
         await this.checkCaptcha(session, input.jobId, 'M5b_Publish', true, false);
@@ -1569,13 +2083,16 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
         }
         throw error;
       }
-    }, { stage: 'M5b_Publish' });
+    }, { stage: 'M5b_Publish', cdpUrl: targetCtx?.cdpUrl, shop: targetCtx?.shop ?? undefined });
     return { published_ids: await this.verifyPublished(input) };
   }
 
   async verifyPublished(input: PublishInput): Promise<string[]> {
     const prefix = input.erp.toUpperCase();
-    const doudian = input.erp === 'doudian' ? resolveDoudianConfig() : undefined;
+    const targetCtx = input.erp === 'doudian' && (input.targetShopId || this.options.shopStore?.hasPersistedConfig())
+      ? this.resolveTargetShopContext(input.targetShopId, { allowDisabledForReadOnly: true })
+      : undefined;
+    const doudian = input.erp === 'doudian' ? (targetCtx?.doudian ?? resolveDoudianConfig()) : undefined;
     const url = doudian?.publishedUrl ?? requireEnv(`${prefix}_PUBLISHED_URL`);
     const rowSelector = doudian?.publishedRowSelector ?? requireEnv(`${prefix}_PUBLISHED_ROW_SELECTOR`);
     const idAttribute = doudian?.draftIdAttribute ?? requireEnv(`${prefix}_DRAFT_ID_ATTRIBUTE`);
@@ -1583,13 +2100,14 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
       const { page } = session;
       const rows = page.locator(rowSelector);
       let verified: string[] = [];
-      for (let attempt = 0; attempt <= (typeof page.reload === 'function' ? 3 : 0); attempt += 1) {
+      const retryDelaysMs = [4_000, 6_000, 8_000];
+      for (let attempt = 0; attempt <= (typeof page.reload === 'function' ? retryDelaysMs.length : 0); attempt += 1) {
         if (attempt > 0) {
-          await new Promise(resolve => setTimeout(resolve, 2_000));
+          await new Promise(resolve => setTimeout(resolve, retryDelaysMs[attempt - 1]!));
           await page.reload({ waitUntil: 'domcontentloaded', timeout: 15_000 });
         }
-        await this.verifyShop(page, prefix, url);
-        if (input.targetShopId) await this.verifyMatchedShop(page, url, input.targetShopId, { jobId: input.jobId, stage: 'M5b_Publish' });
+        await this.verifyShop(page, prefix, url, targetCtx?.expectedPlatformTarget);
+        if (input.targetShopId) await this.verifyMatchedShop(page, url, input.targetShopId, { jobId: input.jobId, stage: 'M5b_Publish' }, { allowDisabledForReadOnly: true });
         if (typeof rows.first === 'function') {
           await rows.first().waitFor({ timeout: attempt === 0 ? 15_000 : 8_000 }).catch(() => undefined);
         }
@@ -1606,6 +2124,6 @@ export class MidsceneWebAdapter implements WebAutomationAdapter {
       }
       await this.record(input.jobId, 'erp_published', page, { batch_id: input.batchId, approved_ids: input.draftIds, verified_ids: verified });
       return verified;
-    }, { stage: 'M5b_Publish' });
+    }, { stage: 'M5b_Publish', cdpUrl: targetCtx?.cdpUrl, shop: targetCtx?.shop ?? undefined });
   }
 }

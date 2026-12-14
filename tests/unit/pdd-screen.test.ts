@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import sharp from 'sharp';
 import { describe, expect, it } from 'vitest';
-import { findPddAlbumPhoto, matchesPddResultPhoto, readPddActivity, readPddOcrPrices, readPddScreen } from '../../src/adapters/pdd-screen.js';
+import { samePddCards, findPddAlbumPhoto, matchesExpandedPddPhoto, matchesPddResultPhoto, readPddActivity, readPddOcrPrices, readPddScreen } from '../../src/adapters/pdd-screen.js';
 
 const packageName = 'com.xunmeng.pinduoduo';
 const node = (attributes: string, children = '') =>
@@ -11,6 +11,35 @@ const realSamples = ['sweatshirt-11', 'hoodie-set-89', 'jacket-209'];
 const readSample = (name: string) => readFile(new URL(`../fixtures/real-samples/${name}.jpg`, import.meta.url));
 
 describe('拼多多本地图搜', () => {
+  it('返回列表仅复用同尺寸且待访问商品未变化的页面', async () => {
+    const cards = [0, 100].map(left => ({ quote: { title: '商品', price: 30 }, tap: { left, top: 20, width: 100, height: 100 } }));
+    const image = await sharp(await readSample(realSamples[0])).resize(200, 140).png().toBuffer();
+    const change = (top: number) => sharp(image).composite([{ input: { create: {
+      width: 1, height: 1, channels: 3, background: 'red',
+    } }, left: 150, top }]).png().toBuffer();
+    expect(await samePddCards(image, await change(10), cards)).toBe(true);
+    expect(await samePddCards(image, await change(80), cards)).toBe(false);
+    expect(await samePddCards(image, await change(80), cards.slice(0, 1))).toBe(true);
+    expect(await samePddCards(image, await sharp(image).resize(200, 150).toBuffer(), cards)).toBe(false);
+    expect(await samePddCards(image, image, [{ quote: cards[0].quote }])).toBe(false);
+    expect(await samePddCards(image, Buffer.alloc(0), cards)).toBe(false);
+  });
+
+  it('只对有可展开原图的结果页识别下拉面板，并核验商品主体', async () => {
+    const bar = node('', node('text="搜图片同款"'));
+    const panel = '<node package="com.xunmeng.pinduoduo" bounds="[0,0][400,600]" class="android.widget.ScrollView">' +
+      node('class="android.widget.ImageView"') + '</node>';
+    expect(readPddScreen(view(bar))).toEqual({ state: 'results' });
+    expect(readPddScreen(view(panel, bar))).toMatchObject({ state: 'results', sheet: { width: 100, height: 100 } });
+    const portrait = async (name: string) => sharp(await readSample(name)).resize(400, 850).png().toBuffer();
+    const source = await portrait(realSamples[0]);
+    const expanded = await sharp(source).composite([{ input: { create: {
+      width: 400, height: 250, channels: 3, background: 'white',
+    } }, top: 600, left: 0 }]).png().toBuffer();
+    expect(await matchesExpandedPddPhoto(expanded, source)).toBe(true);
+    expect(await matchesExpandedPddPhoto(expanded, await portrait(realSamples[1]))).toBe(false);
+  });
+
   it('点击可操作的相机入口，识别相机超时和安全验证', () => {
     expect(readPddScreen(view(
       node('content-desc="拍照搜索" clickable="false"'),
@@ -69,7 +98,11 @@ describe('拼多多本地图搜', () => {
     const screenshot = await sharp({ create: { width: 96, height: 48, channels: 3, background: '#ffffff' } })
       .composite([{ input: other, left: 0, top: 0 }, { input: source, left: 48, top: 0 }]).png().toBuffer();
     const photos = [{ left: 0, top: 0, width: 48, height: 48 }, { left: 48, top: 0, width: 48, height: 48 }];
-    await expect(findPddAlbumPhoto(screenshot, source, photos)).resolves.toEqual(photos[1]);
+    const differences: number[] = [];
+    await expect(findPddAlbumPhoto(screenshot, source, photos, differences)).resolves.toEqual(photos[1]);
+    expect(differences).toHaveLength(2);
+    expect(differences[0]).toBeGreaterThan(12);
+    expect(differences[1]).toBe(0);
     await expect(findPddAlbumPhoto(screenshot, source, photos.slice(0, 1))).resolves.toBeUndefined();
     await expect(matchesPddResultPhoto(screenshot, source, photos[0])).resolves.toBe(false);
     await expect(matchesPddResultPhoto(screenshot, source, photos[1])).resolves.toBe(true);
@@ -84,6 +117,20 @@ describe('拼多多本地图搜', () => {
     for (const candidate of realSamples) {
       expect(await matchesPddResultPhoto(screenshot, await readSample(candidate), photo), candidate).toBe(candidate === name);
     }
+  });
+
+  it('长截图先按相册尺寸裁切，结果页允许商品主体两侧留白', async () => {
+    const source = await sharp(await readSample(realSamples[0])).resize(720, 1600, { fit: 'fill' }).png().toBuffer();
+    const tile = { left: 0, top: 0, width: 355, height: 357 };
+    const album = await sharp(source).resize(tile.width, tile.height).jpeg().toBuffer();
+    const differences: number[] = [];
+    expect(await findPddAlbumPhoto(album, source, [tile], differences)).toEqual(tile);
+    expect(differences[0]).toBeLessThan(5);
+    const photo = { left: 0, top: 0, width: 175, height: 174 };
+    const result = await sharp(source).extract({ left: 0, top: 64, width: 720, height: 960 })
+      .resize(photo.width, photo.height, { fit: 'contain', background: '#fff' }).jpeg().toBuffer();
+    expect(await matchesPddResultPhoto(result, source, photo)).toBe(true);
+    expect(await matchesPddResultPhoto(result, await readSample(realSamples[1]), photo)).toBe(false);
   });
 
   it.each(['centre', 'top'] as const)('相册支持 %s 裁切且只选同一商品', async (position) => {

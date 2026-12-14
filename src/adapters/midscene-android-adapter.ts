@@ -11,15 +11,24 @@ import type { PddPriceCandidate } from '../domain/floor-price.js';
 import { douyinIdFromProductRedirect, douyinProductShareUrl } from '../domain/product-links.js';
 import { writeItemEvidence } from '../store/item-evidence.js';
 import { androidBounds, readAndroidNodes, type ScreenBounds } from './android-ui.js';
-import { readDouyinDetail, readDouyinGrid, readRegularDouyinPrice, type OcrCard } from './douyin-ocr.js';
-import { findPddAlbumPhoto, matchesPddResultPhoto, pddPhotoPermissionDenied, readPddActivity, readPddOcrPrices,
-  readPddScreen, type PddResultCard, type PddScreen } from './pdd-screen.js';
+import {
+  captureCleanDouyinHero,
+  inspectDouyinDetailHero,
+  readDouyinDetail,
+  readDouyinGrid,
+  readRegularDouyinPrice,
+  type DouyinDetailHeroHint,
+  type OcrCard,
+} from './douyin-ocr.js';
+import { findPddAlbumPhoto, matchesExpandedPddPhoto, matchesPddResultPhoto, pddPhotoPermissionDenied, readPddActivity, readPddOcrPrices,
+  readPddScreen, samePddCards, type PddResultCard, type PddScreen } from './pdd-screen.js';
 import { OcrPool, type OcrSession } from './rapid-ocr.js';
-import { discoveryMetrics } from '../runner/stage-metrics.js';
+import { discoveryMetrics, priceItemMetrics, type NavigationAttempt } from '../runner/stage-metrics.js';
 import { parseVisionJson, type VisionHttpClient, type VisionUsage } from './vision-http.js';
 import {
   ANDROID_SCREEN_ASLEEP_MESSAGE,
   CaptchaDetectedError,
+  StageCancelledError,
   normalizeCardTitle,
   type DiscoveredDouyinItem,
   type DouyinDiscoveryInput,
@@ -38,8 +47,19 @@ async function adb(args: string[], timeout = 15_000): Promise<Buffer> {
   return stdout;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new StageCancelledError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new StageCancelledError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 type AndroidStage = 'M1_Discover' | 'M2_PriceCheck';
@@ -100,6 +120,7 @@ interface DetailObservation {
   blockingState?: 'login_required' | 'security_verification';
   hasBlockingPopup?: boolean;
   screenshot: Buffer;
+  heroHint?: DouyinDetailHeroHint;
   title?: string;
   price?: number;
   salesCount?: number;
@@ -243,8 +264,28 @@ async function readUiTree(udid: string): Promise<string> {
     .catch(() => Buffer.alloc(0))).toString();
 }
 
+function douyinProductTab(tree: string, keyword: string) {
+  const nodes = readAndroidNodes(tree, DOUYIN_PACKAGE);
+  const query = nodes.find(node => node.getAttribute('class') === 'android.widget.EditText' &&
+    node.getAttribute('resource-id') === `${DOUYIN_PACKAGE}:id/et_search_kw`);
+  if (query?.getAttribute('text') !== keyword || nodes.some(node =>
+    /登录|验证码|安全验证|滑块/.test(`${node.getAttribute('text')} ${node.getAttribute('content-desc')}`))) return;
+  const tabs = nodes.filter(node => node.getAttribute('resource-id') === 'android:id/text1' &&
+    node.getAttribute('class') === 'android.widget.Button' && node.getAttribute('enabled') === 'true');
+  const products = tabs.filter(node => node.getAttribute('text') === '商品');
+  const selected = tabs.filter(node => node.getAttribute('selected') === 'true');
+  if (products.length !== 1 || products[0].getAttribute('selected') !== 'false' ||
+      selected.length !== 1 || selected[0].getAttribute('text') !== '综合') return;
+  const area = androidBounds(products[0])!;
+  if (area.top === androidBounds(selected[0])!.top && area.top > androidBounds(query)!.top) return area;
+}
+
 async function inspectPddScreen(udid: string): Promise<PddScreen> {
   return readPddScreen(await readUiTree(udid));
+}
+
+async function pddActivity(udid: string) {
+  return readPddActivity((await adb(['-s', udid, 'shell', 'dumpsys', 'activity', 'top'], 2_000)).toString());
 }
 
 async function tapBounds(udid: string, bounds: ScreenBounds): Promise<void> {
@@ -261,7 +302,8 @@ async function startPdd(udid: string, activity: string, fresh = false): Promise<
  * 基于 @midscene/android 的真机自动化适配器（M1 抖音详情页选品 + M2 拼多多以图搜款）
  */
 export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
-  private pddSession?: { udid: string; activity: string; agent?: Awaited<ReturnType<typeof agentFromAdbDevice>> };
+  private galleryLayout?: { screen: Extract<PddScreen, { state: 'gallery' }>; header: Buffer; width: number; height: number };
+  private pddSession?: { udid: string; activity: string; returnedFromResults?: boolean; agent?: Awaited<ReturnType<typeof agentFromAdbDevice>> };
 
   private readonly ocr?: OcrPool;
   private readonly screenSizes = new Map<string, { width: number; height: number }>();
@@ -334,6 +376,7 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
   async releaseMobileSession(): Promise<void> {
     const session = this.pddSession;
     this.pddSession = undefined;
+    this.galleryLayout = undefined;
     if (session) {
       await session.agent?.destroy().catch(() => undefined);
     }
@@ -433,7 +476,9 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
       input.onProgress?.({ kind, title });
     };
     report('searching');
+    const connectStart = performance.now();
     const { udid, agent } = await this.connect('M1_Discover');
+    metrics.connect_ms = Math.round(performance.now() - connectStart);
     const results: DiscoveredDouyinItem[] = [];
     const acceptedTitles = new Set((input.existingTitles ?? []).map(normalizeCardTitle));
     const visitedTitles = new Set(acceptedTitles);
@@ -464,11 +509,12 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
     };
 
     const checkTime = () => {
+      if (input.signal?.aborted) throw new StageCancelledError();
       if (Date.now() >= deadline) throw new DiscoveryTimedOut(DISCOVERY_TIMEOUT_MESSAGE);
     };
     const wait = async (ms: number) => {
       checkTime();
-      await sleep(Math.min(ms, deadline - Date.now()));
+      await sleep(Math.min(ms, deadline - Date.now()), input.signal);
       checkTime();
     };
     const capture = async () => {
@@ -511,7 +557,10 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
       metrics.vlm_prompt_tokens += usage.promptTokens;
       metrics.vlm_completion_tokens += usage.completionTokens;
     };
-    const visionDeadline = () => AbortSignal.timeout(Math.max(1, Math.min(2_147_483_647, deadline - Date.now())));
+    const visionDeadline = () => {
+      const timeout = AbortSignal.timeout(Math.max(1, Math.min(2_147_483_647, deadline - Date.now())));
+      return input.signal ? AbortSignal.any([timeout, input.signal]) : timeout;
+    };
     const visual = async <T>(call: () => Promise<T>): Promise<T> => {
       for (;;) {
         checkTime();
@@ -606,13 +655,25 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
       return readDouyinGrid(screen.image, screen.lines, screen.size);
     };
 
+    let firstCardContext: Awaited<ReturnType<typeof agent.getUIContext>> | undefined;
     const inspectSearchPage = async (): Promise<SearchObservation> => {
+      firstCardContext = undefined;
       const local = await inspectLocalGrid();
       if (local?.state === 'products') return { state: local.state, cards: local.cards, localCards: local.cards };
       if (local?.state === 'select_products') return local;
-      const view = await visual(() => agent.aiQuery<SearchObservation>(
-        '判断抖音页面状态，返回 JSON {state, cards, endOfResults}。state 可为 products（已确认商品结果页，可见商品或明确已到列表底部）、select_products（抖音搜索结果页且可切换到未选中的商品标签）、no_results（商品标签已选中且页面明确说明没有相关商品）、unknown（其他页面或仍在加载）、network_error（明确网络或加载错误）、login_required、security_verification。仅当登录页或登录弹窗实际阻断查看搜索页面时才用 login_required；仅当滑块或安全验证实际阻断查看搜索页面时才用 security_verification。仅在 products 提取可见商品卡片 cards（最多6项）：{title,price,salesCount}；price 为售价数字，salesCount 为整数销量，未知填-1。endOfResults 仅在页面明确显示已到底时为 true。不要将加载占位或其他结果标签当作无商品。',
-      ));
+      const view = await visual(async () => {
+        await agent.freezePageContext();
+        try {
+          const observation = await agent.aiQuery<SearchObservation>(
+            '先看顶部标签栏。若「综合」或其他标签带选中下划线且「商品」未选中，即使有双列商品卡片也必须返回 select_products、cards 为空。' +
+            '判断抖音页面状态，返回 JSON {state, cards, endOfResults}。state 可为 products（已确认商品结果页，可见商品或明确已到列表底部）、select_products（抖音搜索结果页且可切换到未选中的商品标签）、no_results（商品标签已选中且页面明确说明没有相关商品）、unknown（其他页面或仍在加载）、network_error（明确网络或加载错误）、login_required、security_verification。仅当登录页或登录弹窗实际阻断查看搜索页面时才用 login_required；仅当滑块或安全验证实际阻断查看搜索页面时才用 security_verification。仅在 products 提取可见商品卡片 cards（最多6项）：{title,price,salesCount}；price 为售价数字，salesCount 为整数销量，未知填-1。endOfResults 仅在页面明确显示已到底时为 true。不要将加载占位或其他结果标签当作无商品。',
+          );
+          if (observation?.state === 'products') firstCardContext = await agent.getUIContext();
+          return observation;
+        } finally {
+          await agent.unfreezePageContext();
+        }
+      });
       if ((view?.state === 'login_required' || view?.state === 'security_verification') &&
           Array.isArray(view.cards) && view.cards.some(card => typeof card?.title === 'string' && card.title.trim())) {
         return { ...view, state: 'products' };
@@ -641,8 +702,13 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
       } catch (error) {
         throw new DouyinSearchUnavailable('抖音无法启动，请检查手机上是否已安装并可打开抖音', { cause: error });
       }
-      await wait(1500);
-      if (!(await getCurrentFocus(udid)).includes(DOUYIN_PACKAGE)) {
+      await wait(250);
+      let focus = await getCurrentFocus(udid);
+      if (!focus.includes(DOUYIN_PACKAGE)) {
+        await wait(1250);
+        focus = await getCurrentFocus(udid);
+      }
+      if (!focus.includes(DOUYIN_PACKAGE)) {
         await inspectSearchPage();
         throw new DouyinSearchUnavailable('抖音未进入前台，请确认手机已解锁');
       }
@@ -656,7 +722,22 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
       } catch (error) {
         throw new DouyinSearchUnavailable('抖音搜索入口打开失败', { cause: error });
       }
-      await wait(2500);
+      // Android waits for UI idle during the dump. Count that time toward the usual loading delay.
+      const loading = Date.now();
+      const tab = douyinProductTab(await readUiTree(udid), input.keyword);
+      checkTime();
+      const searchFocus = tab && await getCurrentFocus(udid);
+      if (tab && searchFocus?.includes(`${DOUYIN_PACKAGE}/`) && searchFocus.includes('SearchResultActivity')) {
+        await tapBounds(udid, tab);
+        metrics.native_tab_taps += 1;
+        await wait(2500);
+      } else {
+        await wait(Math.max(0, 2500 - (Date.now() - loading)));
+      }
+      return inspectProductsTab();
+    };
+
+    const inspectProductsTab = async () => {
       const view = await inspectSearchPage();
       if (!(await getCurrentFocus(udid)).includes(DOUYIN_PACKAGE)) throw new DouyinSearchUnavailable('抖音搜索已离开应用前台');
       if (view?.state !== 'select_products') return requireProductPage(view);
@@ -687,11 +768,12 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
       }
     };
 
-    const queryDetail = async (expectedTitle: string): Promise<DetailObservation> => {
+    const readDetail = async (expectedTitle: string): Promise<DetailObservation> => {
       const screen = await readScreen();
       const screenshot = screen?.image ?? await capture();
+      const heroHint = screen ? await inspectDouyinDetailHero(screen.image, screen.lines, screen.size) : undefined;
       const local = screen && readDouyinDetail(screen.lines, screen.size, expectedTitle);
-      if (local) return { ...local, screenshot };
+      if (local) return { ...local, screenshot, heroHint };
       const preview = await sharp(screenshot).resize({ width: 1080, withoutEnlargement: true }).jpeg({ quality: 87 }).toBuffer();
       const prompt = {
         prompt: '仅依据附图中的抖音商品详情页返回 JSON：{ title: 完整商品标题, priceText: 详情价格区普通售价的可见原文，保留¥、起和金额旁的限定词，无法确认普通售价时填null, salesCount: 已售销量换算后的整数(例如“已售1.2万”填12000，“已售700+”填700，找不到填-1), hasBlockingPopup: 是否有遮挡标题、售价或销量的弹窗(布尔), blockingState: 仅当页面被强制登录页/登录弹窗或滑块安全验证完全阻断、无法看到商品详情时填 "login_required" 或 "security_verification"，正常商品详情页一律填 "none" }。当普通价与新人价、首单价、会员价等同时出现时，priceText 只抄普通价。优惠金额、定金、运费或新人专享的0.01元均不能作为普通售价。不要猜测价格。',
@@ -712,9 +794,38 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
         hasBlockingPopup: detail?.hasBlockingPopup,
         price: typeof detail?.priceText === 'string' ? readRegularDouyinPrice(detail.priceText) : undefined,
         screenshot,
+        heroHint,
       };
     };
 
+    const captureCleanHero = async (detail: DetailObservation): Promise<Buffer> => {
+      try {
+        return await captureCleanDouyinHero(detail, {
+          checkTime,
+          tap: (x, y) => tapPhysical(udid, x, y),
+          pressBack: async () => {
+            await adb(['-s', udid, 'shell', 'input', 'keyevent', '4']);
+          },
+          isBackOnSearchList: async () => (await getCurrentFocus(udid)).includes('SearchResultActivity'),
+          wait,
+          readScreen,
+          capture,
+          onInfo: message => console.info(`[M1] ${input.jobId} ${message}`),
+        });
+      } catch (error) {
+        if (error instanceof DiscoveryTimedOut || error instanceof StageCancelledError) throw error;
+        return detail.screenshot;
+      }
+    };
+
+    const queryDetail = async (title: string) => {
+      const started = performance.now();
+      try {
+        return await readDetail(title);
+      } finally {
+        metrics.detail_read_ms += Math.round(performance.now() - started);
+      }
+    };
     const coerceDetail = (detail: Awaited<ReturnType<typeof queryDetail>>) => {
       const title = typeof detail?.title === 'string' ? detail.title.trim() : '';
       const price = parseOptionalNumber(detail?.price);
@@ -724,10 +835,11 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
     };
 
     const locateListCard = async (title: string): Promise<[number, number] | undefined> => {
-      const uiContext = await agent.getUIContext().catch(error => {
+      const uiContext = firstCardContext ?? await agent.getUIContext().catch(error => {
         this.screenSizes.delete(udid);
         throw error;
       });
+      firstCardContext = undefined;
       const shot = uiContext.shotSize;
       let size = this.screenSizes.get(udid);
       if (!size || Math.abs(size.width * shot.height - size.height * shot.width) > size.width + size.height) {
@@ -758,17 +870,23 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
       return [located.center[0] * scaleX, located.center[1] * scaleY];
     };
 
+    const openedDetail = async () => {
+      await wait(850);
+      const focus = await getCurrentFocus(udid);
+      if (focus.includes(DOUYIN_PACKAGE) && /(?:Product|Goods)DetailActivity/.test(focus)) return true;
+      await wait(650);
+      return !(await getCurrentFocus(udid)).includes('SearchResultActivity');
+    };
+
     try {
+      const searchStart = performance.now();
       let listState = await searchWithRecovery(openSearchProductsTab);
+      metrics.first_search_ms = Math.round(performance.now() - searchStart);
       let scrollIndex = 0;
       while (results.length < input.limit) {
         checkTime();
         if (scrollIndex > 0) {
-          listState = await searchWithRecovery(async () => {
-            const view = await inspectSearchPage();
-            if (!(await getCurrentFocus(udid)).includes(DOUYIN_PACKAGE)) throw new DouyinSearchUnavailable('抖音搜索已离开应用前台');
-            return requireProductPage(view);
-          });
+          listState = await searchWithRecovery(inspectProductsTab);
         }
         if (listState.state === 'no_results') {
           stopReason = sawProducts ? (results.length ? 'search_exhausted' : 'no_qualified_items') : 'no_results';
@@ -832,9 +950,7 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
           checkTime();
           await tapPhysical(udid, ...position);
           metrics.detail_opens += 1;
-          await wait(1500);
-
-          if ((await getCurrentFocus(udid)).includes('SearchResultActivity')) {
+          if (!(await openedDetail())) {
             let retryTap = position;
             if (localCards) {
               const fresh = await inspectLocalGrid();
@@ -845,8 +961,7 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
             }
             checkTime();
             await tapPhysical(udid, ...retryTap);
-            await wait(1500);
-            if ((await getCurrentFocus(udid)).includes('SearchResultActivity')) {
+            if (!(await openedDetail())) {
               report('unavailable_detail', candidate.title);
               continue;
             }
@@ -887,12 +1002,18 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
           else if (!Number.isFinite(coerced.price)) report('rejected_price', title);
           else if (coerced.salesCount < input.salesMin || coerced.salesCount > input.salesMax) report('rejected_sales', title);
           else if (!asyncLogoEnabled) {
-            if (await rejectLogo(detail.screenshot)) report('rejected_logo', title);
+            const heroScreenshot = await captureCleanHero(detail);
+            if (await rejectLogo(heroScreenshot)) report('rejected_logo', title);
             else {
               const index = (input.existingTitles?.length ?? 0) + results.length + 1;
               const detailPath = path.join(this.dataDir, input.jobId, `douyin_${index}_detail.png`);
               await fs.promises.mkdir(path.dirname(detailPath), { recursive: true });
               await fs.promises.writeFile(detailPath, detail.screenshot);
+              let imagePath = detailPath;
+              if (heroScreenshot !== detail.screenshot) {
+                imagePath = path.join(this.dataDir, input.jobId, `douyin_${index}_hero.png`);
+                await fs.promises.writeFile(imagePath, heroScreenshot);
+              }
               const started = performance.now();
               const productId = resolveItemId
                 ? await this.readDouyinProductId(udid, coerced.title, checkTime)
@@ -904,7 +1025,7 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
                 title: coerced.title,
                 price: coerced.price,
                 sales: coerced.salesCount,
-                image_path: detailPath,
+                image_path: imagePath,
                 detail_screenshot_path: detailPath,
               };
               if (input.onItem?.(item) === false) report('rejected_duplicate', title);
@@ -920,6 +1041,7 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
               throwIfAsyncLogoError();
             }
             const screenshot = detail.screenshot;
+            const heroScreenshot = await captureCleanHero(detail);
             const coercedTitle = coerced.title;
             const coercedPrice = coerced.price;
             const coercedSales = coerced.salesCount;
@@ -927,7 +1049,7 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
             const logoTask = (async () => {
               try {
                 if (acceptedSlots >= input.limit) return;
-                if (await rejectLogo(screenshot)) {
+                if (await rejectLogo(heroScreenshot)) {
                   report('rejected_logo', title);
                   return;
                 }
@@ -938,11 +1060,16 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
                 const detailPath = path.join(this.dataDir, input.jobId, `douyin_${index}_detail.png`);
                 await fs.promises.mkdir(path.dirname(detailPath), { recursive: true });
                 await fs.promises.writeFile(detailPath, screenshot);
+                let imagePath = detailPath;
+                if (heroScreenshot !== screenshot) {
+                  imagePath = path.join(this.dataDir, input.jobId, `douyin_${index}_hero.png`);
+                  await fs.promises.writeFile(imagePath, heroScreenshot);
+                }
                 const item = {
                   title: coercedTitle,
                   price: coercedPrice,
                   sales: coercedSales,
-                  image_path: detailPath,
+                  image_path: imagePath,
                   detail_screenshot_path: detailPath,
                 };
                 if (input.onItem?.(item) === false) {
@@ -990,6 +1117,9 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
       }
       await drainLogoChecks();
     } catch (error) {
+      if (error instanceof StageCancelledError || input.signal?.aborted) {
+        throw error instanceof StageCancelledError ? error : new StageCancelledError();
+      }
       if (error instanceof DiscoveryTimedOut || Date.now() >= deadline) {
         stopReason = 'time_limit_reached';
       } else if (error instanceof VisionRateLimitExceeded) {
@@ -1030,11 +1160,40 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
     throw new CaptchaDetectedError('M2_PriceCheck', screenshot, message, state);
   }
 
-  private async submitPddAlbumPhoto(udid: string, jobId: string, source: Buffer): Promise<boolean> {
+  private async readKnownGallery(udid: string) {
+    const layout = this.galleryLayout;
+    if (!layout) return;
+    const top = (await adb(['-s', udid, 'shell', 'dumpsys', 'activity', 'top'], 1500)).toString().split(/^\s*ACTIVITY /m).at(-1);
+    if (!top?.startsWith(`${PDD_PACKAGE}/.activity.NewPageActivity `) ||
+        !/^\s*"url"\s*:\s*"search_image_capture\.html",?\s*$/m.test(top) ||
+        !/AlbumBottomSheet\{\w+ V/.test(top) || /TextView\{\w+ V[^}]*storage_permission_/.test(top)) return;
+    const screenshot = await adb(['-s', udid, 'exec-out', 'screencap', '-p'], 1500);
+    const image = sharp(screenshot);
+    const { width, height } = await image.metadata();
+    if (width !== layout.width || height !== layout.height) return;
+    const header = await image.extract(layout.screen.header).raw().toBuffer();
+    if (header.equals(layout.header)) return { screen: layout.screen, screenshot };
+  }
+
+  private async submitPddAlbumPhoto(udid: string, jobId: string, source: Buffer, attempt: NavigationAttempt, returnedFromResults: boolean): Promise<boolean> {
     let unreadable = 0;
     let galleryChecks = 0;
     for (let step = 0; step < 6; step += 1) {
-      const screen = await inspectPddScreen(udid);
+      const previous = attempt.screens.at(-1);
+      const expectGallery = (step === 0 && returnedFromResults) || previous === 'home' || previous === 'camera';
+      const known = expectGallery ? await this.readKnownGallery(udid).catch(() => undefined) : undefined;
+      const tree = known ? '' : await readUiTree(udid);
+      const screen = known?.screen ?? readPddScreen(tree);
+      if (known) attempt.gallery_fast_reads = (attempt.gallery_fast_reads ?? 0) + 1;
+      let state: string = screen.state;
+      if (screen.state === 'unknown') {
+        if (!tree) state = 'empty_dump';
+        else if (!tree.includes('</hierarchy>')) state = 'incomplete_dump';
+        else if (!tree.includes(PDD_PACKAGE)) state = 'other_package';
+        else if (tree.includes('拍照搜索')) state = 'unrecognized_camera_button';
+        else if (tree.includes('相册')) state = 'unrecognized_album';
+      }
+      attempt.screens.push(state);
       if (this.recordEvidence) console.info(`[M2] ${jobId} 页面状态 ${screen.state}`);
       await this.pausePddIfBlocked(udid, jobId, screen.state);
       switch (screen.state) {
@@ -1051,32 +1210,87 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
           await tapBounds(udid, screen.album);
           break;
         case 'gallery': {
-          const screenshot = await adb(['-s', udid, 'exec-out', 'screencap', '-p']);
-          const photo = await findPddAlbumPhoto(screenshot, source, screen.photos);
+          // This gallery was opened before the new MediaStore entry existed.
+          if (step === 0 && returnedFromResults) {
+            await adb(['-s', udid, 'shell', 'input', 'keyevent', '4']);
+            break;
+          }
+          const screenshot = known?.screenshot ?? await adb(['-s', udid, 'exec-out', 'screencap', '-p']);
+          const differences: number[] = [];
+          const photo = await findPddAlbumPhoto(screenshot, source, screen.photos, differences);
+          attempt.gallery.push({ candidates: screen.photos.length, differences, matched: Boolean(photo) });
           if (photo) {
+            if (!known) {
+              const image = sharp(screenshot);
+              const { width, height } = await image.metadata();
+              const header = await image.extract(screen.header).raw().toBuffer().catch(() => undefined);
+              this.galleryLayout = header ? { screen, header, width, height } : undefined;
+            }
             await tapBounds(udid, photo);
             return true;
           }
-          if (++galleryChecks >= 2) return false;
+          if (known) {
+            // A different grid must be re-read before navigating away or counting a failed attempt.
+            this.galleryLayout = undefined;
+            continue;
+          }
+          if (++galleryChecks >= 2) {
+            attempt.fallback = differences.length ? 'thumbnail_mismatch' : 'no_thumbnails';
+            return false;
+          }
           // The app can keep the old gallery list after returning from search results.
           await adb(['-s', udid, 'shell', 'input', 'keyevent', '4']);
           break;
         }
         default:
-          if (++unreadable >= 2) return false;
+          if (++unreadable >= 2) {
+            attempt.fallback = 'unreadable_screen';
+            return false;
+          }
       }
-      await sleep(350);
+      if (this.galleryLayout && (screen.state === 'home' || screen.state === 'camera')) await sleep(500);
     }
+    attempt.fallback = 'step_limit';
     return false;
   }
 
+  private async readPddSheet(udid: string, jobId: string, source: Buffer, sheet: ScreenBounds) {
+    const before = await pddActivity(udid);
+    if (before?.state !== 'results') return {};
+    const drag = (bar: ScreenBounds, endY: number) => swipePhysical(udid, {
+      x: Math.round(bar.left + bar.width / 2), startY: Math.round(bar.top + bar.height / 2),
+      endY: Math.round(endY), durationMs: 400,
+    });
+    await drag(sheet, sheet.width * 1.62);
+    const expanded = await inspectPddScreen(udid);
+    await this.pausePddIfBlocked(udid, jobId, expanded.state);
+    if (expanded.state !== 'results' || !expanded.sheet || expanded.sheet.top < sheet.width * 1.2) {
+      throw new PddStaleResult('未能展开拼多多原图。');
+    }
+    const preview = await adb(['-s', udid, 'exec-out', 'screencap', '-p']);
+    if (!await matchesExpandedPddPhoto(preview, source)) throw new PddStaleResult('拼多多展开的原图不匹配。');
+    await drag(expanded.sheet, sheet.top);
+    const restored = await inspectPddScreen(udid);
+    await this.pausePddIfBlocked(udid, jobId, restored.state);
+    const after = await pddActivity(udid);
+    if (restored.state !== 'results' || after?.state !== 'results' || after.instance !== before.instance ||
+        (restored.sheet && restored.sheet.top > sheet.width / 2)) {
+      throw new PddStaleResult('拼多多未回到原搜索结果。');
+    }
+    const evidence = await adb(['-s', udid, 'exec-out', 'screencap', '-p']);
+    return { items: restored.items, cards: restored.cards, evidence, preview };
+  }
+
   private async readPddResult(udid: string, jobId: string, source: Buffer): Promise<{
-    items?: PddPriceCandidate[]; cards?: PddResultCard[]; evidence?: Buffer;
+    items?: PddPriceCandidate[]; cards?: PddResultCard[]; evidence?: Buffer; preview?: Buffer;
   }> {
     let stale = false;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const screen = await inspectPddScreen(udid);
       await this.pausePddIfBlocked(udid, jobId, screen.state);
+      if (screen.state === 'results' && screen.sheet && screen.cards?.length) {
+        return this.readPddSheet(udid, jobId, source, screen.sheet);
+      }
       if (screen.state !== 'results' || !screen.sourcePhoto) continue;
       const evidence = await adb(['-s', udid, 'exec-out', 'screencap', '-p']);
       if (await matchesPddResultPhoto(evidence, source, screen.sourcePhoto)) {
@@ -1088,35 +1302,57 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
     return {};
   }
 
-  private async linkPddQuotes(udid: string, items: PddPriceCandidate[], cards: PddResultCard[]): Promise<boolean> {
-    const activity = async () => readPddActivity((await adb(['-s', udid, 'shell', 'dumpsys', 'activity', 'top'], 2_000)).toString());
+  private async linkPddQuotes(
+    udid: string, items: PddPriceCandidate[], cards: PddResultCard[], evidence: Buffer | undefined,
+    reads: ReturnType<typeof priceItemMetrics>['link_reads'],
+  ): Promise<boolean> {
+    const activity = () => pddActivity(udid);
     const started = Date.now();
     const results = await activity();
     if (results?.state !== 'results') return false;
     let freshCards = cards;
+    const visited = new Set<PddResultCard>();
     for (const [index, item] of items.entries()) {
       if (Date.now() - started >= 12_000) break;
-      const matches = freshCards.filter(card => card.quote.title === item.title && card.quote.price === item.price);
-      const tap = matches.length === 1 ? matches[0].tap : undefined;
+      const sameQuote = (card: PddResultCard) => card.quote.title === item.title && card.quote.price === item.price;
+      const original = cards.filter(sameQuote);
+      const current = freshCards.filter(sameQuote);
+      const needsSales = original.length > 1 || current.length > 1;
+      const matches = (card: PddResultCard) => !needsSales || Boolean(item.salesText && card.quote.salesText === item.salesText);
+      if (original.filter(matches).length !== 1) continue;
+      const candidates = current.filter(matches);
+      const tap = candidates.length === 1 ? candidates[0].tap : undefined;
       if (!tap) continue;
       await tapBounds(udid, tap);
-      await sleep(450);
-      let detail = await activity();
-      if (detail?.instance === results.instance) {
-        await sleep(350);
+      let detail;
+      for (const delay of [150, 300, 350]) {
+        await sleep(delay);
+        reads.detail += 1;
         detail = await activity();
+        if (detail && detail.instance !== results.instance) break;
       }
       if (detail?.instance === results.instance) continue;
       if (detail?.state !== 'goods') return false;
       item.goodsId = detail.goodsId;
       await adb(['-s', udid, 'shell', 'input', 'keyevent', '4'], 2_000);
       if (index === items.length - 1) {
-        for (let attempt = 0; attempt < 2; attempt += 1) {
-          await sleep(450);
+        for (const delay of [150, 300, 450]) {
+          await sleep(delay);
           if ((await activity())?.instance === results.instance) return true;
         }
         return false;
       }
+      visited.add(candidates[0]);
+      if (evidence && freshCards === cards && !needsSales) {
+        await sleep(300);
+        const currentImage = await adb(['-s', udid, 'exec-out', 'screencap', '-p'], 1_500).catch(() => undefined);
+        if (currentImage && await samePddCards(evidence, currentImage, cards.filter(card => !visited.has(card))) &&
+            (await activity())?.instance === results.instance) {
+          reads.unchanged += 1;
+          continue;
+        }
+      }
+      reads.tree += 1;
       const screen = await inspectPddScreen(udid);
       if (screen.state !== 'results' || (await activity())?.instance !== results.instance) return false;
       freshCards = screen.cards ?? [];
@@ -1126,11 +1362,24 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
 
   async searchPddByImage(input: Parameters<MobileAutomationAdapter['searchPddByImage']>[0]): Promise<PddPriceCandidate[]> {
     const metrics = input.metrics;
+    const timing = priceItemMetrics(input.itemId);
+    metrics?.price_items.push(timing);
+    const start = performance.now();
+    let phaseStart = start;
+    type Phase = Exclude<keyof typeof timing, 'item_id' | 'attempts' | 'total_ms' | 'link_reads'>;
+    let phase: Phase = 'session_ms';
+    const enter = (next: Phase) => {
+      const now = performance.now();
+      timing[phase] += Math.round(now - phaseStart);
+      phaseStart = now;
+      phase = next;
+    };
     // A fresh MediaStore entry prevents the gallery from showing a cached thumbnail on retries.
     const devicePath = `${DEVICE_IMG_DIR}/pdd_${randomUUID()}.png`;
     let pushedTo: string | undefined;
 
     try {
+      if (input.signal?.aborted) throw new StageCancelledError();
       const session = await this.ensurePddSession();
       const { udid } = session;
       const useVision = async () => session.agent ??= await this.openMobileAgent(udid);
@@ -1141,17 +1390,26 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
         return { name: '本次主图', url: `data:image/jpeg;base64,${preview.toString('base64')}` };
       };
       pushedTo = udid;
+      enter('push_ms');
       await pushAndScanImage(udid, input.localImagePath, devicePath);
       const search = async () => {
-        const localNavigation = await this.submitPddAlbumPhoto(udid, input.jobId, source);
+        enter('local_nav_ms');
+        const attempt: NavigationAttempt = { screens: [], gallery: [] };
+        timing.attempts.push(attempt);
+        const returnedFromResults = session.returnedFromResults === true;
+        session.returnedFromResults = false;
+        const localNavigation = await this.submitPddAlbumPhoto(udid, input.jobId, source, attempt, returnedFromResults);
+        if (this.recordEvidence) console.info(`[M2] ${input.itemId} 导航诊断`, JSON.stringify(attempt));
         if (localNavigation && metrics) metrics.local_nav_count += 1;
         if (!localNavigation) {
+          enter('vision_nav_ms');
           if (metrics) metrics.vision_nav_count += 1;
           await (await useVision()).aiAct({
             prompt: '打开拼多多首页的拍照搜索，在「我的相册」只点选与附图相同的商品图，等待「搜图片同款」结果。找不到附图、需要登录、权限或安全验证时停止。不要拍照或修改权限。',
             images: [await reference()],
           });
         }
+        enter('result_ms');
         return { ...await this.readPddResult(udid, input.jobId, source), localNavigation };
       };
       let result;
@@ -1161,10 +1419,13 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
         if (!(error instanceof PddStaleResult)) throw error;
         console.info(`[M2] ${input.jobId} 检测到旧结果，重新打开拼多多后再查一次`);
         if (metrics) metrics.pdd_restarts += 1;
+        enter('session_ms');
+        this.galleryLayout = undefined;
         await startPdd(udid, session.activity, true);
         result = await search();
       }
 
+      enter('extract_ms');
       let { items, evidence } = result;
       let extraction = '界面树';
       if (items !== undefined && metrics) metrics.ui_tree_extract_count += 1;
@@ -1205,29 +1466,39 @@ export class MidsceneAndroidAdapter implements MobileAutomationAdapter {
       const matchedItem = input.link && calculateFloorPrice(input.link.douyinPrice, items, input.link).matchedItem;
       const quotesToLink = input.link ? (matchedItem ? [matchedItem] : []) : items;
       if (result.cards?.length && quotesToLink.length) {
+        enter('link_ms');
         const started = performance.now();
-        canBack = await this.linkPddQuotes(udid, quotesToLink, result.cards).catch(() => false);
+        canBack = await this.linkPddQuotes(udid, quotesToLink, result.cards, result.items ? evidence : undefined, timing.link_reads).catch(() => false);
         if (metrics) metrics.link_ms += performance.now() - started;
       }
+      enter('evidence_ms');
       if (input.link && !image) throw new Error('未保存拼多多图搜结果截图，请重试比价。');
       await writeItemEvidence(this.dataDir, input.jobId, input.itemId, { kind: 'pdd', candidates: items },
-        image ? [{ image, label: '拼多多图搜结果' }] : []).catch(error => {
+        image ? [{ image, label: '拼多多图搜结果' },
+          ...(result.preview ? [{ image: result.preview, label: '拼多多展开原图' }] : [])] : []).catch(error => {
         if (input.link) throw error;
         console.warn('[Evidence] 拼多多报价资料未保存', error);
       });
       console.info(`[M2] ${input.jobId}/${input.itemId} ${result.localNavigation ? '本地选图' : '视觉选图'}，${extraction}提取 ${items.length} 个报价`);
-      if (canBack) await adb(['-s', udid, 'shell', 'input', 'keyevent', '4']);
-      else await this.releaseMobileSession();
+      enter('cleanup_ms');
+      if (canBack) {
+        await adb(['-s', udid, 'shell', 'input', 'keyevent', '4']);
+        session.returnedFromResults = true;
+      } else await this.releaseMobileSession();
       return items;
     } catch (error) {
+      enter('cleanup_ms');
       await this.releaseMobileSession();
       throw error;
     } finally {
+      enter('cleanup_ms');
       const udid = pushedTo;
       if (udid) {
         await adb(['-s', udid, 'shell', 'rm', '-f', devicePath]).then(() => scanDeviceImage(udid, devicePath))
           .catch(error => console.warn('[M2] 未能清理本次图搜临时图片', error));
       }
+      timing.cleanup_ms += Math.round(performance.now() - phaseStart);
+      timing.total_ms = Math.round(performance.now() - start);
     }
   }
 }

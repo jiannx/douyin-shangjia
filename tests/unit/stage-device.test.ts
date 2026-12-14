@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { stageDevice, stageDeviceLabel } from '../../src/domain/stage-device.js';
+import { stageDevice, stageDeviceLabel, stageResourceKey } from '../../src/domain/stage-device.js';
 import { TaskStore } from '../../src/store/task-store.js';
 
 describe('Stage device mapping and device-scoped captcha pause', () => {
@@ -91,5 +91,54 @@ describe('Stage device mapping and device-scoped captcha pause', () => {
 
     const dequeued = store.dequeueNextJob();
     expect(dequeued?.job_id).toBe('job_android_waiting');
+  });
+
+  it('isolates Chrome captcha pauses per target shop CDP while protecting shared 1688 dependency', () => {
+    const cdpByShop = new Map([
+      ['shop-a', 'http://127.0.0.1:9225'],
+      ['shop-b', 'http://127.0.0.1:9226'],
+    ]);
+    const isolatedStore = new TaskStore(':memory:', {
+      resolveShopCdpUrl: id => cdpByShop.get(id),
+    });
+    try {
+      expect(stageResourceKey('M5a_Draft', { shopCdpUrl: 'http://localhost:9225' })).toBe('chrome:cdp:http://127.0.0.1:9225');
+
+      isolatedStore.createAndStartJob({
+        job_id: 'job_shop_a_paused',
+        owner_id: 'op',
+        raw_prompt: '夹克',
+        target_shop_id: 'shop-a',
+        pipeline: [{ module: 'M5a_Draft', params: { erp: 'doudian', copy_mode: 'matched_offers', target_shop_id: 'shop-a' } }],
+      });
+      const sA = isolatedStore.startStage({ job_id: 'job_shop_a_paused', step_index: 0, module: 'M5a_Draft', params: {} });
+      isolatedStore.completeStage({
+        job_id: 'job_shop_a_paused',
+        step_index: 0,
+        module: 'M5a_Draft',
+        status: 'paused_captcha',
+        summary: { reason: 'login_required' },
+      }, false, sA.attempt);
+
+      // Shop B on port 9226 must start immediately without being blocked by Shop A's Chrome pause!
+      expect(isolatedStore.createAndStartJob({
+        job_id: 'job_shop_b_ready',
+        owner_id: 'op',
+        raw_prompt: '夹克',
+        target_shop_id: 'shop-b',
+        pipeline: [{ module: 'M5a_Draft', params: { erp: 'doudian', copy_mode: 'matched_offers', target_shop_id: 'shop-b' } }],
+      }).status).toBe('running');
+
+      // Another job on Shop A must remain queued.
+      expect(isolatedStore.createAndStartJob({
+        job_id: 'job_shop_a_queued',
+        owner_id: 'op',
+        raw_prompt: '夹克',
+        target_shop_id: 'shop-a',
+        pipeline: [{ module: 'M5a_Draft', params: { erp: 'doudian', copy_mode: 'matched_offers', target_shop_id: 'shop-a' } }],
+      }).status).toBe('queued');
+    } finally {
+      isolatedStore.close();
+    }
   });
 });

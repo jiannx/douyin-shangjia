@@ -1,10 +1,26 @@
 import type { PipelineStep } from '../types.js';
-import { DOUDIAN_DEFAULTS, resolveDoudianConfig } from './erp-config.js';
+import { DOUDIAN_DEFAULTS, resolveDoudianConfig, type DoudianConfig } from './erp-config.js';
 
 export type BrowserAuthSite = '1688' | 'doudian';
 export type BrowserCookie = { name: string; value: string; domain: string; expires?: number };
 export type BrowserSiteAuthStatus = { site: BrowserAuthSite; label: string; loggedIn: boolean; reason?: string };
-export type BrowserAuthStatus = { browserConnected: boolean; sites: Record<BrowserAuthSite, BrowserSiteAuthStatus> };
+export interface ShopBrowserAuthStatus {
+  shopId: string;
+  displayName: string;
+  erpShopName: string;
+  status: 'active' | 'pending';
+  enabled: boolean;
+  browserConnected: boolean;
+  doudianLoggedIn: boolean;
+  cjdzLoggedIn: boolean;
+  loggedIn: boolean;
+  reason?: string;
+}
+export type BrowserAuthStatus = {
+  browserConnected: boolean;
+  sites: Record<BrowserAuthSite, BrowserSiteAuthStatus>;
+  shops?: ShopBrowserAuthStatus[];
+};
 
 export interface Inline1688GateSignal {
   title?: string;
@@ -121,11 +137,16 @@ const trackingCookie = /^(?:_ga|_gid|_gat|hm_|aliyungf_tc|acw_tc|csrf|xsrf)/i;
 const genuine1688 = (cookie: BrowserCookie) => (cookie.name === '__cn_logon__' && ['true', '1'].includes(cookie.value)) || alibabaNames.has(cookie.name);
 const genuineSession = (cookie: BrowserCookie) => !trackingCookie.test(cookie.name);
 
-export function evaluateBrowserAuthCookies(cookies: readonly BrowserCookie[], env: NodeJS.ProcessEnv = process.env, nowMs = Date.now()): BrowserAuthStatus['sites'] {
+export function evaluateBrowserAuthCookies(
+  cookies: readonly BrowserCookie[],
+  env: NodeJS.ProcessEnv = process.env,
+  nowMs = Date.now(),
+  doudianOverride?: DoudianConfig,
+): BrowserAuthStatus['sites'] {
   const usable = validCookies(cookies, nowMs);
   const entry1688 = hostFrom(env.ALIBABA_1688_ENTRY_URL, 'https://www.1688.com/');
   const auth1688 = usable.some(cookie => (domainMatches(cookie.domain, '1688.com') || domainMatches(cookie.domain, entry1688)) && genuine1688(cookie));
-  const doudian = resolveDoudianConfig(env);
+  const doudian = doudianOverride ?? resolveDoudianConfig(env);
   const cjdzHost = hostFrom(doudian.matchedCopyUrl, DOUDIAN_DEFAULTS.MATCHED_COPY_URL);
   const backendUrl = doudian.draftUrl || doudian.entryUrl;
   const backendHost = hostFrom(backendUrl, DOUDIAN_DEFAULTS.DRAFT_URL);
@@ -164,4 +185,29 @@ export function formatMissingBrowserAuthError(status: BrowserAuthStatus, require
   const missing = required.filter(site => !status.sites[site]?.loggedIn).map(site => status.sites[site]?.label ?? (site === '1688' ? '1688' : doudianLabel));
   if (!missing.length) return undefined;
   return `继续执行前请先在任务 Chrome 中登录：${missing.join('、')}（登录后点击「重新检测」再执行）。`;
+}
+
+export function formatMissingMultiShopAuthError(
+  status: BrowserAuthStatus,
+  required: readonly BrowserAuthSite[],
+  selectedShopIds: readonly string[],
+): string | undefined {
+  if (!required.length) return undefined;
+  const needs1688 = required.includes('1688');
+  const needsDoudian = required.includes('doudian');
+  if (needsDoudian && selectedShopIds.length > 0 && status.shops?.length) {
+    const missingLabels: string[] = [];
+    if (needs1688 && (!status.browserConnected || !status.sites['1688']?.loggedIn)) {
+      missingLabels.push(status.sites['1688']?.label ?? '1688');
+    }
+    for (const id of selectedShopIds) {
+      const shop = status.shops.find(s => s.shopId === id);
+      if (!shop || !shop.browserConnected || !shop.loggedIn) {
+        missingLabels.push(shop ? `店铺「${shop.displayName}」` : `店铺 ${id}`);
+      }
+    }
+    if (!missingLabels.length) return undefined;
+    return `继续执行前请先在对应 Chrome 中登录：${missingLabels.join('、')}（登录后点击「重新检测」再执行）。`;
+  }
+  return formatMissingBrowserAuthError(status, required);
 }

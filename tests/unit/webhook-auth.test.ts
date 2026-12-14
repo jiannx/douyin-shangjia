@@ -126,5 +126,36 @@ describe('webhook-auth & request fingerprint', () => {
 
     expect(deterministicWebhookJobId('caller-a', 'evt-1')).toBe(deterministicWebhookJobId('caller-a', 'evt-1'));
     expect(deterministicWebhookJobId('caller-a', 'evt-1')).not.toBe(deterministicWebhookJobId('caller-b', 'evt-1'));
+
+    const fanoutA = {
+      raw_prompt: '夹克',
+      pipeline: basePipeline.slice(0, 1),
+      publish_policy: null,
+      target_shop_id: null,
+      target_shop_ids: ['shop-b', 'shop-a'],
+      fanout_config: {
+        target_shop_ids: ['shop-b', 'shop-a'],
+        downstream_pipeline: [basePipeline[1]],
+        publish_policy: 'manual_review' as const,
+      },
+    };
+    const fanoutB = {
+      ...fanoutA,
+      target_shop_ids: ['shop-a', 'shop-b'],
+      fanout_config: {
+        ...fanoutA.fanout_config,
+        target_shop_ids: ['shop-a', 'shop-b'],
+      },
+    };
+    expect(canonicalWebhookFingerprint(fanoutA)).toBe(canonicalWebhookFingerprint(fanoutB));
+    expect(canonicalWebhookFingerprint({
+      ...fanoutA,
+      target_shop_ids: ['shop-a', 'shop-c'],
+      fanout_config: { ...fanoutA.fanout_config, target_shop_ids: ['shop-a', 'shop-c'] },
+    })).not.toBe(canonicalWebhookFingerprint(fanoutA));
+    expect(canonicalWebhookFingerprint({
+      ...fanoutA,
+      fanout_config: { ...fanoutA.fanout_config, publish_policy: 'auto' },
+    })).not.toBe(canonicalWebhookFingerprint(fanoutA));
   });
 });

@@ -38,28 +38,46 @@ export function openRapidOcr(python: string, options: RapidOcrOptions = {}): Ocr
   let stderrTail = '';
   let pending: ((error?: Error, lines?: OcrLine[]) => void) | undefined;
 
-  const withStderr = (message: string) => {
+  const drainStderr = () => {
+    let chunk: Buffer | string | null;
+    while ((chunk = child.stderr?.read?.() ?? null) !== null) {
+      stderrTail = (stderrTail + (typeof chunk === 'string' ? chunk : chunk.toString('utf8'))).slice(-MAX_STDERR_CHARS);
+    }
+  };
+
+  const withStderr = (message: string, cause?: unknown) => {
+    drainStderr();
+    const parts: string[] = [];
+    if (cause instanceof Error) {
+      const code = (cause as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
+        parts.push(`未找到 Python 解释器 ${python}，请检查 DOUYIN_OCR_PYTHON 或安装 data/ocr-venv`);
+      } else if (cause.message) {
+        parts.push(cause.message);
+      }
+    }
     const detail = stderrTail.trim();
-    return detail ? `${message}（${detail}）` : message;
+    if (detail) parts.push(detail);
+    return parts.length ? `${message}（${parts.join('；')}）` : message;
   };
 
   child.stderr?.on('data', chunk => {
     stderrTail = (stderrTail + chunk.toString('utf8')).slice(-MAX_STDERR_CHARS);
   });
 
-  const close = () => {
+  const close = (cause?: unknown) => {
     if (closed) return;
     closed = true;
-    pending?.(new Error(withStderr('RapidOCR 进程已停止')));
+    pending?.(new Error(withStderr('RapidOCR 进程已停止', cause)));
     lines.close();
     child.stdin.destroy();
     child.stderr?.destroy();
     child.stdout.destroy();
     child.kill('SIGKILL');
   };
-  child.on('error', close);
-  child.on('exit', close);
-  child.stdin.on('error', close);
+  child.on('error', error => close(error));
+  child.on('exit', () => close());
+  child.stdin.on('error', error => close(error));
   lines.on('line', line => {
     if (!pending) return;
     try {

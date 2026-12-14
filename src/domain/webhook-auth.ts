@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { PublishPolicy } from './publish-policy.js';
-import type { PipelineStep } from '../types.js';
+import type { FanoutConfig, PipelineStep } from '../types.js';
 
 export interface ExternalWebhookClient {
   caller_id: string;
@@ -159,12 +159,26 @@ export function canonicalWebhookFingerprint(input: {
   pipeline: readonly PipelineStep[];
   publish_policy: PublishPolicy | null;
   target_shop_id: string | null;
+  target_shop_ids?: readonly string[];
+  fanout_config?: FanoutConfig | null;
 }): string {
+  const sortedTargets = input.target_shop_ids?.length
+    ? [...new Set(input.target_shop_ids.map(id => id.trim()).filter(Boolean))].sort()
+    : undefined;
+  const normalizedFanout = input.fanout_config
+    ? {
+        target_shop_ids: [...new Set(input.fanout_config.target_shop_ids)].sort(),
+        downstream_pipeline: input.fanout_config.downstream_pipeline,
+        publish_policy: input.fanout_config.publish_policy,
+      }
+    : undefined;
   const payload = canonicalSort({
     raw_prompt: input.raw_prompt,
     pipeline: input.pipeline,
     publish_policy: input.publish_policy,
     target_shop_id: input.target_shop_id,
+    ...(sortedTargets && sortedTargets.length > 1 ? { target_shop_ids: sortedTargets } : {}),
+    ...(normalizedFanout ? { fanout_config: normalizedFanout } : {}),
   });
   return createHash('sha256').update(JSON.stringify(payload), 'utf8').digest('hex');
 }
